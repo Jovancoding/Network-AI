@@ -4,9 +4,10 @@
  * A signed Merkle tree head proves what the log said when it was signed —
  * but whoever holds the log key could re-sign a rewritten history. Anchoring
  * fixes that in hardware: periodically, the tree head is *extended* into a
- * TPM PCR (`pcr = SHA-256(pcr ‖ digest)`). PCRs cannot be set, only
- * extended (or reset at reboot), so a rewritten log can no longer replay to
- * the value the TPM holds.
+ * TPM PCR (`pcr = SHA-256(pcr ‖ digest)`). PCRs 0–15 cannot be set or
+ * reset, only extended (or reset at reboot), so a rewritten log can no
+ * longer replay to the value the TPM holds. PCRs 16 and 23 can be reset by
+ * any local process and are refused by default.
  *
  * - {@link AnchoredAuditLog.anchor} extends `H("nai-anchor-v1" ‖ size ‖ root)`
  *   and appends the entry to a journal kept by the operator.
@@ -16,9 +17,9 @@
  *
  * Backends: {@link Tpm2ToolsAnchor} (tpm2-tools, no shell, injectable runner)
  * and {@link SoftwareAnchor} (in-memory — tests and development only; it
- * gives no hardware guarantee). Use a PCR your platform does not otherwise
- * extend (default 23, the application PCR), and quote it with your
- * attestation flow to prove its value remotely.
+ * gives no hardware guarantee). Use a PCR in 0–15 your platform does not
+ * otherwise extend, and quote it with your attestation flow to prove its
+ * value remotely.
  *
  * @module PerpetualTpmAnchor
  */
@@ -76,14 +77,27 @@ const defaultRunner: CommandRunner = (command, args) => {
   return r.stdout;
 };
 
-/** TPM 2.0 PCR (SHA-256 bank) through tpm2-tools (`tpm2_pcrextend`, `tpm2_pcrread`). */
+/** PCRs a locality-0 process can reset with `TPM2_PCR_Reset` (PC Client profile): 16 (debug) and 23 (application). */
+const RESETTABLE_PCRS = new Set([16, 23]);
+
+/**
+ * TPM 2.0 PCR (SHA-256 bank) through tpm2-tools (`tpm2_pcrextend`, `tpm2_pcrread`).
+ *
+ * The PCR must be given explicitly. PCRs 16 and 23 are refused: any process
+ * that reaches the TPM can reset them, re-anchor a forged log from zero, and
+ * make it replay. Use a PCR in 0–15 your platform does not otherwise extend
+ * (those reset only at reboot), and record the value read at start-up.
+ * `allowResettablePcr: true` lifts the restriction for development only.
+ */
 export class Tpm2ToolsAnchor implements MeasurementAnchor {
   readonly id: string;
   private readonly runner: CommandRunner;
 
-  constructor(private readonly opts: { pcr?: number; toolsDir?: string; runner?: CommandRunner } = {}) {
-    const pcr = opts.pcr ?? 23;
-    if (!Number.isInteger(pcr) || pcr < 0 || pcr > 23) throw new TypeError('Tpm2ToolsAnchor: pcr must be 0–23');
+  constructor(private readonly opts: { pcr: number; toolsDir?: string; runner?: CommandRunner; allowResettablePcr?: boolean }) {
+    const pcr = opts?.pcr;
+    if (!Number.isInteger(pcr) || pcr < 0 || pcr > 23) throw new TypeError('Tpm2ToolsAnchor: pcr must be given (0–23)');
+    if (pcr >= 17 && pcr <= 22) throw new TypeError('Tpm2ToolsAnchor: PCRs 17–22 belong to dynamic launch (DRTM) and cannot be extended from locality 0');
+    if (RESETTABLE_PCRS.has(pcr) && opts.allowResettablePcr !== true) throw new TypeError(`Tpm2ToolsAnchor: PCR ${pcr} can be reset without a reboot, so a forged log could be re-anchored; use a PCR in 0–15 (or allowResettablePcr for development)`);
     if (opts.toolsDir !== undefined && (typeof opts.toolsDir !== 'string' || opts.toolsDir.includes('\0'))) throw new TypeError('Tpm2ToolsAnchor: invalid toolsDir');
     this.opts = { ...opts, pcr };
     this.id = `tpm2:sha256:${pcr}`;
@@ -160,9 +174,11 @@ export class AnchoredAuditLog {
 
 /**
  * Verify a journal against the anchor's current register and the log.
- * Returns the reason it fails, or `null`. With `consistencyProofs[i]` (proof
- * from entry i to i+1), a verifier holding only the journal can check the
- * history only grew; with `log`, each root is compared directly.
+ * Returns the reason it fails, or `null`. Roots must be checked one of two
+ * ways: with `log`, each root is compared directly; with
+ * `consistencyProofs[i]` (proof from entry i to i+1), a verifier holding only
+ * the journal checks the history only grew — a proof is then required for
+ * every step that grows a non-empty log. With neither, verification fails.
  */
 export function verifyAnchorJournal(
   journal: readonly AnchorJournalEntry[],
@@ -172,6 +188,8 @@ export function verifyAnchorJournal(
 ): string | null {
   if (!Array.isArray(journal)) return 'journal must be an array';
   if (!HEX64.test(registerValue) || !HEX64.test(initialPcr)) return 'register values must be 32-byte hex';
+  if (!opts.log && !opts.consistencyProofs) return 'nothing to check the anchored roots against (pass the log or consistency proofs)';
+  if (opts.consistencyProofs !== undefined && !Array.isArray(opts.consistencyProofs)) return 'consistencyProofs must be an array';
   let pcr = initialPcr;
   let prev: AnchorJournalEntry | null = null;
   for (const [i, e] of journal.entries()) {
@@ -181,8 +199,11 @@ export function verifyAnchorJournal(
     if (e.pcr !== pcr) return `entry ${i}: register value does not replay`;
     if (prev) {
       if (e.size < prev.size) return `entry ${i}: log shrank`;
-      const proof = opts.consistencyProofs?.[i - 1];
-      if (proof && prev.size > 0 && e.size > prev.size && !verifyConsistency(prev.size, e.size, prev.root, e.root, proof)) return `entry ${i}: history was rewritten (consistency proof fails)`;
+      if (opts.consistencyProofs && prev.size > 0 && e.size > prev.size) {
+        const proof = opts.consistencyProofs[i - 1];
+        if (!Array.isArray(proof)) return `entry ${i}: consistency proof missing`;
+        if (!verifyConsistency(prev.size, e.size, prev.root, e.root, proof)) return `entry ${i}: history was rewritten (consistency proof fails)`;
+      }
       if (e.size === prev.size && e.root !== prev.root) return `entry ${i}: same size, different root`;
     }
     if (opts.log) {

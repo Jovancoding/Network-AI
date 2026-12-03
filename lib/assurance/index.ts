@@ -34,7 +34,7 @@ export type { CrossCheckResult, BlindCrossCheckOptions } from './commit-reveal';
 export { AgentIdentityIssuer, guardianIdentity, signAuthorization, AuthorizationVerifier } from './identity';
 export type { AgentIdentityIssuerOptions, AuthorizerRole, SignedAuthorization } from './identity';
 export { DelayedFinality, signStageApproval } from './staging';
-export type { StageApproval, StagingEvent, DelayedFinalityOptions } from './staging';
+export type { StageApproval, StagingEvent, DelayedFinalityOptions, ApproverKey } from './staging';
 export { PlanRegistry, PlanViolationError, planCheck, planDetector } from './plan';
 export type { ActionPlan, PlanActionKind, PlanEvent, PlanObservation, PlanFinding } from './plan';
 export { FactChecker, lexicalJudge, sentenceExtractor, factCheck, verifyCitations, citationCheck } from './fact-check';

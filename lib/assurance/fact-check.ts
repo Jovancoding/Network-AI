@@ -13,6 +13,12 @@
  * - **Quotes must be real.** A `supported` or `contradicted` verdict counts
  *   only if it cites retrieved evidence and quotes a span that literally
  *   occurs in that evidence; otherwise it is downgraded to `unverifiable`.
+ *   A `supported` quote must also carry the claim: its numbers, at least
+ *   half its content words, and the same negations and comparatives.
+ * - **Nothing is skipped silently.** Claims beyond `maxClaims`, or text that
+ *   yields no claim, are reported as `unchecked` and fail strict policies.
+ * - **Claims are untrusted text too.** Model judges should receive the claim
+ *   and the evidence inside explicit data delimiters, never as instructions.
  * - **Provenance.** Evidence carries its source and a content hash; an
  *   optional `trustedSources` allowlist drops everything else.
  * - **Evidence is untrusted text.** An optional `evidenceFilter` (e.g. a
@@ -84,6 +90,12 @@ export interface FactCheckReport {
   supported: number;
   contradicted: number;
   unverifiable: number;
+  /**
+   * Claims that were not checked: extracted beyond `maxClaims`, or 1 when
+   * non-blank text yielded no claim at all. Policies count them as
+   * unverifiable and as not supported.
+   */
+  unchecked: number;
 }
 
 /** When a report is acceptable. */
@@ -131,51 +143,70 @@ function withTimeout<T>(p: Promise<T>, ms: number, label: string): Promise<T> {
   ]);
 }
 
-/** Baseline extractor: declarative sentences of 20–400 characters (questions and imperatives dropped). */
+/**
+ * Baseline extractor: every sentence that carries a number or at least three
+ * words is a claim, whatever its length or phrasing — questions and
+ * imperatives ("Consider that …") are claims too, so wording cannot take a
+ * statement out of scope. Only trivial fragments are dropped.
+ */
 export const sentenceExtractor: ClaimExtractor = {
   extract(text) {
     return text
       .split(/(?<=[.!?])\s+|\n+/)
       .map((s) => s.trim())
-      .filter((s) => s.length >= 20 && s.length <= 400 && !s.endsWith('?') && !/^(please|let's|try|consider)\b/i.test(s));
+      .filter((s) => /\d/.test(s) || (s.match(/[\p{L}\p{N}]+/gu) ?? []).length >= 3);
   },
 };
 
-const STOP = new Set('the a an and or of to in on at for by with from is are was were be been it its this that these those as than then there their our we you they he she has have had not no but if into over under about after before more most less least per via'.split(' '));
+/** Words that flip or bound a statement; claims and quotes must agree on them. */
+const POLARITY = new Set('not no never none nothing without neither nor more most less least fewer over under above below before after'.split(' '));
+const NUMBER_WORDS = new Set('zero one two three four five six seven eight nine ten eleven twelve thirteen fourteen fifteen sixteen seventeen eighteen nineteen twenty thirty forty fifty sixty seventy eighty ninety hundred thousand million billion trillion half quarter dozen'.split(' '));
+const STOP = new Set('the a an and or of to in on at for by with from is are was were be been it its this that these those as than then there their our we you they he she has have had but if into about per via'.split(' '));
 function words(s: string): string[] {
   return squash(s)
-    .replace(/[^a-z0-9.%\s-]/g, ' ')
+    .replace(/n['’]t\b/g, ' not')
+    .replace(/[^\p{L}\p{N}.%\s-]/gu, ' ')
     .split(/\s+/)
     .map((w) => w.replace(/^[.-]+|[.-]+$/g, ''))
     .filter((w) => w.length > 1 && !STOP.has(w));
 }
+function polarity(ws: readonly string[]): string {
+  return [...new Set(ws.filter((w) => POLARITY.has(w)))].sort().join(' ');
+}
 function numbers(s: string): string[] {
-  return (s.match(/-?\d+(?:[.,]\d+)*%?/g) ?? []).map((n) => n.replace(/,/g, ''));
+  // Commas are dropped only as thousands separators, so "4,5%" never reads as "45%".
+  return (s.match(/-?\d+(?:[.,]\d+)*%?/g) ?? []).map((n) => (/^-?\d{1,3}(?:,\d{3})+(?:\.\d+)?%?$/.test(n) ? n.replace(/,/g, '') : n));
 }
 
 /**
  * Baseline judge: a passage supports a claim when it contains ≥ `minOverlap`
- * of the claim's content words and every number in the claim; it contradicts
- * when it matches the claim's words but states different numbers. Use a model
- * judge for anything subtler.
+ * of the claim's content words, every number in the claim (digits and number
+ * words), and the same negations and comparatives (not, more, less, before,
+ * after, …); it contradicts when it matches the claim's words and polarity but
+ * states different numbers. Use a model judge for anything subtler.
  */
 export function lexicalJudge(opts: { id?: string; minOverlap?: number } = {}): ClaimJudge {
   const min = opts.minOverlap ?? 0.6;
   return {
     id: opts.id ?? 'lexical',
     judge(claim, evidence) {
-      const cw = [...new Set(words(claim).filter((w) => !/^\d/.test(w)))];
+      const all = words(claim);
+      const cw = [...new Set(all.filter((w) => !/^\d/.test(w) && !POLARITY.has(w) && !NUMBER_WORDS.has(w)))];
+      const cnw = all.filter((w) => NUMBER_WORDS.has(w));
+      const cp = polarity(all);
       const cn = numbers(claim);
       if (cw.length === 0) return { verdict: 'unverifiable' };
       let contradiction: Judgement | null = null;
       for (const e of evidence) {
         for (const sentence of e.text.split(/(?<=[.!?])\s+|\n+/)) {
-          const sw = new Set(words(sentence));
+          const sAll = words(sentence);
+          const sw = new Set(sAll);
           const overlap = cw.filter((w) => sw.has(w)).length / cw.length;
-          if (overlap < min) continue;
+          if (overlap < min || polarity(sAll) !== cp) continue;
           const sn = numbers(sentence);
-          if (cn.every((n) => sn.includes(n))) return { verdict: 'supported', sourceId: e.sourceId, quote: sentence.trim() };
-          if (cn.length > 0 && sn.length > 0 && !contradiction) contradiction = { verdict: 'contradicted', sourceId: e.sourceId, quote: sentence.trim() };
+          const hasNumberWords = cnw.every((w) => sw.has(w));
+          if (cn.every((n) => sn.includes(n)) && hasNumberWords) return { verdict: 'supported', sourceId: e.sourceId, quote: sentence.trim() };
+          if (cn.length > 0 && sn.length > 0 && hasNumberWords && !contradiction) contradiction = { verdict: 'contradicted', sourceId: e.sourceId, quote: sentence.trim() };
         }
       }
       return contradiction ?? { verdict: 'unverifiable' };
@@ -207,7 +238,9 @@ export class FactChecker {
     if (typeof text !== 'string') throw new TypeError('FactChecker.check: text must be a string');
     if (text.length > MAX_TEXT) throw new RangeError(`FactChecker.check: text longer than ${MAX_TEXT} characters`);
     const raw = await withTimeout(Promise.resolve(this.extractor.extract(text)), this.timeout, 'claim extraction');
-    const claims = [...new Set((Array.isArray(raw) ? raw : []).filter((c) => typeof c === 'string' && c.trim().length > 0).map((c) => c.trim().slice(0, 1000)))].slice(0, this.maxClaims);
+    const all = [...new Set((Array.isArray(raw) ? raw : []).filter((c) => typeof c === 'string' && c.trim().length > 0).map((c) => c.trim().slice(0, 1000)))];
+    const claims = all.slice(0, this.maxClaims);
+    const unchecked = all.length - claims.length + (all.length === 0 && text.trim().length > 0 ? 1 : 0);
     const results: ClaimResult[] = [];
     for (const claim of claims) results.push(await this.checkClaim(claim));
     return {
@@ -215,6 +248,7 @@ export class FactChecker {
       supported: results.filter((r) => r.verdict === 'supported').length,
       contradicted: results.filter((r) => r.verdict === 'contradicted').length,
       unverifiable: results.filter((r) => r.verdict === 'unverifiable').length,
+      unchecked,
     };
   }
 
@@ -243,7 +277,7 @@ export class FactChecker {
         valid.push({ verdict: 'unverifiable' });
         continue;
       }
-      const checked = this.validate(r, evidence);
+      const checked = this.validate(r, evidence, claim);
       rulings.push({ judge: j.id, verdict: checked.judgement.verdict, ...(checked.reason ? { reason: checked.reason } : {}) });
       valid.push(checked.judgement);
     }
@@ -257,24 +291,36 @@ export class FactChecker {
 
   /** Whether `report` satisfies `policy`; returns the reason it does not, or `null`. */
   static evaluate(report: FactCheckReport, policy: FactCheckPolicy = {}): string | null {
-    const total = report.claims.length;
+    const unchecked = Number.isInteger(report.unchecked) && report.unchecked > 0 ? report.unchecked : 0;
+    const total = report.claims.length + unchecked;
     if (report.contradicted > (policy.maxContradicted ?? 0)) {
       const c = report.claims.find((x) => x.verdict === 'contradicted');
       return `${report.contradicted} claim(s) contradicted by sources${c ? ` (e.g. "${c.claim.slice(0, 120)}" vs ${c.sourceId})` : ''}`;
     }
-    if (policy.maxUnverifiable !== undefined && report.unverifiable > policy.maxUnverifiable) return `${report.unverifiable} claim(s) could not be verified`;
+    if (policy.maxUnverifiable !== undefined && report.unverifiable + unchecked > policy.maxUnverifiable) return `${report.unverifiable + unchecked} claim(s) could not be verified${unchecked ? ` (${unchecked} not checked)` : ''}`;
     const share = total === 0 ? 1 : report.supported / total;
-    if (share < (policy.minSupportedShare ?? 0)) return `only ${(share * 100).toFixed(0)}% of claims supported by sources`;
+    if (share < (policy.minSupportedShare ?? 0)) return `only ${(share * 100).toFixed(0)}% of claims supported by sources${unchecked ? ` (${unchecked} not checked)` : ''}`;
     return null;
   }
 
-  private validate(r: Judgement, evidence: readonly Evidence[]): { judgement: Judgement; reason?: string } {
+  private validate(r: Judgement, evidence: readonly Evidence[], claim: string): { judgement: Judgement; reason?: string } {
     if (!r || !['supported', 'contradicted', 'unverifiable'].includes(r.verdict)) return { judgement: { verdict: 'unverifiable' }, reason: 'malformed ruling' };
     if (r.verdict === 'unverifiable') return { judgement: { verdict: 'unverifiable' } };
     const e = evidence.find((x) => x.sourceId === r.sourceId);
     if (!e) return { judgement: { verdict: 'unverifiable' }, reason: 'cites evidence that was not retrieved' };
     if (typeof r.quote !== 'string' || squash(r.quote).length < 8) return { judgement: { verdict: 'unverifiable' }, reason: 'no supporting quote' };
     if (!squash(e.text).includes(squash(r.quote))) return { judgement: { verdict: 'unverifiable' }, reason: 'quote does not occur in the cited evidence' };
+    if (r.verdict === 'supported') {
+      // The quote must carry the claim itself, not just any real span of the evidence.
+      const qn = numbers(r.quote);
+      if (!numbers(claim).every((n) => qn.includes(n))) return { judgement: { verdict: 'unverifiable' }, reason: 'quote does not contain the numbers in the claim' };
+      const cAll = words(claim);
+      const qAll = words(r.quote);
+      const qw = new Set(qAll);
+      const cw = [...new Set(cAll.filter((w) => !/^\d/.test(w) && !POLARITY.has(w)))];
+      if (cw.length > 0 && cw.filter((w) => qw.has(w)).length / cw.length < 0.5) return { judgement: { verdict: 'unverifiable' }, reason: 'quote does not cover the claim' };
+      if (polarity(cAll) !== polarity(qAll)) return { judgement: { verdict: 'unverifiable' }, reason: 'quote and claim differ in negation or comparison' };
+    }
     return { judgement: { verdict: r.verdict, sourceId: e.sourceId, quote: r.quote } };
   }
 }
@@ -315,16 +361,25 @@ export interface Citation {
 export type SourceFetcher = (sourceId: string) => string | null | Promise<string | null>;
 
 /**
- * Mechanically verify citations: each source is fetched independently and
- * each quote must occur in it. Returns the failing citations (empty = all hold).
+ * Mechanically verify citations: each source must pass `allowSource` (an
+ * operator allowlist; required, so an agent cannot cite a page it hosts or
+ * point the fetcher at arbitrary URLs), is fetched independently, and each
+ * quote must occur in it. Returns the failing citations (empty = all hold).
  */
-export async function verifyCitations(citations: readonly Citation[], fetch: SourceFetcher, opts: { allowSource?: (sourceId: string) => boolean; timeoutMs?: number; max?: number } = {}): Promise<{ citation: Citation; reason: string }[]> {
+export async function verifyCitations(citations: readonly Citation[], fetch: SourceFetcher, opts: { allowSource: (sourceId: string) => boolean; timeoutMs?: number; max?: number }): Promise<{ citation: Citation; reason: string }[]> {
+  if (typeof opts?.allowSource !== 'function') throw new TypeError('verifyCitations: allowSource is required');
   if (!Array.isArray(citations)) return [{ citation: { sourceId: '', quote: '' }, reason: 'citations must be an array' }];
   const failures: { citation: Citation; reason: string }[] = [];
   const cache = new Map<string, string | null>();
   for (const c of citations.slice(0, opts.max ?? 100)) {
     if (!c || typeof c.sourceId !== 'string' || typeof c.quote !== 'string' || squash(c.quote).length < 8) { failures.push({ citation: c, reason: 'malformed citation' }); continue; }
-    if (opts.allowSource && !opts.allowSource(c.sourceId)) { failures.push({ citation: c, reason: 'source not allowed' }); continue; }
+    let allowed = false;
+    try {
+      allowed = opts.allowSource(c.sourceId) === true;
+    } catch {
+      allowed = false;
+    }
+    if (!allowed) { failures.push({ citation: c, reason: 'source not allowed' }); continue; }
     let body = cache.get(c.sourceId);
     if (body === undefined) {
       try {
@@ -341,8 +396,9 @@ export async function verifyCitations(citations: readonly Citation[], fetch: Sou
   return failures;
 }
 
-/** Veto commits whose embedded citations (`citationsOf`) do not verify; a result without citations is vetoed when `required`. */
-export function citationCheck(fetch: SourceFetcher, opts: { name?: string; citationsOf?: (change: AssuranceChange) => readonly Citation[] | undefined; required?: boolean; allowSource?: (sourceId: string) => boolean } = {}): VetoCheck {
+/** Veto commits whose embedded citations (`citationsOf`) do not verify against allowed sources; a result without citations is vetoed when `required`. */
+export function citationCheck(fetch: SourceFetcher, opts: { name?: string; citationsOf?: (change: AssuranceChange) => readonly Citation[] | undefined; required?: boolean; allowSource: (sourceId: string) => boolean }): VetoCheck {
+  if (typeof opts?.allowSource !== 'function') throw new TypeError('citationCheck: allowSource is required');
   const of = opts.citationsOf ?? ((c) => (c.value && typeof c.value === 'object' ? (c.value as { citations?: Citation[] }).citations : undefined));
   return {
     name: opts.name ?? 'citations',

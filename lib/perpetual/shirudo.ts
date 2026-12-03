@@ -31,8 +31,7 @@ import { createHash, randomBytes } from 'crypto';
 import * as fs from 'fs';
 import * as os from 'os';
 import * as path from 'path';
-import { DelayedFinality, type StageApproval } from '../assurance/staging';
-import type { PublicKeyLike } from '../pq-crypto';
+import { DelayedFinality, type ApproverKey, type StageApproval } from '../assurance/staging';
 import type { AttestationResult, AttestationVerifier } from './attestation';
 import type { ISandboxRunner, SandboxRequest, SandboxResult } from './sandbox';
 
@@ -222,8 +221,14 @@ export interface ShieldGovernanceOptions {
   run: ShirudoRunner;
   /** Directory for proposals and artifacts on the operator host (not agent-writable) */
   workDir: string;
-  /** Approver keys and threshold; every shield needs k distinct approvals of its exact source */
-  approvers: { keys: readonly PublicKeyLike[]; threshold: number };
+  /** Authenticates proposing agents (`AgentIdentityIssuer`, `guardianIdentity()`); the proposer id comes from the credential */
+  identity: { authenticate(credential: unknown): string | null };
+  /**
+   * Approver keys bound to fixed ids (humans or roles; keep these keys out of
+   * agent processes) and the threshold; every shield needs k distinct
+   * approvals of its exact source, each under its key's own id.
+   */
+  approvers: { keys: readonly ApproverKey[]; threshold: number };
   /** Review window before a shield may be built (default 1 h) */
   holdMs?: number;
   onEvent?: (event: ShieldEvent) => void;
@@ -237,11 +242,15 @@ export interface ShieldGovernanceOptions {
 export class ShieldGovernance {
   private readonly finality: DelayedFinality;
   private readonly proposals = new Map<string, ShieldProposal>();
+  private readonly approverIds: ReadonlySet<string>;
   private readonly now: () => number;
 
   constructor(private readonly opts: ShieldGovernanceOptions) {
     if (typeof opts?.run !== 'function') throw new TypeError('ShieldGovernance: run is required');
     if (typeof opts.workDir !== 'string' || opts.workDir.length === 0) throw new TypeError('ShieldGovernance: workDir is required');
+    if (typeof opts.identity?.authenticate !== 'function') throw new TypeError('ShieldGovernance: identity authenticator is required');
+    if (!Array.isArray(opts.approvers?.keys) || !opts.approvers.keys.every((k) => k && typeof k.id === 'string' && k.key)) throw new TypeError('ShieldGovernance: approvers.keys must bind each key to an id ({ id, key })');
+    this.approverIds = new Set(opts.approvers.keys.map((k) => k.id));
     this.now = opts.now ?? Date.now;
     this.finality = new DelayedFinality({ holdMs: opts.holdMs ?? 60 * 60 * 1000, irreversible: () => true, approvers: opts.approvers, now: this.now });
     fs.mkdirSync(path.resolve(opts.workDir), { recursive: true, mode: 0o700 });
@@ -252,12 +261,22 @@ export class ShieldGovernance {
     return { change_id: p.id, key: `shield:${p.name}`, value: { name: p.name, sourceSha256: p.sourceSha256, reason: p.reason }, source_agent: p.proposer, previous_hash: null };
   }
 
-  /** An agent proposes a shield source. The source is copied off the agent's reach and hashed. */
-  propose(proposer: string, name: string, source: string, reason: string): ShieldProposal {
+  /**
+   * An agent proposes a shield source with its credential. The source is
+   * copied off the agent's reach and hashed. Approvers cannot propose.
+   */
+  propose(credential: unknown, name: string, source: string, reason: string): ShieldProposal {
     if (typeof name !== 'string' || !NAME.test(name)) throw new TypeError('ShieldGovernance: name must be 1–64 of A-Z a-z 0-9 _ -');
     if (typeof source !== 'string' || source.length === 0 || source.length > 1024 * 1024) throw new TypeError('ShieldGovernance: source must be 1 B – 1 MiB of text');
     if (typeof reason !== 'string' || reason.length === 0 || reason.length > 512) throw new TypeError('ShieldGovernance: reason is required');
-    if (typeof proposer !== 'string' || !/^[A-Za-z0-9_.:@-]{1,128}$/.test(proposer)) throw new TypeError('ShieldGovernance: invalid proposer');
+    let proposer: string | null = null;
+    try {
+      proposer = this.opts.identity.authenticate(credential);
+    } catch {
+      proposer = null;
+    }
+    if (typeof proposer !== 'string' || !/^[A-Za-z0-9_.:@-]{1,128}$/.test(proposer)) throw new Error('ShieldGovernance: proposer credential is not valid');
+    if (this.approverIds.has(proposer)) throw new Error('ShieldGovernance: an approver cannot propose shields');
     const id = `shp_${randomBytes(12).toString('hex')}`;
     // shirudo names the upatch after the source file, so each proposal gets its own directory.
     const dir = path.join(path.resolve(this.opts.workDir), id);
@@ -271,12 +290,12 @@ export class ShieldGovernance {
     return { ...p };
   }
 
-  /** Add an approver's signed approval (`signStageApproval(gov.approvalSubject(p), id, key)`). */
+  /** Add an approver's signed approval (`signStageApproval(gov.approvalSubject(p), approverId, key)`). */
   approve(proposalId: string, approval: StageApproval): number {
     const p = this.get(proposalId);
-    const n = this.finality.approve(this.approvalSubject(p), approval);
-    this.emit('approved', p, approval.approver);
-    return n;
+    const { count, approver } = this.finality.approveVerified(this.approvalSubject(p), approval);
+    this.emit('approved', p, approver);
+    return count;
   }
 
   /** Refuse a proposal (operator or sentry); latched. */

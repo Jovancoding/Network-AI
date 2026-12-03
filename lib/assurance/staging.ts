@@ -41,6 +41,16 @@ export interface StagingEvent {
   reason?: string;
 }
 
+/** An approver key bound to a fixed approver id. */
+export interface ApproverKey {
+  id: string;
+  key: PublicKeyLike;
+}
+
+function isApproverKey(k: unknown): k is ApproverKey {
+  return !!k && typeof k === 'object' && typeof (k as ApproverKey).id === 'string' && 'key' in (k as object) && !('kind' in (k as object)) && !('asymmetricKeyType' in (k as object));
+}
+
 /** Options for {@link DelayedFinality}. */
 export interface DelayedFinalityOptions {
   /** Hold window before a staged change may pass (default 5 min) */
@@ -49,8 +59,12 @@ export interface DelayedFinalityOptions {
   stage?: (change: AssuranceChange) => boolean;
   /** Which staged changes are irreversible and need approvals (default: none) */
   irreversible?: (change: AssuranceChange) => boolean;
-  /** Approver keys and threshold for irreversible changes */
-  approvers?: { keys: readonly PublicKeyLike[]; threshold: number };
+  /**
+   * Approver keys and threshold for irreversible changes. Bind each key to a
+   * fixed approver id (`{ id, key }`) so an approval only counts under that
+   * id; with bound ids, a key whose id is the proposer can never approve.
+   */
+  approvers?: { keys: readonly (PublicKeyLike | ApproverKey)[]; threshold: number };
   /** `enforce` (default) holds and vetoes; `observe` only reports */
   mode?: 'enforce' | 'observe';
   onEvent?: (event: StagingEvent) => void;
@@ -82,6 +96,7 @@ export class DelayedFinality implements VetoCheck {
   private readonly hold: number;
   private readonly mode: 'enforce' | 'observe';
   private readonly approverKeys = new Map<string, PublicKeyLike>();
+  private readonly approverIds = new Map<string, string>();
   private readonly threshold: number;
   private readonly now: () => number;
 
@@ -94,9 +109,16 @@ export class DelayedFinality implements VetoCheck {
     this.threshold = a?.threshold ?? 0;
     if (a) {
       if (!Array.isArray(a.keys) || a.keys.length === 0 || a.keys.length > 16) throw new TypeError('DelayedFinality: approvers.keys must list 1–16 keys');
-      for (const k of a.keys) {
+      for (const entry of a.keys) {
+        const k = isApproverKey(entry) ? entry.key : entry;
         if (!isPostQuantumAlg(algOf(k))) throw new TypeError('DelayedFinality: approver keys must be hybrid post-quantum keys');
-        this.approverKeys.set(keyIdOf(k), k);
+        const id = keyIdOf(k);
+        if (isApproverKey(entry)) {
+          if (entry.id.length === 0 || entry.id.length > 128) throw new TypeError('DelayedFinality: approver ids must be 1–128 characters');
+          if ([...this.approverIds.values()].includes(entry.id)) throw new TypeError('DelayedFinality: approver ids must be unique');
+          this.approverIds.set(id, entry.id);
+        }
+        this.approverKeys.set(id, k);
       }
       if (!Number.isInteger(a.threshold) || a.threshold < 1 || a.threshold > this.approverKeys.size) throw new TypeError('DelayedFinality: approvers.threshold must be between 1 and the number of distinct keys');
     } else if (options.irreversible) {
@@ -152,6 +174,11 @@ export class DelayedFinality implements VetoCheck {
 
   /** Add a signed approval. Returns the number of distinct valid approvals now held. */
   approve(change: AssuranceChange, approvalInput: StageApproval): number {
+    return this.approveVerified(change, approvalInput).count;
+  }
+
+  /** Like {@link approve}, also returning the approver id that was verified (use it for audit, never the caller's object). */
+  approveVerified(change: AssuranceChange, approvalInput: StageApproval): { count: number; approver: string } {
     let approval: StageApproval;
     try {
       approval = JSON.parse(JSON.stringify(approvalInput)) as StageApproval;
@@ -166,11 +193,14 @@ export class DelayedFinality implements VetoCheck {
     const { alg, keyId: _k, signature, ...claims } = approval;
     if (claims.v !== 'nai-stage-approval-v1' || claims.changeHash !== hash) throw new Error('DelayedFinality: approval is for another change');
     if (!verifyCanonical(claims, signature, key, alg)) throw new Error('DelayedFinality: approval signature invalid');
+    const keyId = keyIdOf(key);
+    const boundId = this.approverIds.get(keyId);
+    if (boundId !== undefined && approval.approver !== boundId) throw new Error('DelayedFinality: approval names a different approver than its key is bound to');
     if (s.proposer === approval.approver) throw new Error('DelayedFinality: a proposer cannot approve its own change');
     // Count under the key that actually verified, so one signature can never fill two slots.
-    s.approvals.set(keyIdOf(key), approval);
+    s.approvals.set(keyId, approval);
     this.emit('approved', hash, s, approval.approver);
-    return s.approvals.size;
+    return { count: s.approvals.size, approver: approval.approver };
   }
 
   private blockReason(change: AssuranceChange, s: Staged, at: number): string | null {
