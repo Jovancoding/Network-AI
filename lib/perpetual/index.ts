@@ -103,6 +103,8 @@ export { signCapabilityEval, verifyCapabilityEval } from './capability-eval';
 export type { CapabilityEval, SignedCapabilityEval } from './capability-eval';
 export { MerkleAuditLog, FileWitness, leafHashOf, verifyInclusion, verifyConsistency, verifyTreeHead, classifyClaim } from './merkle-audit';
 export type { TreeHead, SignedTreeHead, ClaimProof, ClaimStatus } from './merkle-audit';
+export { AnchoredAuditLog, SoftwareAnchor, Tpm2ToolsAnchor, pcrExtend, anchorDigest, verifyAnchorJournal } from './tpm-anchor';
+export type { MeasurementAnchor, AnchorJournalEntry, RootedLog, CommandRunner } from './tpm-anchor';
 export { nextRunState, recordSpend, scopeWithinCore, tightenError, applyTighten, quorumGrant, quorumActive } from './core';
 export type { RunEvent, TightenablePolicy, TightenRequest, AuthorityStatus } from './core';
 export { LeanCertificateVerifier } from './lean-verifier';

@@ -162,6 +162,12 @@ export class ConsensusEngine {
     const dims = ballots[0].scores.length;
     if (!ballots.every((b) => b.scores.length === dims)) return fail('ballots use different score dimensions');
     const familyOf = (b: ConsensusBallot): string => String(b.modelFamily ?? '').trim().toLowerCase();
+    const familyRules = (this.policy.minModelFamilies ?? 1) > 1 || (this.policy.minApprovingFamilies ?? 1) > 1 || this.policy.familyBalanced === true;
+    // Under any family rule, an unlabeled ballot cannot stand in for a vendor.
+    if (familyRules) {
+      for (let i = ballots.length - 1; i >= 0; i--) if (familyOf(ballots[i]) === '') ballots.splice(i, 1);
+      if (ballots.length < this.quorum) return fail(`quorum not met: ${ballots.length}/${this.quorum} ballots with a model family`);
+    }
     const families = new Set(ballots.map(familyOf).filter((x) => x !== '')).size;
     if (families < (this.policy.minModelFamilies ?? 1)) {
       return fail(`need ballots from ${this.policy.minModelFamilies} model families, got ${families}`);

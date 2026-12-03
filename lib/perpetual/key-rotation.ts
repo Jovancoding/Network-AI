@@ -89,10 +89,16 @@ export function signKeyRotation(
  * reason the statement is invalid.
  */
 export function verifyKeyRotation(
-  signed: SignedKeyRotation,
+  signedInput: SignedKeyRotation,
   currentKey: PublicKeyLike,
   expected: { role: RotationRole; notBefore?: number; now?: number; maxSkewMs?: number },
 ): { key: PublicKeyLike; issuedAt: number } | { error: string } {
+  let signed: SignedKeyRotation;
+  try {
+    signed = JSON.parse(JSON.stringify(signedInput)) as SignedKeyRotation;
+  } catch {
+    return { error: 'malformed rotation' };
+  }
   const r = signed?.rotation;
   if (!signed || typeof signed !== 'object' || !r || typeof r !== 'object' || r.v !== 'nai-rotation-v1') return { error: 'malformed rotation' };
   if (r.role !== expected.role) return { error: `rotation is for the ${String(r.role)} role, not ${expected.role}` };

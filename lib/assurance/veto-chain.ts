@@ -245,8 +245,14 @@ export class AssuranceVerifier {
   }
 
   /** Reason `receipt` does not authorize committing `change` (validated by `validatedBy`), or `null`. */
-  check(receipt: unknown, change: AssuranceChange, validatedBy?: string): string | null {
-    const r = receipt as AssuranceReceipt | undefined;
+  check(receiptInput: unknown, change: AssuranceChange, validatedBy?: string): string | null {
+    // Verify one plain-data snapshot: a caller-supplied object must not be able to answer differently on later reads.
+    let r: AssuranceReceipt | undefined;
+    try {
+      r = receiptInput === undefined ? undefined : (JSON.parse(JSON.stringify(receiptInput)) as AssuranceReceipt);
+    } catch {
+      return 'assurance receipt is not plain data';
+    }
     if (!r || typeof r !== 'object' || r.v !== 'nai-assurance-v1') return 'assurance receipt required';
     const key = this.keys.get(r.keyId);
     if (!key) return 'assurance receipt from an untrusted gate';

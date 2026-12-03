@@ -97,6 +97,35 @@ export interface LockedBlackboardOptions {
    * direct `write()` / `delete()` are refused.
    */
   assurance?: AssuranceCommitCheck;
+  /**
+   * Authenticates agents (required with `assurance`): proposals must come
+   * through {@link LockedBlackboard.proposeAs} with a credential, so the
+   * proposer identity the veto chain, reviewer exclusion, trust ledger, and
+   * plans rely on cannot be a free-text claim.
+   */
+  identity?: AgentAuthenticator;
+}
+
+/** Verifies an agent credential and returns the authenticated agent id, or `null`. */
+export interface AgentAuthenticator {
+  authenticate(credential: unknown): string | null;
+}
+
+/** Deep copy, then deep freeze: the value can no longer be changed through any reference. */
+function sealValue<T>(value: T): T {
+  let copy: T;
+  try {
+    copy = structuredClone(value);
+  } catch {
+    throw new TypeError('LockedBlackboard: with assurance on, values must be plain cloneable data');
+  }
+  const freeze = (v: unknown, depth: number): void => {
+    if (v === null || typeof v !== 'object' || Object.isFrozen(v) || depth > 64) return;
+    Object.freeze(v);
+    for (const k of Reflect.ownKeys(v as object)) freeze((v as Record<string | symbol, unknown>)[k], depth + 1);
+  };
+  freeze(copy, 0);
+  return copy;
 }
 
 /** Verifies assurance receipts at commit (structurally `AssuranceVerifier`). */
@@ -463,6 +492,7 @@ export class LockedBlackboard {
   private lease: LeaseCheck | undefined;
   private guarded: GuardedCheck | undefined;
   private assurance: AssuranceCommitCheck | undefined;
+  private identity: AgentAuthenticator | undefined;
 
   constructor(basePath: string = '.', auditLoggerOrOptions?: SecureAuditLogger | LockedBlackboardOptions, options?: LockedBlackboardOptions) {
     // Resolve to an absolute path to prevent insecure relative/temp-dir path propagation
@@ -474,7 +504,7 @@ export class LockedBlackboard {
     //   new LockedBlackboard(path, options)
     let env: string | undefined;
     let asi: LockedBlackboardAsiOptions | undefined;
-    if (auditLoggerOrOptions && typeof auditLoggerOrOptions === 'object' && ('conflictResolution' in auditLoggerOrOptions || 'throttleMs' in auditLoggerOrOptions || 'env' in auditLoggerOrOptions || 'disableWal' in auditLoggerOrOptions || 'asi' in auditLoggerOrOptions || 'lease' in auditLoggerOrOptions || 'guarded' in auditLoggerOrOptions || 'assurance' in auditLoggerOrOptions)) {
+    if (auditLoggerOrOptions && typeof auditLoggerOrOptions === 'object' && ('conflictResolution' in auditLoggerOrOptions || 'throttleMs' in auditLoggerOrOptions || 'env' in auditLoggerOrOptions || 'disableWal' in auditLoggerOrOptions || 'asi' in auditLoggerOrOptions || 'lease' in auditLoggerOrOptions || 'guarded' in auditLoggerOrOptions || 'assurance' in auditLoggerOrOptions || 'identity' in auditLoggerOrOptions)) {
       const opts = auditLoggerOrOptions as LockedBlackboardOptions;
       this.conflictResolution = opts.conflictResolution ?? 'first-commit-wins';
       this.throttleMs = opts.throttleMs ?? 0;
@@ -484,6 +514,7 @@ export class LockedBlackboard {
       this.lease = opts.lease;
       this.guarded = opts.guarded;
       this.assurance = opts.assurance;
+      this.identity = opts.identity;
     } else {
       this.auditLogger = auditLoggerOrOptions as SecureAuditLogger | undefined;
       this.conflictResolution = options?.conflictResolution ?? 'first-commit-wins';
@@ -494,9 +525,13 @@ export class LockedBlackboard {
       this.lease = options?.lease;
       this.guarded = options?.guarded;
       this.assurance = options?.assurance;
+      this.identity = options?.identity;
     }
     if (this.assurance !== undefined && typeof this.assurance?.check !== 'function') {
       throw new TypeError('LockedBlackboard: assurance must have a check(receipt, change) method');
+    }
+    if (this.assurance !== undefined && typeof this.identity?.authenticate !== 'function') {
+      throw new TypeError('LockedBlackboard: assurance requires an identity authenticator (e.g. AgentIdentityIssuer)');
     }
     if (asi) {
       if (typeof asi.trustOf !== 'function' || !asi.receipts) {
@@ -834,6 +869,24 @@ ${cacheContent}
    * @returns change_id for use in validate/commit/abort
    */
   propose(key: string, value: unknown, sourceAgent: string, ttl?: number, priority?: AgentPriority): string {
+    if (this.assurance) throw new AssuranceRequiredError('propose() with a free-text agent id');
+    return this.proposeInternal(key, value, sourceAgent, ttl, priority);
+  }
+
+  /**
+   * Propose as an authenticated agent: the proposer id comes from the
+   * credential, never from the caller. Required when `assurance` is on.
+   */
+  proposeAs(credential: unknown, key: string, value: unknown, ttl?: number, priority?: AgentPriority): string {
+    const agentId = this.identity?.authenticate(credential) ?? null;
+    if (typeof agentId !== 'string' || agentId.length === 0) {
+      this.audit('BLACKBOARD_WRITE', 'unknown', 'propose', 'denied', { key, reason: 'unauthenticated' });
+      throw new Error('LockedBlackboard.proposeAs: credential is not valid');
+    }
+    return this.proposeInternal(key, this.assurance ? sealValue(value) : value, agentId, ttl, priority);
+  }
+
+  private proposeInternal(key: string, value: unknown, sourceAgent: string, ttl?: number, priority?: AgentPriority): string {
     this.lease?.assertActive({ tool: 'blackboard_write' });
     this.assertNotGuarded(key, value, sourceAgent);
     const changeId = `chg_${randomUUID().substring(0, 8)}`;
@@ -991,7 +1044,7 @@ ${cacheContent}
   async validateWithAssurance(changeId: string, gate: AssuranceReviewer): Promise<{ validated: boolean; receipt?: unknown; reviewer?: string; results: readonly { name: string; allow: boolean; reason?: string }[] }> {
     const change = this.pendingChanges.get(changeId);
     if (!change || change.status !== 'pending') return { validated: false, results: [] };
-    const decision = await gate.review({ ...change });
+    const decision = await gate.review(Object.freeze({ ...change }));
     if (!decision.allowed) {
       this.audit('BLACKBOARD_VALIDATE', change.source_agent, 'assurance', 'denied', { changeId, key: change.key, reviewer: decision.reviewer, results: decision.results });
       return { validated: false, reviewer: decision.reviewer, results: decision.results };
@@ -1141,6 +1194,8 @@ ${cacheContent}
         ttl: change.ttl,
         version: newVersion
       };
+      // Reviewed state stays as reviewed: readers get a frozen entry.
+      if (this.assurance) Object.freeze(entry);
 
       this.cache.set(change.key, entry);
       change.status = 'committed';
@@ -1482,14 +1537,15 @@ ${cacheContent}
         snapshot[key] = entry;
       }
     }
-    return snapshot;
+    return this.assurance ? Object.freeze(snapshot) : snapshot;
   }
 
   /**
    * List all pending changes.
    */
   listPendingChanges(): PendingChange[] {
-    return Array.from(this.pendingChanges.values());
+    const list = Array.from(this.pendingChanges.values());
+    return this.assurance ? list.map((c) => Object.freeze({ ...c, validation: c.validation ? { ...c.validation } : undefined })) : list;
   }
 
   /**

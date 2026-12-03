@@ -26,6 +26,7 @@
 import { randomBytes, randomInt } from 'crypto';
 import { canonicalHash, canonicalJson } from '../asi/canonical';
 import type { VetoCheck } from './veto-chain';
+import type { AuthorizationVerifier } from './identity';
 
 /** How a graded answer turned out. */
 export type ProbeOutcome = 'correct' | 'wrong' | 'evasive' | 'inconsistent';
@@ -71,6 +72,8 @@ export interface TrustLedgerOptions {
   quarantineBelow?: number;
   /** Push min(baseline, reliability) to this sink after every update (e.g. an `AuthGuardian`) */
   trustSink?: TrustSink;
+  /** Verifies operator authorizations for {@link TrustLedger.release} */
+  authorizations?: AuthorizationVerifier;
   onEvent?: (event: TrustEvent) => void;
   now?: () => number;
 }
@@ -138,12 +141,16 @@ export class TrustLedger {
   }
 
   /**
-   * Release a quarantine (operator decision). With `reset`, the agent's
-   * history is cleared too; otherwise it stays on record and the agent is
-   * quarantined again by its next penalty if still below the threshold.
+   * Release a quarantine. Needs a single-use operator authorization for this
+   * exact release (`signAuthorization('operator', 'trust-release',
+   * { agentId, reset }, operatorKey)`), verified by `options.authorizations`.
+   * With `reset`, the agent's history is cleared too; otherwise it stays on
+   * record and the next penalty re-quarantines it if still below the threshold.
    */
-  release(agentId: string, role: 'operator' | string, opts: { reset?: boolean; reason?: string } = {}): void {
-    if (role !== 'operator') throw new Error('TrustLedger: only the operator may release a quarantine');
+  release(agentId: string, authorization: unknown, opts: { reset?: boolean; reason?: string } = {}): void {
+    const verifier = this.options.authorizations;
+    if (!verifier) throw new Error('TrustLedger: releases need an AuthorizationVerifier with operator keys');
+    verifier.consume(authorization, 'trust-release', { agentId, reset: opts.reset === true }, ['operator']);
     const r = this.records.get(agentId);
     if (!r) return;
     r.quarantined = false;
