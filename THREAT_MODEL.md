@@ -64,6 +64,7 @@ or hijack another agent's goal.
 - Agent trust levels are stored in `data/trust_levels.json`; modifications are audit-logged.
 - `ComplianceMonitor` detects behavioural anomalies in real time.
 - `ShellExecutor` runs commands with `spawn(shell: false)` using a parsed argv; `SandboxPolicy` rejects unquoted shell metacharacters before the allowlist match, so a scoped allow such as `git *` cannot be escaped into arbitrary execution (v5.11.0, GHSA-qw6v-5fcf-5666).
+- **Adversarial assurance (opt-in, 7.1+)**: with an `AssuranceGate`, no write reaches shared state without a signed receipt that every veto check passed (sentry detectors, hallucination/quality validator, multi-family BFT consensus, a randomly assigned reviewer). The proposer can never review its own change; direct writes are refused; receipts bind the exact change and cannot be replayed or borrowed. Residual risk: a subtly wrong answer that every check and every evaluator accepts (e.g. a blind spot shared by all model families) still commits — later Phase 7 controls (known-answer spot checks, commit-reveal cross-checks, staged commits) reduce this further.
 
 ### 3.3 Blackboard Poisoning / Context Injection
 

@@ -7,7 +7,7 @@
 [![CodeQL](https://github.com/Jovancoding/Network-AI/actions/workflows/codeql.yml/badge.svg)](https://github.com/Jovancoding/Network-AI/actions/workflows/codeql.yml)
 [![Release](https://img.shields.io/badge/release-v7.0.0-blue.svg)](https://github.com/Jovancoding/Network-AI/releases)
 [![npm](https://img.shields.io/npm/dw/network-ai.svg?label=npm%20downloads)](https://www.npmjs.com/package/network-ai)
-[![Tests](https://img.shields.io/badge/tests-4711%20passing-brightgreen.svg)](#testing)
+[![Tests](https://img.shields.io/badge/tests-4755%20passing-brightgreen.svg)](#testing)
 [![Adapters](https://img.shields.io/badge/frameworks-32%20supported-blueviolet.svg)](#adapter-system)
 [![License](https://img.shields.io/badge/license-MIT-brightgreen.svg)](LICENSE)
 [![Socket](https://socket.dev/api/badge/npm/package/network-ai)](https://socket.dev/npm/package/network-ai/overview)
@@ -208,6 +208,25 @@ const runtime = new AgentRuntime({ policy: { basePath: '.' }, lease: guard, guar
 ### 🔐 Post-quantum signatures (7.0.0+)
 
 Every signature checked with a public key — leases, policies, checkpoints, approvals, audit tree heads, ProofGate capabilities, AuthGuardian tokens — is a **hybrid of Ed25519 and ML-DSA-65** (NIST FIPS 204). Both halves must verify, so a forger has to break classical *and* lattice cryptography. Ed25519-only keys are refused unless you opt in with `NETWORK_AI_PQ_LEGACY=allow` during migration, and the halves are domain-separated so a hybrid signature cannot be downgraded. Symmetric primitives (AES-256-GCM, HMAC-SHA256) are already quantum-safe. Generate keys with `network-ai perpetual keygen <name>`; details in [THREAT_MODEL.md §3.8](THREAT_MODEL.md) and [docs/hardened-deployment.md](docs/hardened-deployment.md).
+
+### 🛂 Adversarial assurance — veto at commit (opt-in)
+
+No software can read an agent's intent, but it can stop a lying or malicious agent's writes before they reach shared state. Attach an `AssuranceGate` and every blackboard commit needs a signed receipt that **all** veto checks passed — sentry detectors (prompt injection, canary leaks), the hallucination/quality validator, BFT consensus across model families, a randomly assigned reviewer, or your own predicates. Direct writes are refused, the proposer can never review its own change, and a check that crashes or hangs is a veto.
+
+```typescript
+import { LockedBlackboard, AssuranceGate, AssuranceVerifier, sentryCheck, consensusCheck, promptInjectionDetector, generateSigningKeyPair } from 'network-ai';
+
+const gate = new AssuranceGate({
+  checks: [sentryCheck([promptInjectionDetector()]), consensusCheck(engine, evaluators)],
+  signingKey: generateSigningKeyPair(),          // keep outside agent processes
+  reviewers: ['auditor-1', 'auditor-2', 'auditor-3'],
+});
+const board = new LockedBlackboard('.', { assurance: new AssuranceVerifier([gate.publicKey]) });
+
+const id = board.propose('result', value, 'agent-7');
+const { validated, receipt } = await board.validateWithAssurance(id, gate);
+if (validated) board.commit(id, undefined, receipt);   // no receipt, no commit
+```
 
 ---
 
@@ -707,9 +726,10 @@ npx ts-node test-perpetual-safety.ts  # Perpetual Runtime: guarded paths, sandbo
 npx ts-node test-perpetual-phase5.ts  # Perpetual Runtime Phase 5: k-of-n, posture, checkpoints, tripwires, relay, attestation, Merkle, core, Lean
 npx ts-node test-perpetual-fuzz.ts    # Seeded fuzzing of every control door (NAI_FUZZ_SEED / NAI_FUZZ_ITERATIONS)
 npm run test:pq                       # Post-quantum signatures (Ed25519 + ML-DSA-65)
+npm run test:assurance                # Adversarial assurance (veto chain at commit)
 ```
 
-**4,711 passing assertions across 48 test suites** (`npm run test:all`):
+**4,755 passing assertions across 49 test suites** (`npm run test:all`):
 
 | Suite | Assertions | Covers |
 |---|---|---|
@@ -758,6 +778,7 @@ npm run test:pq                       # Post-quantum signatures (Ed25519 + ML-DS
 | `test-perpetual-phase5.ts` | 323 | Perpetual Runtime Phase 5: high-risk policies, signers + `--signer-cmd`, human checkpoints, tripwires, posture gate + `doctor`, hardened Node (real permission-model run), k-of-n authorities (I4), vsock relay + microVM runners + spool, attestation (drill 3), capability evaluations, Merkle audit + witness + claims, pure core property tests, Lean model + certificates |
 | `test-perpetual-fuzz.ts` | 44 | Seeded fuzzing of every control door: authority router, egress proxy, relay frames, lease/policy/checkpoint/eval verification, co-signing, Merkle proofs, routes, sandbox requests, tripwire manifests, snapshots |
 | `test-pq-crypto.ts` | 110 | Post-quantum: hybrid Ed25519 + ML-DSA-65 / SLH-DSA tamper/stripping/mixing attacks, legacy Ed25519 gate, strict PEM parsing, known-answer key derivation (cross-checked against independent FIPS 204 and FIPS 205 implementations), split HSM signing, key rotation (proof of possession, chains, authority switch), PQ TLS key-exchange check against live local servers, downgrade attempts on perpetual artifacts, `post-quantum-keys` posture check |
+| `test-assurance.ts` | 43 | Adversarial assurance: veto-chain receipts (binding, tamper, expiry, untrusted gate, required checks), fail-closed checks, random reviewer never the proposer, no-bypass blackboard (direct writes refused, replayed and borrowed receipts refused), prompt injection and canaries planted in shared state, same-model echo chamber rejected by consensus |
 | `test-skill-scripts.ts` | 14 | ClawHub Python skill scripts run against a throwaway project: pending files never resolved or followed (real symlinks on Linux CI; junctions and non-regular entries everywhere), containment by path components |
 | `test-plugin-pins.ts` | 19 | Launchers and run instructions pin `network-ai@<version>`; manifest versions match `package.json`; no floating tags, no `npx` in npm scripts |
 | `test.ts` | 39 | Core orchestrator smoke tests |

@@ -56,6 +56,7 @@
     "test:nemoclaw": "ts-node test-nemoclaw.ts",
     "test:cli": "ts-node test-cli.ts",
     "test:pq": "ts-node test-pq-crypto.ts",
+    "test:assurance": "ts-node test-assurance.ts",
     "test:qa": "ts-node test-qa.ts",
     "test:phase7": "ts-node test-phase7.ts",
     "test:phase8": "ts-node test-phase8.ts",

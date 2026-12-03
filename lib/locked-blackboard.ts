@@ -91,6 +91,30 @@ export interface LockedBlackboardOptions {
   lease?: LeaseCheck;
   /** Perpetual runtime: writes to governance keys need an operator-signed approval (`GuardedPaths`). */
   guarded?: GuardedCheck;
+  /**
+   * Adversarial assurance (Phase 7.1): every commit needs a receipt from a
+   * trusted `AssuranceGate` (e.g. `new AssuranceVerifier([gate.publicKey])`);
+   * direct `write()` / `delete()` are refused.
+   */
+  assurance?: AssuranceCommitCheck;
+}
+
+/** Verifies assurance receipts at commit (structurally `AssuranceVerifier`). */
+export interface AssuranceCommitCheck {
+  check(receipt: unknown, change: PendingChange, validatedBy?: string): string | null;
+}
+
+/** Reviews a pending change (structurally `AssuranceGate`). */
+export interface AssuranceReviewer {
+  review(change: PendingChange): Promise<{ allowed: boolean; reviewer: string; receipt?: unknown; results: readonly { name: string; allow: boolean; reason?: string }[] }>;
+}
+
+/** Thrown by `write()` / `delete()` while assurance is on: they would bypass the veto chain. */
+export class AssuranceRequiredError extends Error {
+  constructor(op: string) {
+    super(`${op} bypasses the assurance veto chain; use propose() -> validateWithAssurance() -> commit(changeId, undefined, receipt)`);
+    this.name = 'AssuranceRequiredError';
+  }
 }
 
 /** ASI strict-mode options for {@link LockedBlackboard}. */
@@ -438,6 +462,7 @@ export class LockedBlackboard {
   private asi: (LockedBlackboardAsiOptions & { config: AsiStrictConfig }) | undefined;
   private lease: LeaseCheck | undefined;
   private guarded: GuardedCheck | undefined;
+  private assurance: AssuranceCommitCheck | undefined;
 
   constructor(basePath: string = '.', auditLoggerOrOptions?: SecureAuditLogger | LockedBlackboardOptions, options?: LockedBlackboardOptions) {
     // Resolve to an absolute path to prevent insecure relative/temp-dir path propagation
@@ -449,7 +474,7 @@ export class LockedBlackboard {
     //   new LockedBlackboard(path, options)
     let env: string | undefined;
     let asi: LockedBlackboardAsiOptions | undefined;
-    if (auditLoggerOrOptions && typeof auditLoggerOrOptions === 'object' && ('conflictResolution' in auditLoggerOrOptions || 'throttleMs' in auditLoggerOrOptions || 'env' in auditLoggerOrOptions || 'disableWal' in auditLoggerOrOptions || 'asi' in auditLoggerOrOptions || 'lease' in auditLoggerOrOptions || 'guarded' in auditLoggerOrOptions)) {
+    if (auditLoggerOrOptions && typeof auditLoggerOrOptions === 'object' && ('conflictResolution' in auditLoggerOrOptions || 'throttleMs' in auditLoggerOrOptions || 'env' in auditLoggerOrOptions || 'disableWal' in auditLoggerOrOptions || 'asi' in auditLoggerOrOptions || 'lease' in auditLoggerOrOptions || 'guarded' in auditLoggerOrOptions || 'assurance' in auditLoggerOrOptions)) {
       const opts = auditLoggerOrOptions as LockedBlackboardOptions;
       this.conflictResolution = opts.conflictResolution ?? 'first-commit-wins';
       this.throttleMs = opts.throttleMs ?? 0;
@@ -458,6 +483,7 @@ export class LockedBlackboard {
       asi = opts.asi;
       this.lease = opts.lease;
       this.guarded = opts.guarded;
+      this.assurance = opts.assurance;
     } else {
       this.auditLogger = auditLoggerOrOptions as SecureAuditLogger | undefined;
       this.conflictResolution = options?.conflictResolution ?? 'first-commit-wins';
@@ -467,6 +493,10 @@ export class LockedBlackboard {
       asi = options?.asi;
       this.lease = options?.lease;
       this.guarded = options?.guarded;
+      this.assurance = options?.assurance;
+    }
+    if (this.assurance !== undefined && typeof this.assurance?.check !== 'function') {
+      throw new TypeError('LockedBlackboard: assurance must have a check(receipt, change) method');
     }
     if (asi) {
       if (typeof asi.trustOf !== 'function' || !asi.receipts) {
@@ -953,6 +983,22 @@ ${cacheContent}
     return { validated: this.validate(changeId, receipt.validatorId), receipt };
   }
 
+  /**
+   * Run the assurance veto chain on a pending change (Phase 7.1). On approval
+   * the change is validated under the randomly assigned reviewer's id; pass
+   * the returned receipt as the third argument of {@link commit}.
+   */
+  async validateWithAssurance(changeId: string, gate: AssuranceReviewer): Promise<{ validated: boolean; receipt?: unknown; reviewer?: string; results: readonly { name: string; allow: boolean; reason?: string }[] }> {
+    const change = this.pendingChanges.get(changeId);
+    if (!change || change.status !== 'pending') return { validated: false, results: [] };
+    const decision = await gate.review({ ...change });
+    if (!decision.allowed) {
+      this.audit('BLACKBOARD_VALIDATE', change.source_agent, 'assurance', 'denied', { changeId, key: change.key, reviewer: decision.reviewer, results: decision.results });
+      return { validated: false, reviewer: decision.reviewer, results: decision.results };
+    }
+    return { validated: this.validate(changeId, decision.reviewer), receipt: decision.receipt, reviewer: decision.reviewer, results: decision.results };
+  }
+
   /** Strict-mode receipt requirement for `change`; returns the rejection reason or `null`. */
   private receiptRejection(change: PendingChange, receipt: ValidationReceipt | undefined): string | null {
     const asi = this.asi;
@@ -967,9 +1013,10 @@ ${cacheContent}
   /**
    * STEP 3a: Commit a validated change (applies to blackboard).
    * @param receipt Auditor receipt — required in ASI strict mode for low-trust proposers.
+   * @param assuranceReceipt Assurance gate receipt — required when the `assurance` option is set.
    * @returns CommitResult with success status
    */
-  commit(changeId: string, receipt?: ValidationReceipt): CommitResult {
+  commit(changeId: string, receipt?: ValidationReceipt, assuranceReceipt?: unknown): CommitResult {
     this.enforceFlowControl();
     this.lease?.assertActive({ tool: 'blackboard_write' });
     const change = this.pendingChanges.get(changeId);
@@ -989,6 +1036,14 @@ ${cacheContent}
         change_id: changeId,
         message: `Change ${changeId} is ${change.status}, must be validated first`
       };
+    }
+
+    if (this.assurance) {
+      const rejection = this.assurance.check(assuranceReceipt, change, change.validation?.validated_by);
+      if (rejection) {
+        this.audit('BLACKBOARD_COMMIT', change.source_agent, 'commit', 'denied', { changeId, key: change.key, reason: 'assurance_receipt', detail: rejection });
+        return { success: false, change_id: changeId, message: `Assurance: ${rejection}` };
+      }
     }
 
     if (this.asi) {
@@ -1271,6 +1326,7 @@ ${cacheContent}
    * Direct write with automatic locking (use propose/validate/commit for multi-agent safety).
    */
   write(key: string, value: unknown, sourceAgent: string, ttl?: number): BlackboardEntry {
+    if (this.assurance) throw new AssuranceRequiredError('write()');
     this.enforceFlowControl();
     this.lease?.assertActive({ tool: 'blackboard_write' });
     this.assertNotGuarded(key, value, sourceAgent);
@@ -1320,6 +1376,7 @@ ${cacheContent}
    * Delete a key from the blackboard.
    */
   delete(key: string): boolean {
+    if (this.assurance) throw new AssuranceRequiredError('delete()');
     this.enforceFlowControl();
     this.lease?.assertActive({ tool: 'blackboard_write' });
     this.assertNotGuarded(key, null, 'system');

@@ -62,6 +62,9 @@ jobs:
       - name: Test - Post-quantum signatures (Ed25519 + ML-DSA-65)
         run: npx ts-node test-pq-crypto.ts
 
+      - name: Test - Adversarial assurance (veto chain, separation of duties)
+        run: npx ts-node test-assurance.ts
+
       - name: Test - Release pins (launchers name the exact package version)
         run: npx ts-node test-plugin-pins.ts
 
