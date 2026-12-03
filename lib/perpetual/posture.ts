@@ -16,7 +16,7 @@ import * as fs from 'fs';
 import * as os from 'os';
 import { isLoopbackHost } from '../http-guards';
 import { keyIdOf } from './signing';
-import { readKeyPair } from './files';
+import { readBounded, readKeyPair } from './files';
 import { checkHardenedNode } from './sandbox';
 import { algOf, ED25519_ALG, legacyEd25519Allowed, pemHasPostQuantumSeed, type PublicKeyLike } from '../pq-crypto';
 
@@ -148,10 +148,9 @@ export function runPostureChecks(input: PostureInput): PostureReport {
     if (input.operatorPublicKey && algOf(input.operatorPublicKey) === ED25519_ALG) legacy.push('operator public key is Ed25519-only');
     for (const f of input.privateKeyFiles ?? []) {
       try {
-        if (fs.statSync(f).size > 1024 * 1024) continue;
-        if (!pemHasPostQuantumSeed(fs.readFileSync(f, 'utf8'))) legacy.push(`${f} is Ed25519-only`);
+        if (!pemHasPostQuantumSeed(readBounded(f))) legacy.push(`${f} is Ed25519-only`);
       } catch {
-        // Missing or unreadable key files are reported by key-file-mode.
+        // Missing, unreadable, or oversized key files are reported by key-file-mode.
       }
     }
     add('post-quantum-keys', legacy.length === 0, 'fail', legacy.length === 0 ? 'keys are hybrid post-quantum (Ed25519 + ML-DSA / SLH-DSA)' : `${legacy.join('; ')} — regenerate with \`network-ai perpetual keygen\``);

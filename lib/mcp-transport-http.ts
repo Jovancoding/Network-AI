@@ -30,6 +30,7 @@ import type { MCPToolDefinition, BlackboardToolResult } from './mcp-blackboard-t
 import type { McpToolProvider } from './mcp-transport-sse';
 import { McpCombinedBridge } from './mcp-transport-sse';
 import { isLoopbackHost } from './http-guards';
+import { PACKAGE_VERSION } from './package-version';
 
 // Lazy-load http to avoid pulling in node:http unless this transport is used
 let _http: typeof import('node:http') | undefined;
@@ -430,7 +431,7 @@ export class McpStreamableServer {
               resources: { subscribe: false, listChanged: false },
               prompts: { listChanged: false },
             },
-            serverInfo: { name: this._bridge.name ?? 'network-ai', version: '1.0.0' },
+            serverInfo: { name: this._bridge.name ?? 'network-ai', version: PACKAGE_VERSION },
           });
 
         case 'notifications/initialized':

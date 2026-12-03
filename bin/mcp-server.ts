@@ -11,7 +11,7 @@
  *
  * Options:
  *   --port <n>           TCP port to listen on (default: 3001)
- *   --host <h>           Hostname to bind to   (default: 0.0.0.0)
+ *   --host <h>           Hostname to bind to   (default: 127.0.0.1)
  *   --board <name>       Named blackboard to expose (default: main)
  *   --ceiling <n>        Initial FederatedBudget token ceiling (default: 1_000_000)
  *   --no-budget          Disable budget tools
@@ -29,7 +29,6 @@
  *   http://localhost:3001/tools     (list all tools)
  *
  * @module bin/mcp-server
- * @version 4.0.13
  */
 
 import {
@@ -50,6 +49,7 @@ import { createServerIdentityBlackboard } from '../lib/mcp-bridge';
 import { ExtendedMcpTools } from '../lib/mcp-tools-extended';
 import { ControlMcpTools } from '../lib/mcp-tools-control';
 import { ContextMcpTools } from '../lib/mcp-tools-context';
+import { PACKAGE_VERSION } from '../lib/package-version';
 
 // ============================================================================
 // ARGUMENT PARSING
@@ -116,7 +116,7 @@ function parseArgs(argv: string[]): ServerArgs {
 
 function printHelp(): void {
   console.log(`
-network-ai-server — Network-AI MCP Server v4.0.13
+network-ai-server — Network-AI MCP Server v${PACKAGE_VERSION}
 
 Usage: npx ts-node bin/mcp-server.ts [options]
 
@@ -219,7 +219,7 @@ async function main(): Promise<void> {
     console.log = (...a: unknown[]) => process.stderr.write(a.join(' ') + '\n');
   }
 
-  console.log(`\n[network-ai-server] Starting MCP Server v4.0.13`);
+  console.log(`\n[network-ai-server] Starting MCP Server v${PACKAGE_VERSION}`);
   console.log(`[network-ai-server] Board: ${args.board} | Mode: ${args.stdio ? 'stdio' : `SSE (port ${args.port})`}`);
 
   // --------------------------------------------------------------------------

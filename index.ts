@@ -1,13 +1,12 @@
 /**
  * SwarmOrchestrator - Multi-Agent Orchestration Framework for TypeScript/Node.js
  *
- * Connects 12 AI frameworks (LangChain, AutoGen, CrewAI, OpenAI Assistants, LlamaIndex,
- * Semantic Kernel, Haystack, DSPy, Agno, MCP, OpenClaw) via a shared atomic blackboard,
- * FSM governance, per-agent token budget enforcement, and HMAC audit trails.
+ * Connects agent frameworks (LangChain, AutoGen, CrewAI, OpenAI, Claude, Gemini,
+ * MCP, A2A, and more — see `adapters/`) via a shared atomic blackboard, FSM
+ * governance, per-agent token budgets, and signed audit trails.
  * OpenClaw skill interface is implemented for backward compatibility.
  *
  * @module SwarmOrchestrator
- * @version 4.0.17
  * @license MIT
  */
 

@@ -46,6 +46,12 @@ export interface TrustRecord {
   updatedAt: number;
 }
 
+/** Persisted {@link TrustLedger} state (see `exportState` / `restoreState`). */
+export interface TrustLedgerState {
+  v: 'nai-trust-ledger-v1';
+  records: TrustRecord[];
+}
+
 /** Where effective trust is pushed (structurally `AuthGuardian`). */
 export interface TrustSink {
   getTrustLevel(agentId: string): number;
@@ -167,6 +173,40 @@ export class TrustLedger {
   snapshot(agentId?: string): TrustRecord[] {
     const list = agentId !== undefined ? [this.records.get(agentId)].filter((r): r is TrustRecord => !!r) : [...this.records.values()];
     return list.map((r) => ({ ...r }));
+  }
+
+  /**
+   * Plain-data state to persist across restarts (quarantines and history).
+   * Store it where agents cannot write; restore it with {@link restoreState}.
+   */
+  exportState(): TrustLedgerState {
+    return { v: 'nai-trust-ledger-v1', records: this.snapshot() };
+  }
+
+  /**
+   * Restore an {@link exportState} snapshot into this (empty) ledger, e.g. at
+   * startup. Reliability is recomputed from the counts; quarantines stay
+   * latched; restored trust is pushed to the trust sink.
+   */
+  restoreState(state: TrustLedgerState): void {
+    if (this.records.size > 0) throw new Error('TrustLedger.restoreState: the ledger already has records');
+    const s = JSON.parse(JSON.stringify(state)) as TrustLedgerState;
+    if (!s || s.v !== 'nai-trust-ledger-v1' || !Array.isArray(s.records) || s.records.length > MAX_AGENTS) throw new TypeError('TrustLedger.restoreState: malformed state');
+    const count = (n: unknown) => typeof n === 'number' && Number.isSafeInteger(n) && n >= 0;
+    const restored: TrustRecord[] = [];
+    for (const x of s.records) {
+      if (!x || typeof x.agentId !== 'string' || !AGENT.test(x.agentId) || ![x.correct, x.wrong, x.evasive, x.inconsistent].every(count) || typeof x.quarantined !== 'boolean' || !(x.baseline >= 0 && x.baseline <= 1)) {
+        throw new TypeError('TrustLedger.restoreState: malformed record');
+      }
+      const r: TrustRecord = { agentId: x.agentId, correct: x.correct, wrong: x.wrong, evasive: x.evasive, inconsistent: x.inconsistent, reliability: 0, quarantined: x.quarantined, baseline: x.baseline, updatedAt: Number.isFinite(x.updatedAt) ? x.updatedAt : 0 };
+      r.reliability = this.reliabilityOf(r);
+      if (r.reliability < this.quarantineBelow) r.quarantined = true;
+      restored.push(r);
+    }
+    for (const r of restored) {
+      this.records.set(r.agentId, r);
+      this.push(r);
+    }
   }
 
   private reliabilityOf(r: TrustRecord): number {

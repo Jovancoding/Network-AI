@@ -40,6 +40,8 @@ import {
   readJsonFile,
   readKeyPair,
   readPublicKey,
+  readBounded,
+  Tpm2ToolsAnchor,
   readRoleSecrets,
   signBudgetPolicy,
   signCheckpoint,
@@ -1053,10 +1055,7 @@ perpetualCmd.command('hybrid-sign')
     try {
       const pub = readPublicKey(opts.pub);
       if (!isHybridPublicKey(pub)) throw new Error('--pub must be a hybrid public key');
-      const small = (file: string) => {
-        if (fs.statSync(file).size > 64 * 1024) throw new Error(`${file} is too large for a key file`);
-        return fs.readFileSync(file, 'utf8');
-      };
+      const small = (file: string) => readBounded(file, 64 * 1024);
       let signer: Signer;
       if (opts.key !== undefined) {
         if (opts.ed25519Key || opts.ed25519Cmd || opts.pqSeed || opts.pqCmd) throw new Error('give --key, or the two halves, not both');
@@ -1163,8 +1162,11 @@ perpetualCmd.command('authority')
   .option('--attestation-pub <file>', 'public key of the measured-boot quoting key (reference "custom" attestation verifier)')
   .option('--peer-pub <files...>', 'public keys of the other authorities in the policy\'s authorityQuorum (needed to co-sign)')
   .option('--operator-rotation <files...>', 'signed operator-key rotations to follow from --operator-pub, oldest first (`perpetual rotate`)')
+  .option('--state <file>', 'signed state file so revocations, the stop latch, pause, spend, and lease sequences survive a restart (recommended)')
+  .option('--state-init', 'first start only: create --state if it does not exist (otherwise a missing file starts the authority paused)')
+  .option('--state-pcr <n>', 'TPM PCR (0–15, dedicated) that anchors --state so an older copy cannot be restored; needs tpm2-tools. The authority starts paused after a reboot', (v: string) => Number.parseInt(v, 10))
   .option('--accept-risk <ids...>', 'start despite these failed posture checks (audited)')
-  .action((opts: { operatorRotation?: string[]; operatorPub: string; authorityKey?: string; signerCmd?: string; signerArg?: string[]; signerPub?: string; policy: string; port: number; host: string; allowRemote?: boolean; tlsTerminated?: boolean; agentUser?: string; attestationPub?: string; peerPub?: string[]; acceptRisk?: string[] }, cmd: Command) => {
+  .action((opts: { operatorRotation?: string[]; operatorPub: string; authorityKey?: string; signerCmd?: string; signerArg?: string[]; signerPub?: string; policy: string; port: number; host: string; allowRemote?: boolean; tlsTerminated?: boolean; agentUser?: string; attestationPub?: string; peerPub?: string[]; state?: string; stateInit?: boolean; statePcr?: number; acceptRisk?: string[] }, cmd: Command) => {
     const g = cmd.optsWithGlobals<{ data: string; json: boolean }>();
     const auditFile = path.join(resolveData(g), 'perpetual_audit.jsonl');
     try {
@@ -1189,8 +1191,10 @@ perpetualCmd.command('authority')
         policy: signedPolicy,
         attestationVerifiers: opts.attestationPub ? [new SignedQuoteVerifier(readPublicKey(opts.attestationPub))] : [],
         peerAuthorityKeys: (opts.peerPub ?? []).map((f) => readPublicKey(f)),
+        ...(opts.state ? { state: { file: opts.state, init: opts.stateInit === true, ...(opts.statePcr !== undefined ? { anchor: new Tpm2ToolsAnchor({ pcr: opts.statePcr }) } : {}) } } : {}),
         onEvent: (event) => appendJsonl(auditFile, { source: 'lease-authority', ...event }),
       });
+      if (!opts.state) process.stderr.write('warning: no --state file; a restart forgets revocations, the stop latch, pause, and spend\n');
       const server = authority.startServer(opts.port, readRoleSecrets(), { host: opts.host, allowRemote: opts.allowRemote === true });
       server.on('error', (err) => die(err.message));
       server.on('listening', () => {

@@ -19,6 +19,7 @@
 
 import type { MCPToolDefinition, BlackboardToolResult } from './mcp-blackboard-tools';
 import type { McpToolProvider } from './mcp-transport-sse';
+import { PACKAGE_VERSION } from './package-version';
 
 // ============================================================================
 // DEPENDENCY INTERFACES
@@ -442,7 +443,7 @@ export class ControlMcpTools implements McpToolProvider {
       ok: true,
       tool: 'orchestrator_info',
       data: {
-        version: '4.0.3',
+        version: PACKAGE_VERSION,
         config: snapshot,
         agents: {
           registered: this._agentRegistry?.size ?? 0,

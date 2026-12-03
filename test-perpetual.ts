@@ -41,8 +41,12 @@ import {
   verifyLease,
   verifySignedPolicy,
   writeKeyPair,
+  SoftwareAnchor,
+  TRIPWIRE_SOURCE,
+  pcrExtend,
+  signKeyRotation,
 } from './lib/perpetual';
-import type { Heartbeat, LeaseDecision, LeaseTransport, RenewalPolicy, SignedBudgetPolicy, SignedGuardedApproval, SignedLease, SignedPolicy } from './lib/perpetual';
+import type { Heartbeat, LeaseAuthorityOptions, LeaseDecision, LeaseTransport, RenewalPolicy, SignedBudgetPolicy, SignedGuardedApproval, SignedLease, SignedPolicy } from './lib/perpetual';
 import { AgentRuntime } from './lib/agent-runtime';
 import { GovernedModelGateway } from './lib/model-gateway';
 import { LockedBlackboard } from './lib/locked-blackboard';
@@ -650,11 +654,153 @@ async function testCli(): Promise<void> {
 }
 
 // ---------------------------------------------------------------------------
+// Durable authority state
+// ---------------------------------------------------------------------------
+
+function testDurableState(): void {
+  section('Durable authority state: a restart cannot undo a stop');
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'nai-authstate-'));
+  try {
+    const clock = new Clock();
+    const operator = generateSigningKeyPair();
+    const authorityKey = generateSigningKeyPair();
+    const file = path.join(dir, 'authority.state.json');
+    const stopWhen = { sentryAlertAtOrAbove: 'critical' as const, onCanaryFailure: true, onHealthFailing: true, tripwire: true };
+    const signed = signPolicy(basePolicy({ stopWhen }, clock.wall), operator);
+    const make = (state: LeaseAuthorityOptions['state'] = { file }, extra: Partial<LeaseAuthorityOptions> = {}) =>
+      new LeaseAuthority({ operatorPublicKey: operator.publicKey, authorityKey, policy: signed, now: () => clock.wall, state, ...extra });
+    const granted = (d: LeaseDecision) => (d.granted ? d.lease : null);
+
+    const a1 = make({ file, init: true });
+    const leaseA = granted(a1.issue('run-a'));
+    const renewed = leaseA && granted(a1.renew(hb(leaseA, clock.wall, { spentUsd: 3, spentTokens: 500 })));
+    const leaseB = granted(a1.issue('run-b'));
+    a1.revoke({ runId: 'run-b' }, 'operator', 'operator stop');
+    assert(!!renewed && !!leaseB && fs.existsSync(file), 'first start with init creates the state file');
+
+    const a2 = make();
+    const runA = a2.status('run-a')[0];
+    assert(runA?.spentUsd === 3 && runA.spentTokens === 500 && runA.sequence === 2, 'spend and lease sequence survive a restart', JSON.stringify(runA));
+    assert(a2.status('run-b')[0]?.state === 'revoked' && !a2.issue('run-b').granted && a2.leaseStatus(leaseB!.claims.leaseId) === 'inactive', 'a revoked run stays revoked after a restart');
+    const renewedAfter = granted(a2.renew(hb(renewed!, clock.wall)));
+    assert(renewedAfter?.claims.sequence === 3, 'a live run keeps renewing across a restart');
+
+    a2.reportAlert('critical', TRIPWIRE_SOURCE, 'sentry', 'tripwire');
+    const a3 = make();
+    const afterTrip = a3.issue('run-c');
+    assert(!afterTrip.granted && /halted/.test(afterTrip.reason ?? ''), 'the tripwire latch survives a restart', afterTrip.reason);
+    a3.resume('operator');
+    a3.pause('operator', 'maintenance');
+    const a4 = make();
+    assert(!a4.issue('run-c').granted && a4.status('run-a')[0]?.state === 'revoked', 'pause survives a restart');
+    a4.resume('operator');
+    assert(make().issue('run-c').granted, 'an operator resume is durable too');
+
+    const fresh = path.join(dir, 'never-created.json');
+    const missing = new LeaseAuthority({ operatorPublicKey: operator.publicKey, authorityKey, policy: signed, now: () => clock.wall, state: { file: fresh } });
+    const m = missing.issue('run-x');
+    assert(!m.granted && /state not restored: state file is missing/.test(m.reason ?? ''), 'a missing state file (no init) starts the authority paused', m.reason);
+    missing.resume('operator');
+    assert(missing.issue('run-x').granted, 'the operator can resume after reviewing');
+
+    const tampered = JSON.parse(fs.readFileSync(file, 'utf8')) as { state: { data: { runs: [string, { spentUsd: number }][] } } };
+    for (const [, r] of tampered.state.data.runs) r.spentUsd = 0;
+    fs.writeFileSync(file, JSON.stringify(tampered));
+    const t = make().issue('run-d');
+    assert(!t.granted && /signature is invalid/.test(t.reason ?? ''), 'a tampered state file starts the authority paused', t.reason);
+    assert(fs.readdirSync(dir).some((f) => f.startsWith('authority.state.json.rejected-')), 'the rejected file is kept for inspection');
+
+    const foreign = new LeaseAuthority({ operatorPublicKey: operator.publicKey, authorityKey: generateSigningKeyPair(), policy: signed, now: () => clock.wall, state: { file } });
+    const f = foreign.issue('run-e');
+    assert(!f.granted && /another authority/.test(f.reason ?? ''), 'a state file from another authority is rejected', f.reason);
+
+    // Rollback: an older copy put back in place no longer matches the anchor register.
+    const anchored = path.join(dir, 'anchored.json');
+    const anchor = new SoftwareAnchor();
+    const b1 = make({ file: anchored, init: true, anchor });
+    b1.issue('run-r');
+    const older = fs.readFileSync(anchored);
+    b1.revoke({ runId: 'run-r' }, 'operator');
+    assert(make({ file: anchored, anchor }).status('run-r')[0]?.state === 'revoked', 'an anchored state restores normally');
+    fs.writeFileSync(anchored, older);
+    const rolled = make({ file: anchored, anchor }).issue('run-s');
+    assert(!rolled.granted && /anchor register/.test(rolled.reason ?? ''), 'restoring an older state file is detected (anchor)', rolled.reason);
+    const rebootAnchor = new SoftwareAnchor();
+    const rebootedAuth = make({ file: anchored, anchor: rebootAnchor });
+    const rebooted = rebootedAuth.issue('run-s');
+    assert(!rebooted.granted && /anchor register/.test(rebooted.reason ?? ''), 'after a reboot (reset register) the authority starts paused');
+    // Review finding: resuming after a reboot must not wipe what the authentic file recorded.
+    const bAnchor = new SoftwareAnchor();
+    const bFile = path.join(dir, 'reboot.json');
+    const p1 = make({ file: bFile, init: true, anchor: bAnchor });
+    const live = granted(p1.issue('run-live'));
+    p1.renew(hb(live!, clock.wall, { spentUsd: 9.5, spentTokens: 7 }));
+    p1.issue('run-gone');
+    p1.revoke({ runId: 'run-gone' }, 'operator');
+    const afterReboot = make({ file: bFile, anchor: new SoftwareAnchor() });
+    afterReboot.resume('operator');
+    const liveRun = afterReboot.status('run-live')[0];
+    assert(!afterReboot.issue('run-gone').granted && afterReboot.status('run-gone')[0]?.state === 'revoked', 'after a reboot and operator resume, a revoked run stays revoked');
+    assert(liveRun?.spentUsd === 9.5 && liveRun.sequence === 2, 'after a reboot and operator resume, spend and sequence are kept', JSON.stringify(liveRun));
+    assert(!fs.readdirSync(dir).some((f) => f.startsWith('reboot.json.rejected-')), 'an authentic file is restored, not discarded');
+    const unreadable = { id: 'down', read: (): string => { throw new Error('TPM busy'); }, extend: () => undefined };
+    throwsSync(() => make({ file: bFile, anchor: unreadable }), 'an unreadable register refuses to start (nothing is discarded)');
+    assert(fs.existsSync(bFile), 'the state file is untouched when the register cannot be read');
+
+    // A failed save fails the call and halts.
+    const failing = path.join(dir, 'failing.json');
+    let broken = false;
+    let reg = '0'.repeat(64);
+    const flaky = { id: 'flaky', read: () => reg, extend: (d: string) => { if (broken) throw new Error('register unavailable'); reg = pcrExtend(reg, d); } };
+    const c1 = make({ file: failing, init: true, anchor: flaky });
+    broken = true;
+    throwsSync(() => c1.issue('run-f'), 'a save failure fails the request instead of handing out an unrecorded lease', (e) => /state could not be saved/.test(String(e)));
+    assert(c1.leaseStatus('anything') === 'inactive', 'and halts the authority');
+
+    // Operator-key rotations and policies accepted at runtime survive a restart.
+    const rotFile = path.join(dir, 'rotation.json');
+    const r1 = make({ file: rotFile, init: true });
+    const newOperator = generateSigningKeyPair();
+    r1.rotateOperatorKey(signKeyRotation({ role: 'operator', now: clock.wall }, operator, newOperator), 'operator');
+    clock.advance(1_000);
+    const p2 = signPolicy(basePolicy({ stopWhen, policyId: 'policy-two' }, clock.wall), newOperator);
+    r1.installPolicy(p2, 'operator');
+    const r2 = make({ file: rotFile });
+    assert(r2.operatorKeyId === keyIdOf(newOperator.publicKey) && r2.effectivePolicy().policyId === 'policy-two', 'a runtime key rotation and installed policy survive a restart');
+    clock.advance(1_000);
+    const p3 = signPolicy(basePolicy({ stopWhen, policyId: 'policy-three' }, clock.wall), newOperator);
+    r2.tighten({ leaseTtlMs: 30_000 }, 'operator');
+    const r3 = make({ file: rotFile }, { policy: p3 });
+    assert(r3.effectivePolicy().policyId === 'policy-three' && r3.effectivePolicy().leaseTtlMs === 60_000, 'a newer policy passed at startup is installed (clears tightening)');
+
+    // Review finding: a retired key cannot override a runtime rotation by signing a newer competing one.
+    const cFile = path.join(dir, 'conflict.json');
+    const k1 = generateSigningKeyPair();
+    const c0 = make({ file: cFile, init: true });
+    c0.rotateOperatorKey(signKeyRotation({ role: 'operator', now: clock.wall }, operator, k1), 'operator');
+    c0.tighten({ leaseTtlMs: 30_000 }, 'operator');
+    clock.advance(1_000);
+    const kx = generateSigningKeyPair();
+    const rogue = signKeyRotation({ role: 'operator', now: clock.wall }, operator, kx);
+    const evil = signPolicy(basePolicy({ stopWhen, policyId: 'evil' }, clock.wall), kx);
+    const cAfter = make({ file: cFile }, { operatorKeyRotations: [rogue], policy: evil });
+    const cr = cAfter.issue('run-k');
+    assert(!cr.granted && /does not follow/.test(cr.reason ?? '') && cAfter.effectivePolicy().policyId !== 'evil' && cAfter.effectivePolicy().leaseTtlMs === 30_000, 'a competing rotation signed by the retired key latches and installs nothing', cr.reason);
+    const legit = signKeyRotation({ role: 'operator', now: clock.wall }, k1, generateSigningKeyPair());
+    const c2 = make({ file: cFile }, { operatorKeyRotations: [signKeyRotation({ role: 'operator', now: clock.wall - 1_000 }, operator, k1), legit] });
+    assert(c2.operatorKeyId === legit.rotation.toKeyId, 'a configured chain that passes through the persisted key is accepted');
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+}
+
+// ---------------------------------------------------------------------------
 
 async function main(): Promise<void> {
   process.stdout.write('PERPETUAL RUNTIME (PHASE 1) TESTS\n');
   testSigning();
   testAuthority();
+  testDurableState();
   await testGuard();
   await testHttp();
   await testProxy();

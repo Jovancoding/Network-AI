@@ -79,7 +79,7 @@ export { LeaseGuard, HttpLeaseTransport, QuorumLeaseTransport, verifyLeaseWith }
 export type { LeaseTransport, CosignTransport, HaltTrigger, LeaseGuardOptions } from './lease-guard';
 export { EgressProxy, encodeLeaseHeader, LEASE_HEADER_MAX_BYTES } from './egress-proxy';
 export type { EgressRoute, EgressEvent, EgressProxyOptions } from './egress-proxy';
-export { writeKeyPair, writeSplitKeyPair, readPublicKey, readKeyPair, readJsonFile, loadRoutes, readRoleSecrets, ROLE_SECRET_ENV, SENTRY_SECRET_ENV_PREFIX } from './files';
+export { writeKeyPair, writeSplitKeyPair, readPublicKey, readKeyPair, readBounded, readJsonFile, loadRoutes, readRoleSecrets, ROLE_SECRET_ENV, SENTRY_SECRET_ENV_PREFIX } from './files';
 export type { WrittenKeyPair, WrittenSplitKeyPair } from './files';
 
 // Phase 2 — containment, guarded paths, sentry swarm
@@ -104,6 +104,8 @@ export type { CapabilityEval, SignedCapabilityEval } from './capability-eval';
 export { MerkleAuditLog, FileWitness, leafHashOf, verifyInclusion, verifyConsistency, verifyTreeHead, classifyClaim } from './merkle-audit';
 export type { TreeHead, SignedTreeHead, ClaimProof, ClaimStatus } from './merkle-audit';
 export { AnchoredAuditLog, SoftwareAnchor, Tpm2ToolsAnchor, pcrExtend, anchorDigest, verifyAnchorJournal } from './tpm-anchor';
+export { AUTHORITY_STATE_MAX_BYTES } from './authority-state';
+export type { AuthorityStateOptions } from './authority-state';
 export type { MeasurementAnchor, AnchorJournalEntry, RootedLog, CommandRunner } from './tpm-anchor';
 export { ShirudoAttestationVerifier, ShieldGovernance, ShieldedSandboxRunner, shirudoHostStatus, shirudoNonce, shirudoRunner } from './shirudo';
 export type { ShirudoRunner, ShirudoStatus, ShirudoAttestationOptions, ShieldProposal, BuiltShield, ShieldEvent, ShieldGovernanceOptions } from './shirudo';

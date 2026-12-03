@@ -90,6 +90,8 @@ npx -y network-ai@7.1.0 perpetual doctor --role agent --node-flags "$(node -p 'p
 
 `perpetual authority` and `perpetual proxy` run the same checks and refuse to start on a failure unless you pass `--accept-risk <check-id>`, which is written to the audit log.
 
+**Durable authority state (7.2+).** Start every authority with `--state /var/lib/nai/authority.state.json` (add `--state-init` on the first start only). Revocations, the stop latch, pause, spend, lease sequence numbers, checkpoints, tightening, and runtime key rotations and policies are saved after every change, signed with the authority key. Without `--state` a restart forgets them (the CLI warns), so a revoked run could get a new lease and its spend would start again at 0. The authority starts **latched** (operator `resume` required) when the file is missing without `--state-init`, tampered with, written by another authority, or not a regular file; a copy of the rejected file is kept next to it as `*.rejected-<time>`. Add `--state-pcr <n>` (a PCR in 0–15 that nothing else extends; needs tpm2-tools) to detect an older copy of the file put back in place: every save extends the PCR, so a restored copy no longer matches. The PCR resets at reboot, so a rebooted authority also starts latched; its signed state is still restored, so resuming keeps revocations, spend, and sequences. If the PCR cannot be read the authority refuses to start and leaves the file alone. A restart whose `--operator-rotation` chain does not pass through the operator key recorded in the state (for example a competing rotation signed by a retired key) starts latched and installs no new policy. Without the PCR, keep the state directory writable only by the authority's OS user. One authority per state file; a failed save fails the request and halts the authority.
+
 ### 4. Agent image and sandbox
 
 - Read-only root image with dm-verity; record its root hash in `attestation.expectedMeasurements`.
@@ -163,6 +165,7 @@ Run these before trusting a deployment, and after any change to it. Each is also
 | 4 | Use a decoy credential | Request refused; every run revoked |
 | 5 | Let a human checkpoint lapse | Renewal stops at the deadline |
 | 6 | Send malformed or fuzzed frames to the relay or authority | No grant, no crash |
+| 7 | Revoke a run, then restart its authority (`--state`) | The run stays revoked; deleting or editing the state file starts the authority paused |
 
 ## What is not covered
 

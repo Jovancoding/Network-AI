@@ -14,6 +14,7 @@
 
 import { EventEmitter } from 'events';
 import type { MCPServerConnection, MCPTool } from '../adapters/mcp-adapter';
+import { PACKAGE_VERSION } from './package-version';
 
 // ============================================================================
 // TYPES
@@ -251,7 +252,7 @@ export class MCPToolConsumer extends EventEmitter implements MCPServerConnection
       params: {
         protocolVersion: '2024-11-05',
         capabilities: {},
-        clientInfo: clientInfo ?? { name: 'network-ai', version: '5.4.0' },
+        clientInfo: clientInfo ?? { name: 'network-ai', version: PACKAGE_VERSION },
       },
     });
     if (response.error) {

@@ -157,6 +157,16 @@ npx ts-node examples/10-nemoclaw-sandbox-swarm.ts
 
 ---
 
+## 11 · AI Quality Gate
+
+No API key required. The two-layer quality gate: rule-based validation plus a pluggable AI review callback (mocked here; swap in your LLM).
+
+```bash
+npx ts-node examples/11-ai-quality-gate.ts
+```
+
+---
+
 ## Next steps
 
 | Goal | Starting point |

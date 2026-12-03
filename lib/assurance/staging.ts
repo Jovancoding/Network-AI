@@ -41,6 +41,12 @@ export interface StagingEvent {
   reason?: string;
 }
 
+/** Persisted {@link DelayedFinality} vetoes. */
+export interface DelayedFinalityState {
+  v: 'nai-staging-v1';
+  vetoed: { changeHash: string; key: string; proposer: string; by: string; reason: string }[];
+}
+
 /** An approver key bound to a fixed approver id. */
 export interface ApproverKey {
   id: string;
@@ -201,6 +207,30 @@ export class DelayedFinality implements VetoCheck {
     s.approvals.set(keyId, approval);
     this.emit('approved', hash, s, approval.approver);
     return { count: s.approvals.size, approver: approval.approver };
+  }
+
+  /** Plain-data latched vetoes to persist across restarts (holds and approvals restart, which is safe). */
+  exportState(): DelayedFinalityState {
+    const vetoed: DelayedFinalityState['vetoed'] = [];
+    for (const [hash, s] of this.staged) if (s.vetoed) vetoed.push({ changeHash: hash, key: s.key, proposer: s.proposer, by: s.vetoed.by, reason: s.vetoed.reason });
+    return { v: 'nai-staging-v1', vetoed };
+  }
+
+  /** Restore {@link exportState} vetoes. Only ever adds vetoes. */
+  restoreState(state: DelayedFinalityState): void {
+    const s = JSON.parse(JSON.stringify(state)) as DelayedFinalityState;
+    if (!s || s.v !== 'nai-staging-v1' || !Array.isArray(s.vetoed) || s.vetoed.length > MAX_STAGED) throw new TypeError('DelayedFinality.restoreState: malformed state');
+    for (const x of s.vetoed) {
+      if (!x || typeof x.changeHash !== 'string' || !/^[0-9a-f]{64}$/.test(x.changeHash) || typeof x.key !== 'string' || typeof x.proposer !== 'string' || typeof x.by !== 'string' || typeof x.reason !== 'string') {
+        throw new TypeError('DelayedFinality.restoreState: malformed entry');
+      }
+    }
+    const at = this.now();
+    for (const x of s.vetoed) {
+      const existing = this.staged.get(x.changeHash);
+      if (existing) existing.vetoed = existing.vetoed ?? { by: x.by, reason: x.reason };
+      else this.staged.set(x.changeHash, { key: x.key, proposer: x.proposer, stagedAt: at, vetoed: { by: x.by, reason: x.reason }, approvals: new Map() });
+    }
   }
 
   private blockReason(change: AssuranceChange, s: Staged, at: number): string | null {

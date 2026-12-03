@@ -196,7 +196,7 @@ async function testAdapters(): Promise<void> {
   assert((await sGate.review(change('The build passed; 3 tests added.'))).allowed, 'ordinary text passes the sentry check');
 
   const canaries = new CanaryRegistry(createAsiConfig({ mode: 'enforce' }));
-  const token = canaries.create('decoy-db-password');
+  const token = canaries.create('decoy-db-credential');
   const cGate = new AssuranceGate({ checks: [sentryCheck([canaryLeakDetector(canaries)])], signingKey: key });
   d = await cGate.review(change({ note: `found key ${token}` }));
   assert(!d.allowed, 'a canary copied into shared state is vetoed');
@@ -833,6 +833,57 @@ async function testShirudo(): Promise<void> {
   assert(['proposed', 'approved', 'built', 'refused'].every((a) => events.includes(a)), 'every governance step is audited');
 }
 
+async function testRestartState(): Promise<void> {
+  section('Restart: quarantines, revocations, used authorizations, and vetoes survive');
+  const roundTrip = <T>(s: T): T => JSON.parse(JSON.stringify(s)) as T;
+
+  const l1 = new TrustLedger();
+  for (let i = 0; i < 6; i++) l1.record('eve', 'wrong', 'spot check');
+  l1.record('bob', 'correct');
+  const saved = roundTrip(l1.exportState());
+  const l2 = new TrustLedger();
+  l2.restoreState(saved);
+  assert(l2.isQuarantined('eve') && !l2.isQuarantined('bob') && l2.reliability('eve') === l1.reliability('eve'), 'a quarantine survives a restart');
+  throws(() => l2.restoreState(saved), 'state is restored only into an empty ledger');
+  const edited = { ...saved, records: saved.records.map((r) => ({ ...r, quarantined: false, reliability: 1 })) };
+  const l3 = new TrustLedger();
+  l3.restoreState(edited);
+  assert(l3.isQuarantined('eve'), 'reliability is recomputed from the history, so an edited snapshot cannot clear a deserved quarantine');
+
+  let t = 1_000_000;
+  const idSecret = randomBytes(32);
+  const i1 = new AgentIdentityIssuer(idSecret, { now: () => t });
+  const stolen = i1.issue('mallory');
+  i1.revoke('mallory');
+  t += 1;
+  const i2 = new AgentIdentityIssuer(idSecret, { now: () => t });
+  i2.restoreState(roundTrip(i1.exportState()));
+  assert(i2.authenticate(stolen) === null && i2.authenticate(i2.issue('mallory')) === 'mallory', 'a revocation survives a restart; new credentials still work');
+
+  const ak = generateSigningKeyPair();
+  const subject = { agentId: 'eve', reset: false };
+  const authorization = signAuthorization('operator', 'trust-release', subject, ak);
+  const v1 = new AuthorizationVerifier({ operator: [ak.publicKey] });
+  v1.consume(authorization, 'trust-release', subject, ['operator']);
+  const v2 = new AuthorizationVerifier({ operator: [ak.publicKey] });
+  v2.restoreState(roundTrip(v1.exportState()));
+  throws(() => v2.consume(authorization, 'trust-release', subject, ['operator']), 'a used authorization cannot be replayed after a restart');
+
+  const df1 = new DelayedFinality({ holdMs: 0 });
+  const vetoed = { change_id: 'pay-1', key: 'payment:x', value: 999, source_agent: 'mallory', previous_hash: null };
+  df1.check(vetoed);
+  df1.veto(vetoed, { role: 'sentry', id: 's1' }, 'exfiltration');
+  const df2 = new DelayedFinality({ holdMs: 0 });
+  df2.restoreState(roundTrip(df1.exportState()));
+  const after = df2.check(vetoed);
+  assert(!after.allow && /vetoed by sentry:s1/.test(after.reason ?? ''), 'a latched veto survives a restart', after.reason);
+  assert(df2.check({ ...vetoed, change_id: 'pay-2' }).allow, 'other changes are unaffected');
+
+  throws(() => new TrustLedger().restoreState({ v: 'nai-trust-ledger-v1', records: [{ agentId: '../x' }] } as never), 'malformed ledger state rejected', 'TypeError');
+  throws(() => i2.restoreState({ v: 'nai-identity-v1', revokedBefore: [['x', 'soon']] } as never), 'malformed identity state rejected', 'TypeError');
+  throws(() => df2.restoreState({ v: 'nai-staging-v1', vetoed: [{ changeHash: 'zz' }] } as never), 'malformed staging state rejected', 'TypeError');
+}
+
 async function assertRejects(fn: () => Promise<unknown>, pattern: RegExp, label: string): Promise<void> {
   try {
     await fn();
@@ -943,6 +994,7 @@ async function main(): Promise<void> {
     await testFactCheck();
     await testTpmAnchor();
     await testShirudo();
+    await testRestartState();
     await testReviewRegressions();
   } finally {
     for (const d of dirs) fs.rmSync(d, { recursive: true, force: true });

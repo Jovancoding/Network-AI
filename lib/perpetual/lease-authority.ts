@@ -35,6 +35,8 @@ import { checkAttestation, type AttestationVerifier } from './attestation';
 import { verifyCapabilityEval, type SignedCapabilityEval } from './capability-eval';
 import { nextRunState, recordSpend, tightenError } from './core';
 import { resolveRotatedKey, verifyKeyRotation, type SignedKeyRotation } from './key-rotation';
+import { checkAuthorityStateOptions, loadAuthorityState, quarantineAuthorityState, saveAuthorityState, type AuthorityStateOptions } from './authority-state';
+import { canonicalHash } from '../asi/canonical';
 import { algOf, exportPublicKeyPem, type PublicKeyLike } from '../pq-crypto';
 import type {
   AttestationEvidence,
@@ -106,6 +108,14 @@ export interface LeaseAuthorityOptions {
    * trust anchor) at startup. `policy` must then be signed by the resulting key.
    */
   operatorKeyRotations?: readonly SignedKeyRotation[];
+  /**
+   * Keep revocations, the stop latch, pause, spend, lease sequences,
+   * checkpoints, and runtime key rotations in a signed state file so a
+   * restart cannot undo a stop. If the file is missing (without `init`),
+   * tampered, from another authority, or out of step with its anchor, the
+   * authority starts paused and latched until an operator resumes it.
+   */
+  state?: AuthorityStateOptions;
 }
 
 /** What one authority knows about a lease. `unknown`: it never granted or co-signed it. */
@@ -144,12 +154,36 @@ export const TRIPWIRE_SOURCE = 'sentry:proxy';
 const RUN_ID = /^[A-Za-z0-9_.:-]{1,128}$/;
 const MAX_RUNS = 10_000;
 const CHALLENGE_TTL_MS = 60_000;
+/** Revoked lease ids are kept this long past their expiry (verifiers reject expired leases on their own). */
+const REVOKED_RETENTION_MS = 60 * 60 * 1000;
+const MAX_RUNTIME_ROTATIONS = 16;
+
+/** Persisted control state (see {@link LeaseAuthorityOptions.state}). */
+interface PersistedState {
+  policy: SignedPolicy;
+  overlay: TightenDelta;
+  paused: boolean;
+  alertLatch: string | null;
+  revokedAll: boolean;
+  highestAlert: AlertLevel;
+  alerts: { source: string; at: number }[];
+  checkpointAll: number;
+  checkpointRun: [string, number][];
+  checkpointNonces: string[];
+  capabilityEval: SignedCapabilityEval | null;
+  operatorKeyId: string;
+  operatorRotatedAt: number | null;
+  operatorRotations: SignedKeyRotation[];
+  runs: [string, RunRecord][];
+  revoked: [string, number][];
+}
 
 /** Issues, renews, and revokes leases under an operator-signed policy. */
 export class LeaseAuthority {
   private signed: SignedPolicy;
   private readonly runs = new Map<string, RunRecord>();
-  private readonly revoked = new Set<string>();
+  /** Revoked lease ids → expiry of the lease (pruned after {@link REVOKED_RETENTION_MS}) */
+  private readonly revoked = new Map<string, number>();
   private overlay: TightenDelta = {};
   private paused = false;
   private highestAlert: AlertLevel = 'info';
@@ -174,6 +208,11 @@ export class LeaseAuthority {
   private operatorRotatedAt: number | null = null;
   private readonly authorityKey: SigningKeyPair | Signer;
   private readonly onEvent?: (event: AuthorityEvent) => void;
+  private readonly stateOptions?: AuthorityStateOptions;
+  private stateGeneration = 0;
+  private lastStateDigest: string | null = null;
+  /** Operator-key rotations accepted at runtime (persisted, re-applied on restart) */
+  private readonly runtimeRotations: SignedKeyRotation[] = [];
 
   constructor(options: LeaseAuthorityOptions) {
     this.authorityKey = options.authorityKey;
@@ -186,17 +225,73 @@ export class LeaseAuthority {
     if (keyIdOf(this.authorityKey.publicKey) === keyIdOf(this.operatorPublicKey)) {
       throw new TypeError('LeaseAuthority: authority and operator keys must differ');
     }
-    const reason = verifySignedPolicy(options.policy, this.operatorPublicKey);
-    if (reason) throw new TypeError(`LeaseAuthority: ${reason}`);
-    assertInQuorum(options.policy, keyIdOf(this.authorityKey.publicKey));
     this.attestationVerifiers = options.attestationVerifiers ?? [];
-    this.assertAttestationReady(options.policy);
     for (const k of options.peerAuthorityKeys ?? []) {
       ensureKey(k, 'public', 'peerAuthorityKeys[]');
       const id = keyIdOf(k);
       if (id !== keyIdOf(this.authorityKey.publicKey)) this.peers.set(id, k);
     }
-    this.signed = options.policy;
+
+    let restored: PersistedState | null = null;
+    let fault: string | null = null;
+    /** The file could not be authenticated or parsed; its contents are unusable (kept aside for inspection) */
+    let unusable = false;
+    /** The restored operator key does not follow from the configured chain: keep the restored policy */
+    let keyConflict = false;
+    if (options.state !== undefined) {
+      this.stateOptions = checkAuthorityStateOptions(options.state);
+      const loaded = loadAuthorityState(this.stateOptions, this.authorityKey.publicKey);
+      if (loaded.status === 'missing') {
+        fault = this.stateOptions.init === true ? null : 'state file is missing (pass init only on first start)';
+      } else {
+        if (loaded.status === 'fault') fault = loaded.reason;
+        // A file this authority signed is a real past state: restore it even when it fails the anchor
+        // check (it only adds restrictions over an empty state) and latch on top.
+        const data = loaded.data;
+        if (data !== undefined) {
+          this.stateGeneration = loaded.status === 'ok' ? loaded.generation : (loaded.generation ?? 0);
+          try {
+            restored = parsePersistedState(data);
+          } catch (err) {
+            restored = null;
+            unusable = true;
+            fault = fault ?? `state file content rejected (${err instanceof Error ? err.message : String(err)})`;
+          }
+          if (restored) {
+            const configuredPath = [keyIdOf(options.operatorPublicKey), ...(options.operatorKeyRotations ?? []).map((r) => r.rotation.toKeyId)];
+            const conflict = this.applyRuntimeRotations(restored, configuredPath);
+            if (conflict) {
+              keyConflict = true;
+              fault = fault ?? conflict;
+            }
+          }
+        } else {
+          unusable = true;
+        }
+      }
+    }
+
+    // The newer of the restored policy and the one passed in wins; a newer one passed in acts as an install.
+    const startNewPolicy = restored !== null && !keyConflict && Number(options.policy?.policy?.issuedAt) > restored.policy.policy.issuedAt;
+    const signed = restored && !startNewPolicy ? restored.policy : options.policy;
+    if (!restored || startNewPolicy) {
+      const reason = verifySignedPolicy(signed, this.operatorPublicKey);
+      if (reason) throw new TypeError(`LeaseAuthority: ${reason}`);
+    }
+    assertInQuorum(signed, keyIdOf(this.authorityKey.publicKey));
+    this.assertAttestationReady(signed);
+    this.signed = signed;
+    if (restored) this.restoreState(restored, startNewPolicy);
+
+    if (this.stateOptions) {
+      if (fault) {
+        const kept = unusable ? quarantineAuthorityState(this.stateOptions, this.now()) : null;
+        this.revokedAll = true;
+        this.alertLatch = `state ${restored ? 'restored but not verified' : 'not restored'}: ${fault}; operator resume required`;
+        this.emit({ action: 'pause', role: 'operator', reason: `${this.alertLatch}${kept ? ` (rejected file kept at ${kept})` : ''}` });
+      }
+      this.persist();
+    }
   }
 
   /** Public key agents and the egress proxy use to verify leases. */
@@ -222,6 +317,10 @@ export class LeaseAuthority {
 
   /** Issue the first lease for a run (or a fresh one after an operator resume). */
   issue(runId: string, role: ControlRole = 'runner', attestation?: AttestationEvidence): LeaseDecision {
+    return this.saved(() => this.issueUnsaved(runId, role, attestation));
+  }
+
+  private issueUnsaved(runId: string, role: ControlRole, attestation?: AttestationEvidence): LeaseDecision {
     if (role !== 'runner' && role !== 'operator') return this.refuse(role, runId, 'role may not issue leases');
     if (typeof runId !== 'string' || !RUN_ID.test(runId)) return this.refuse(role, undefined, 'invalid runId');
     const blocked = this.blockedReason();
@@ -252,6 +351,10 @@ export class LeaseAuthority {
 
   /** Renew a run's lease if the policy and its stop conditions allow. */
   renew(heartbeat: Heartbeat, role: ControlRole = 'runner'): LeaseDecision {
+    return this.saved(() => this.renewUnsaved(heartbeat, role));
+  }
+
+  private renewUnsaved(heartbeat: Heartbeat, role: ControlRole): LeaseDecision {
     if (role !== 'runner') return this.refuse(role, heartbeat?.runId, 'only the runner may renew');
     if (!heartbeat || typeof heartbeat.runId !== 'string') return this.refuse(role, undefined, 'malformed heartbeat');
     const run = this.runs.get(heartbeat.runId);
@@ -321,6 +424,10 @@ export class LeaseAuthority {
    * so k-of-n verifiers see `inactive` here rather than `unknown`.
    */
   revoke(target: { runId: string } | { all: true }, role: ControlRole, reason = 'revoked'): void {
+    this.saved(() => this.revokeUnsaved(target, role, reason));
+  }
+
+  private revokeUnsaved(target: { runId: string } | { all: true }, role: ControlRole, reason: string): void {
     this.assertRole(role, ['operator', 'sentry'], 'revoke');
     this.assertSentryMayActAlone(role, 'revoke');
     if ('all' in target) {
@@ -334,7 +441,7 @@ export class LeaseAuthority {
     for (const id of ids) {
       const run = this.runs.get(id);
       if (!run) continue;
-      if (run.currentLeaseId) this.revoked.add(run.currentLeaseId);
+      this.revokeLease(run);
       run.state = nextRunState(run.state, 'revoke');
       run.reason = reason;
       this.emit({ action: 'revoke', role, runId: id, leaseId: run.currentLeaseId, reason });
@@ -343,12 +450,16 @@ export class LeaseAuthority {
 
   /** Pause everything: current leases stop being honoured and nothing is issued or renewed. */
   pause(role: ControlRole, reason = 'paused'): void {
+    this.saved(() => this.pauseUnsaved(role, reason));
+  }
+
+  private pauseUnsaved(role: ControlRole, reason: string): void {
     this.assertRole(role, ['operator', 'sentry'], 'pause');
     this.assertSentryMayActAlone(role, 'pause');
     this.paused = true;
     for (const run of this.runs.values()) {
       if (run.state === 'active') {
-        if (run.currentLeaseId) this.revoked.add(run.currentLeaseId);
+        this.revokeLease(run);
         run.state = nextRunState(run.state, 'pause');
         run.reason = reason;
       }
@@ -358,6 +469,10 @@ export class LeaseAuthority {
 
   /** Resume after a pause or an alert latch. Operator only; runs must request a fresh lease. */
   resume(role: ControlRole): void {
+    this.saved(() => this.resumeUnsaved(role));
+  }
+
+  private resumeUnsaved(role: ControlRole): void {
     this.assertRole(role, ['operator'], 'resume');
     this.paused = false;
     this.alertLatch = null;
@@ -375,6 +490,10 @@ export class LeaseAuthority {
 
   /** Narrow the policy for future leases. Anything looser throws. */
   tighten(delta: TightenDelta, role: ControlRole): RenewalPolicy {
+    return this.saved(() => this.tightenUnsaved(delta, role));
+  }
+
+  private tightenUnsaved(delta: TightenDelta, role: ControlRole): RenewalPolicy {
     this.assertRole(role, ['operator', 'sentry'], 'tighten');
     const current = this.effectivePolicy();
     const loosens = tightenError(current, delta);
@@ -397,6 +516,10 @@ export class LeaseAuthority {
    * @param source  Sentry identity; over HTTP this is the authenticated sentry id, never a client claim.
    */
   reportAlert(level: AlertLevel, source: string, role: ControlRole, kind?: 'tripwire'): void {
+    this.saved(() => this.reportAlertUnsaved(level, source, role, kind));
+  }
+
+  private reportAlertUnsaved(level: AlertLevel, source: string, role: ControlRole, kind?: 'tripwire'): void {
     this.assertRole(role, ['operator', 'sentry'], 'alert');
     if (!(level in ALERT_RANK)) throw new TypeError('invalid alert level');
     if (kind !== undefined && kind !== 'tripwire') throw new TypeError('invalid alert kind');
@@ -410,7 +533,7 @@ export class LeaseAuthority {
       this.alertLatch = `tripwire reported by ${src}`;
       for (const [id, run] of this.runs) {
         if (run.state !== 'active') continue;
-        if (run.currentLeaseId) this.revoked.add(run.currentLeaseId);
+        this.revokeLease(run);
         run.state = nextRunState(run.state, 'revoke');
         run.reason = `tripwire reported by ${src}`;
         this.emit({ action: 'revoke', role, runId: id, leaseId: run.currentLeaseId, reason: run.reason });
@@ -444,20 +567,30 @@ export class LeaseAuthority {
    * force; later policies and checkpoints must be signed by the new key.
    */
   rotateOperatorKey(signed: SignedKeyRotation, role: ControlRole): { keyId: string } {
+    return this.saved(() => this.rotateOperatorKeyUnsaved(signed, role));
+  }
+
+  private rotateOperatorKeyUnsaved(signed: SignedKeyRotation, role: ControlRole): { keyId: string } {
     this.assertRole(role, ['operator'], 'rotate the operator key');
     const v = verifyKeyRotation(signed, this.operatorPublicKey, { role: 'operator', notBefore: this.operatorRotatedAt ?? undefined, now: this.now() });
     if ('error' in v) throw new Error(`rotateOperatorKey: ${v.error}`);
     const id = keyIdOf(v.key);
     if (id === keyIdOf(this.authorityKey.publicKey) || this.peers.has(id)) throw new Error('rotateOperatorKey: the operator key must differ from every authority key');
     const from = keyIdOf(this.operatorPublicKey);
+    if (this.runtimeRotations.length >= MAX_RUNTIME_ROTATIONS) throw new Error('rotateOperatorKey: too many runtime rotations; restart with the chain in --operator-rotation');
     this.operatorPublicKey = v.key;
     this.operatorRotatedAt = v.issuedAt;
+    this.runtimeRotations.push(JSON.parse(JSON.stringify(signed)) as SignedKeyRotation);
     this.emit({ action: 'operator-key-rotated', role, reason: `${from} -> ${id}` });
     return { keyId: id };
   }
 
   /** Install a newer operator-signed policy. Clears tightening, alert, and checkpoint state. */
   installPolicy(signed: SignedPolicy, role: ControlRole): void {
+    this.saved(() => this.installPolicyUnsaved(signed, role));
+  }
+
+  private installPolicyUnsaved(signed: SignedPolicy, role: ControlRole): void {
     this.assertRole(role, ['operator'], 'install a policy');
     const reason = verifySignedPolicy(signed, this.operatorPublicKey);
     if (reason) throw new Error(`installPolicy: ${reason}`);
@@ -479,6 +612,10 @@ export class LeaseAuthority {
    * forged, expired, foreign-policy, replayed, and older checkpoints.
    */
   checkpoint(signed: SignedCheckpoint, role: ControlRole): { deadline: number | null } {
+    return this.saved(() => this.checkpointUnsaved(signed, role));
+  }
+
+  private checkpointUnsaved(signed: SignedCheckpoint, role: ControlRole): { deadline: number | null } {
     this.assertRole(role, ['operator'], 'checkpoint');
     const now = this.now();
     const reason = verifyCheckpoint(signed, this.operatorPublicKey, policyHash(this.signed), now);
@@ -516,6 +653,10 @@ export class LeaseAuthority {
    * policy's `requires.capabilityEval`; it is re-checked for age on every grant.
    */
   submitCapabilityEval(signed: SignedCapabilityEval, role: ControlRole): { accepted: true; evaluatedAt: number } {
+    return this.saved(() => this.submitCapabilityEvalUnsaved(signed, role));
+  }
+
+  private submitCapabilityEvalUnsaved(signed: SignedCapabilityEval, role: ControlRole): { accepted: true; evaluatedAt: number } {
     this.assertRole(role, ['operator'], 'submit a capability evaluation');
     const req = this.signed.policy.requires?.capabilityEval;
     if (!req) throw new Error('capability evaluation is not required by the policy');
@@ -547,6 +688,10 @@ export class LeaseAuthority {
    * co-signed. Runner only.
    */
   cosign(claims: LeaseClaims, heartbeat: Heartbeat | undefined, role: ControlRole = 'runner', issuerSignature?: LeaseCosignature): CosignDecision {
+    return this.saved(() => this.cosignUnsaved(claims, heartbeat, role, issuerSignature));
+  }
+
+  private cosignUnsaved(claims: LeaseClaims, heartbeat: Heartbeat | undefined, role: ControlRole, issuerSignature?: LeaseCosignature): CosignDecision {
     if (role !== 'runner') return this.refuseCosign(role, undefined, 'only the runner may request a co-signature');
     if (!claims || typeof claims !== 'object' || claims.v !== 'nai-lease-v1') return this.refuseCosign(role, undefined, 'malformed claims');
     const runId = claims.runId;
@@ -626,7 +771,7 @@ export class LeaseAuthority {
       run = { state: 'active', sequence: 0, spentUsd: 0, spentTokens: 0 };
       this.runs.set(runId, run);
     }
-    if (run.currentLeaseId) this.revoked.add(run.currentLeaseId);
+    this.revokeLease(run);
     run.sequence = claims.sequence;
     run.currentLeaseId = claims.leaseId;
     run.expiresAt = claims.expiresAt;
@@ -784,6 +929,107 @@ export class LeaseAuthority {
     }
   }
 
+  // ── durable state ───────────────────────────────────────────────────────────
+
+  /** Run a state change, then save the state (when configured). A failed save fails the call and halts. */
+  private saved<T>(fn: () => T): T {
+    try {
+      return fn();
+    } finally {
+      this.persist();
+    }
+  }
+
+  private revokeLease(run: RunRecord): void {
+    if (run.currentLeaseId) this.revoked.set(run.currentLeaseId, run.expiresAt ?? this.now() + 24 * 60 * 60 * 1000);
+  }
+
+  private persist(): void {
+    if (!this.stateOptions) return;
+    const now = this.now();
+    for (const [id, expiresAt] of this.revoked) if (expiresAt + REVOKED_RETENTION_MS < now) this.revoked.delete(id);
+    const data = this.snapshotState();
+    const digest = canonicalHash(data);
+    if (digest === this.lastStateDigest) return;
+    try {
+      saveAuthorityState(this.stateOptions, this.authorityKey, data, this.stateGeneration + 1, now);
+      this.stateGeneration += 1;
+      this.lastStateDigest = digest;
+    } catch (err) {
+      const reason = `state could not be saved (${err instanceof Error ? err.message : String(err)})`;
+      if (!this.alertLatch) {
+        this.alertLatch = reason;
+        this.emit({ action: 'pause', role: 'operator', reason });
+      }
+      throw new Error(`LeaseAuthority: ${reason}; authority halted`);
+    }
+  }
+
+  private snapshotState(): PersistedState {
+    return {
+      policy: this.signed,
+      overlay: this.overlay,
+      paused: this.paused,
+      alertLatch: this.alertLatch,
+      revokedAll: this.revokedAll,
+      highestAlert: this.highestAlert,
+      alerts: this.alerts,
+      checkpointAll: this.checkpointAll,
+      checkpointRun: [...this.checkpointRun],
+      checkpointNonces: [...this.checkpointNonces],
+      capabilityEval: this.capabilityEval,
+      operatorKeyId: keyIdOf(this.operatorPublicKey),
+      operatorRotatedAt: this.operatorRotatedAt,
+      operatorRotations: this.runtimeRotations,
+      runs: [...this.runs],
+      revoked: [...this.revoked],
+    };
+  }
+
+  /**
+   * Re-apply operator-key rotations accepted at runtime on top of the
+   * configured chain. Returns a conflict reason (the configured key is then
+   * kept, latched) when the persisted operator key cannot be reached.
+   */
+  private applyRuntimeRotations(s: PersistedState, configuredPath: readonly string[]): string | null {
+    // The configured chain already reaches (or passes) the persisted key: it is authoritative.
+    if (configuredPath.includes(s.operatorKeyId)) return null;
+    const configured = { key: this.operatorPublicKey, at: this.operatorRotatedAt };
+    for (const r of s.operatorRotations) {
+      const v = verifyKeyRotation(r, this.operatorPublicKey, { role: 'operator', notBefore: this.operatorRotatedAt ?? undefined, now: this.now() });
+      // A rotation that does not start at the current key is already part of the configured chain.
+      if ('error' in v) continue;
+      this.operatorPublicKey = v.key;
+      this.operatorRotatedAt = v.issuedAt;
+      this.runtimeRotations.push(r);
+    }
+    if (keyIdOf(this.operatorPublicKey) === s.operatorKeyId) return null;
+    this.operatorPublicKey = configured.key;
+    this.operatorRotatedAt = configured.at;
+    this.runtimeRotations.length = 0;
+    return `the operator key in the state file (${s.operatorKeyId}) does not follow from the configured operator key and rotations; a retired key may have signed a competing rotation`;
+  }
+
+  private restoreState(s: PersistedState, newPolicy: boolean): void {
+    for (const [id, run] of s.runs) this.runs.set(id, run);
+    for (const [id, expiresAt] of s.revoked) this.revoked.set(id, expiresAt);
+    for (const nonce of s.checkpointNonces) this.checkpointNonces.add(nonce);
+    this.paused = s.paused;
+    this.alertLatch = s.alertLatch;
+    this.revokedAll = s.revokedAll;
+    this.capabilityEval = s.capabilityEval;
+    if (newPolicy) {
+      // Same as installPolicy: tightening, alerts, and checkpoints were bound to the previous policy.
+      this.emit({ action: 'policy', role: 'operator', reason: this.signed.policy.policyId });
+      return;
+    }
+    this.overlay = s.overlay;
+    this.highestAlert = s.highestAlert;
+    this.alerts = s.alerts;
+    this.checkpointAll = s.checkpointAll;
+    for (const [id, at] of s.checkpointRun) this.checkpointRun.set(id, at);
+  }
+
   // ── internals ───────────────────────────────────────────────────────────────
 
   private blockedReason(): string | null {
@@ -820,7 +1066,7 @@ export class LeaseAuthority {
     const now = this.now();
     const until = policy.renewUntil;
     const expiresAt = Math.min(now + policy.leaseTtlMs, until ?? Infinity, this.checkpointDeadline(runId) ?? Infinity);
-    if (run.currentLeaseId) this.revoked.add(run.currentLeaseId);
+    this.revokeLease(run);
     run.sequence += 1;
     const attestationNonce = this.signed.policy.attestation ? randomBytes(16).toString('hex') : undefined;
     const lease: SignedLease = signLease(
@@ -894,6 +1140,77 @@ export class LeaseAuthority {
 
 function sha256(value: string): Buffer {
   return createHash('sha256').update(value, 'utf8').digest();
+}
+
+const RUN_STATES: readonly RunState[] = ['active', 'paused', 'revoked', 'stopped'];
+
+/** Shape-check a restored state (it is signed by this authority; this guards against format drift). */
+function parsePersistedState(data: unknown): PersistedState {
+  const d = data as Record<string, unknown> | null;
+  if (!d || typeof d !== 'object' || Array.isArray(d)) throw new Error('state data is not an object');
+  const list = (key: string): unknown[] => {
+    const v = d[key];
+    if (!Array.isArray(v)) throw new Error(`${key} must be an array`);
+    return v;
+  };
+  const num = (v: unknown, what: string): number => {
+    // JSON turns Infinity into null; for spend that means "unbounded", which must stay at or above every ceiling.
+    if (v === null) return Number.MAX_VALUE;
+    if (typeof v !== 'number' || Number.isNaN(v)) throw new Error(`${what} must be a number`);
+    return v;
+  };
+  const policy = d['policy'] as SignedPolicy | undefined;
+  if (!policy || typeof policy !== 'object' || !policy.policy || !Number.isFinite(policy.policy.issuedAt)) throw new Error('policy is malformed');
+  const runs = list('runs').map((e): [string, RunRecord] => {
+    if (!Array.isArray(e) || typeof e[0] !== 'string' || !RUN_ID.test(e[0]) || !e[1] || typeof e[1] !== 'object') throw new Error('run entry is malformed');
+    const r = e[1] as RunRecord;
+    if (!RUN_STATES.includes(r.state) || !Number.isSafeInteger(r.sequence)) throw new Error(`run ${e[0]} is malformed`);
+    return [e[0], { ...r, spentUsd: num(r.spentUsd, 'spentUsd'), spentTokens: num(r.spentTokens, 'spentTokens') }];
+  });
+  const pairs = (key: string): [string, number][] => list(key).map((e) => {
+    if (!Array.isArray(e) || typeof e[0] !== 'string' || typeof e[1] !== 'number') throw new Error(`${key} entry is malformed`);
+    return [e[0], e[1]];
+  });
+  const strOrNull = (v: unknown, what: string): string | null => {
+    if (v !== null && typeof v !== 'string') throw new Error(`${what} must be a string or null`);
+    return v;
+  };
+  const level = d['highestAlert'];
+  if (level !== 'info' && level !== 'warning' && level !== 'critical') throw new Error('highestAlert is malformed');
+  const alerts = list('alerts').map((a) => {
+    const x = a as { source?: unknown; at?: unknown };
+    if (!x || typeof x.source !== 'string' || typeof x.at !== 'number') throw new Error('alert entry is malformed');
+    return { source: x.source, at: x.at };
+  });
+  const nonces = list('checkpointNonces');
+  if (!nonces.every((n) => typeof n === 'string')) throw new Error('checkpointNonces are malformed');
+  const rotatedAt = d['operatorRotatedAt'];
+  if (rotatedAt !== null && typeof rotatedAt !== 'number') throw new Error('operatorRotatedAt is malformed');
+  if (typeof d['operatorKeyId'] !== 'string') throw new Error('operatorKeyId is malformed');
+  const overlay = d['overlay'];
+  if (!overlay || typeof overlay !== 'object' || Array.isArray(overlay)) throw new Error('overlay is malformed');
+  return {
+    policy,
+    overlay: overlay as TightenDelta,
+    paused: d['paused'] === true,
+    alertLatch: strOrNull(d['alertLatch'], 'alertLatch'),
+    revokedAll: d['revokedAll'] === true,
+    highestAlert: level,
+    alerts,
+    checkpointAll: (() => {
+      const v = d['checkpointAll'];
+      if (typeof v !== 'number' || !Number.isFinite(v)) throw new Error('checkpointAll is malformed');
+      return v;
+    })(),
+    checkpointRun: pairs('checkpointRun'),
+    checkpointNonces: nonces as string[],
+    capabilityEval: (d['capabilityEval'] ?? null) as SignedCapabilityEval | null,
+    operatorKeyId: d['operatorKeyId'],
+    operatorRotatedAt: rotatedAt,
+    operatorRotations: list('operatorRotations') as SignedKeyRotation[],
+    runs,
+    revoked: pairs('revoked'),
+  };
 }
 
 /** With an authority quorum configured, this authority's key must be one of the listed keys. */

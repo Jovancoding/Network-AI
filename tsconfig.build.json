@@ -1,14 +1,18 @@
 {
   "extends": "./tsconfig.json",
   "compilerOptions": {
-    "noEmit": false
+    "noEmit": false,
+    "sourceMap": false,
+    "declarationMap": false
   },
   "exclude": [
     "node_modules",
     "dist",
     "test*.ts",
     "setup.ts",
+    "run.ts",
     "run-tests.ts",
-    "examples/output"
+    "demo-*.ts",
+    "examples"
   ]
 }

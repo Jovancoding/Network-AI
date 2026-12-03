@@ -43,6 +43,7 @@ import {
 import type { MCPToolDefinition, BlackboardToolResult } from './mcp-blackboard-tools';
 import type { ProofGate } from './asi/proof-gate';
 import type { FormalProof } from './asi/types';
+import { PACKAGE_VERSION } from './package-version';
 
 // Lazy-loaded network modules — deferred so that importing this file does not
 // pull in node:http / node:https unless the SSE transport is actually used.
@@ -152,7 +153,7 @@ export class McpCombinedBridge {
           return this._ok(id, {
             protocolVersion: '2024-11-05',
             capabilities: { tools: {} },
-            serverInfo: { name: this.name ?? 'network-ai', version: '4.0.13' },
+            serverInfo: { name: this.name ?? 'network-ai', version: PACKAGE_VERSION },
           });
 
         // Client signals it's ready — notification (no response needed, but

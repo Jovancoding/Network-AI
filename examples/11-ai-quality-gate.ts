@@ -5,10 +5,10 @@
  *   Layer 1 -- Rule-based validator (instant, deterministic)
  *   Layer 2 -- AI review callback (pluggable, async)
  *
- * Run with: npx ts-node test-ai-quality.ts
+ * Run with: npx ts-node examples/11-ai-quality-gate.ts
  */
 
-import { QualityGateAgent, AIReviewCallback } from './lib/blackboard-validator';
+import { QualityGateAgent, AIReviewCallback } from '../lib/blackboard-validator';
 
 // --- Simulated AI reviewer (replace with real LLM call) -------------------
 const mockAIReviewer: AIReviewCallback = async (key, value, entryType, context) => {

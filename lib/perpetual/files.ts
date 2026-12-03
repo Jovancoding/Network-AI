@@ -128,11 +128,17 @@ export function writeSplitKeyPair(dir: string, name: string, scheme: PqScheme = 
   return { keyId: keyIdOf(publicKey), publicKeyPath, pqSeedPath, ...(ed25519KeyPath ? { ed25519KeyPath } : {}) };
 }
 
-function readBounded(file: string): string {
+/**
+ * Read a text file of at most `maxBytes`. The size is checked on the opened
+ * descriptor and the same descriptor is read, so the file cannot be swapped
+ * between the check and the read.
+ */
+export function readBounded(file: string, maxBytes: number = MAX_FILE_BYTES): string {
+  if (!Number.isSafeInteger(maxBytes) || maxBytes < 1) throw new TypeError('readBounded: maxBytes must be a positive integer');
   const resolved = path.resolve(file);
   const fd = fs.openSync(resolved, 'r');
   try {
-    if (fs.fstatSync(fd).size > MAX_FILE_BYTES) throw new Error(`${resolved} is larger than ${MAX_FILE_BYTES} bytes`);
+    if (fs.fstatSync(fd).size > maxBytes) throw new Error(`${resolved} is larger than ${maxBytes} bytes`);
     return fs.readFileSync(fd, 'utf8');
   } finally {
     fs.closeSync(fd);

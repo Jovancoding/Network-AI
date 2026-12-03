@@ -215,68 +215,12 @@
         "reason": "False positive — compiled output of telemetry-provider. No direct network calls; the OTel exporter is supplied by the caller. Flagged by Socket.dev's transitive import-graph analysis only."
       },
       {
-        "path": "dist/esm/adapters/a2a-adapter.js",
-        "reason": "Intentional — ESM build output of A2AAdapter. It talks only to agent endpoints explicitly registered by the user."
-      },
-      {
-        "path": "dist/esm/adapters/codex-adapter.js",
-        "reason": "Intentional — ESM build output of CodexAdapter. It talks to OpenAI or a caller-provided base URL."
-      },
-      {
-        "path": "dist/esm/adapters/custom-adapter.js",
-        "reason": "Intentional — ESM build output of CustomAdapter. It calls a caller-supplied endpoint as part of documented BYOC adapter behavior."
-      },
-      {
-        "path": "dist/esm/adapters/minimax-adapter.js",
-        "reason": "Intentional — ESM build output of MiniMaxAdapter. It talks to MiniMax endpoints as configured by the caller."
-      },
-      {
-        "path": "dist/esm/adapters/pydantic-ai-adapter.js",
-        "reason": "Intentional — ESM build output of PydanticAIAdapter. Uses fetch for outbound HTTP calls to caller-supplied PydanticAI endpoints."
-      },
-      {
-        "path": "dist/esm/lib/approval-inbox.js",
-        "reason": "Intentional — ESM build output of ApprovalInbox. The HTTP approval server binds to 127.0.0.1 by default and supports a required bearer secret (5.12.2); flagged via transitive imports, it makes no direct outbound fetch calls."
-      },
-      {
-        "path": "dist/esm/lib/control-plane.js",
-        "reason": "Intentional — ESM build output of ControlPlane; flagged via transitive imports. It makes no direct outbound HTTP calls."
-      },
-      {
-        "path": "dist/esm/lib/dashboard-server.js",
-        "reason": "Intentional — ESM build output of DashboardServer; flagged via transitive imports. It makes no direct outbound HTTP calls via fetch."
-      },
-      {
-        "path": "dist/esm/lib/mcp-tool-consumer.js",
-        "reason": "Intentional — ESM build output of McpToolConsumer. Uses fetch for HTTP/SSE MCP transport to a caller-configured MCP server URL."
-      },
-      {
-        "path": "dist/esm/lib/swarm-transport.js",
-        "reason": "Intentional — ESM build output of SwarmTransport. Uses fetch to relay messages to a caller-configured HTTP endpoint."
-      },
-      {
-        "path": "dist/esm/lib/work-tree-dashboard.js",
-        "reason": "Intentional — ESM build output of WorkTreeDashboard; flagged via transitive imports. It makes no direct outbound HTTP calls."
-      },
-      {
         "path": "dist/adapters/a2a-adapter.d.ts",
         "reason": "False positive — TypeScript declaration file; contains no executable code and makes no network calls. Flagged because the corresponding .js implementation uses fetch."
       },
       {
         "path": "dist/lib/approval-inbox.d.ts",
         "reason": "False positive — TypeScript declaration file; contains no executable code and makes no network calls. Flagged via import-graph association with the .js implementation."
-      },
-      {
-        "path": "dist/esm/adapters/aps-adapter.js",
-        "reason": "Intentional — ESM build output of APSAdapter. It talks only to a caller-configured verifier endpoint when that verification mode is enabled."
-      },
-      {
-        "path": "dist/esm/adapters/hermes-adapter.js",
-        "reason": "Intentional — ESM build output of HermesAdapter. Uses fetch for its built-in OpenAI-compatible completion transport; calls only the URL supplied by the caller."
-      },
-      {
-        "path": "dist/esm/adapters/rlm-adapter.js",
-        "reason": "Intentional — ESM build output of RLMAdapter. Uses fetch for outbound HTTP calls to caller-supplied RLM endpoints."
       }
     ],
     "urlStrings": [
@@ -395,30 +339,6 @@
         "reason": "Intentional — compiled output of McpToolConsumer. Imports child_process to launch caller-configured MCP server subprocesses for stdio transport."
       },
       {
-        "path": "dist/esm/lib/agent-runtime.js",
-        "reason": "Intentional — ESM build output of AgentRuntime. Imports child_process for ShellExecutor; sandboxed by SandboxPolicy, opt-in only."
-      },
-      {
-        "path": "dist/esm/lib/mcp-tool-consumer.js",
-        "reason": "Intentional — ESM build output of McpToolConsumer. Imports child_process to launch caller-configured MCP server subprocesses for stdio transport."
-      },
-      {
-        "path": "dist/examples/05-code-review-swarm.js",
-        "reason": "Intentional — compiled output of the code-review example script. Uses child_process (execSync) to run TypeScript type-checking as part of the example workflow. Not part of the core library and never activated by importing the package."
-      },
-      {
-        "path": "dist/esm/examples/05-code-review-swarm.js",
-        "reason": "Intentional — ESM build output of the code-review example script. Same as the CJS variant — uses child_process for tsc type-checking in a developer example. Not activated by importing the package."
-      },
-      {
-        "path": "dist/run.js",
-        "reason": "Intentional — compiled output of run.ts, the local orchestrator bootstrap script. May spawn sub-processes as part of its demo workflow. Invoked directly by the operator, never imported as a library."
-      },
-      {
-        "path": "dist/esm/run.js",
-        "reason": "Intentional — ESM build output of run.ts. Same as dist/run.js — bootstraps the local orchestrator demo workflow when invoked directly by the operator."
-      },
-      {
         "path": "scripts/socket-check.js",
         "reason": "Intentional — dev/CI-only QA script. Uses child_process (spawnSync, shell:false) to invoke the Socket CLI via npx for supply-chain scanning. Never imported by the library and never executed by installing the package; runs only when a maintainer runs `npm run socket:check`."
       },
@@ -431,10 +351,6 @@
       {
         "path": "dist/index.js",
         "reason": "Intentional — the blackboard uses a file-backed store (data/ directory) as its persistence layer. Filesystem access is the explicit purpose of the local-first architecture."
-      },
-      {
-        "path": "dist/run.js",
-        "reason": "Intentional — run.ts bootstraps the local blackboard and reads/writes the data directory. File I/O is the core mechanism."
       },
       {
         "path": "dist/security.js",

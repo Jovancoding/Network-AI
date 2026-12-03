@@ -2,7 +2,7 @@
  * test-phase13.ts
  *
  * v5.11.0 feature tests:
- *   Phase 1 — ESM dual-build (package.json exports map + tsconfig.esm.json)
+ *   Phase 1 — package entry points (exports map; ESM imports of the CommonJS build)
  *   Phase 2 — Streamable HTTP MCP transport + resources/* + prompts/*
  *   Phase 3 — PhasePipeline DAG checkpoint / resume
  *   Phase 4 — SemanticMemory file-backed persistence
@@ -45,49 +45,34 @@ function ensureTmp() { mkdirSync(TMP, { recursive: true }); }
 function cleanTmp() { try { rmSync(TMP, { recursive: true, force: true }); } catch { /* ignore */ } }
 
 // ---------------------------------------------------------------------------
-// PHASE 1 — ESM dual-build
+// PHASE 1 — package entry points
 // ---------------------------------------------------------------------------
 
 async function testEsmBuildConfig() {
-  header('Phase 1 — ESM dual-build configuration');
+  header('Phase 1 — package entry points (one CommonJS build, importable from ESM)');
 
   const pkg = JSON.parse(readFileSync('./package.json', 'utf-8')) as Record<string, unknown>;
-
-  // exports map exists
-  const exports = pkg['exports'] as Record<string, unknown> | undefined;
+  const exports = pkg['exports'] as Record<string, Record<string, unknown>> | undefined;
   assert(typeof exports === 'object' && exports !== null, 'package.json has exports field');
 
-  // root export has both require and import
-  const root = exports?.['.'] as Record<string, unknown> | undefined;
-  assert(typeof root?.['require'] === 'string', 'root export has require (CJS)');
-  assert(typeof root?.['import'] === 'string', 'root export has import (ESM)');
-  assert(typeof root?.['types'] === 'string', 'root export has types');
+  for (const sub of ['.', './security', './adapters']) {
+    const entry = exports?.[sub];
+    const keys = Object.keys(entry ?? {});
+    // TypeScript only honours "types" when it comes first.
+    assert(keys[0] === 'types' && typeof entry?.['default'] === 'string', `${sub} export lists types first and a default target`, keys.join(','));
+    const targets = Object.values(entry ?? {}).filter((v): v is string => typeof v === 'string');
+    assert(targets.every((t) => t.startsWith('./dist/') && !t.includes('/esm/')), `${sub} resolves to the CommonJS build`, targets.join(','));
+  }
+  assert(pkg['module'] === undefined, 'no "module" field pointing bundlers at a separate build');
 
-  // ESM path points to dist/esm/
-  const importPath = root?.['import'] as string;
-  assert(importPath?.includes('dist/esm'), 'import path points to dist/esm/');
-
-  // module field exists
-  assert(typeof pkg['module'] === 'string', 'package.json has module field');
-  assert((pkg['module'] as string).includes('dist/esm'), 'module field points to dist/esm/');
-
-  // tsconfig.esm.json exists
-  assert(existsSync('./tsconfig.esm.json'), 'tsconfig.esm.json exists');
-
-  const tscEsm = JSON.parse(readFileSync('./tsconfig.esm.json', 'utf-8')) as Record<string, unknown>;
-  const co = tscEsm['compilerOptions'] as Record<string, unknown>;
-  assert(co?.['module'] === 'Node16', 'tsconfig.esm.json uses module: Node16');
-  assert((co?.['outDir'] as string)?.includes('dist/esm'), 'tsconfig.esm.json outDir is dist/esm');
-
-  // security and adapters sub-exports exist
-  const secExport = exports?.['./security'] as Record<string, unknown> | undefined;
-  assert(typeof secExport?.['import'] === 'string', './security export has import');
-  assert(typeof secExport?.['require'] === 'string', './security export has require');
-
-  // build:esm script exists
-  const scripts = pkg['scripts'] as Record<string, unknown>;
-  assert(typeof scripts?.['build:esm'] === 'string', 'build:esm script exists');
-  assert(typeof scripts?.['build:cjs'] === 'string', 'build:cjs script exists');
+  // Named ESM imports of the CommonJS build (CI builds before testing).
+  if (existsSync('./dist/index.js')) {
+    const { spawnSync } = await import('child_process');
+    const r = spawnSync(process.execPath, ['--input-type=module', '-e', "import { SwarmOrchestrator, LeaseAuthority, AssuranceGate } from 'network-ai'; import { SecureTokenManager } from 'network-ai/security'; import { AdapterRegistry } from 'network-ai/adapters'; if (![SwarmOrchestrator, LeaseAuthority, AssuranceGate, SecureTokenManager, AdapterRegistry].every((x) => typeof x === 'function')) process.exit(2);"], { encoding: 'utf8', env: { ...process.env, NODE_OPTIONS: '' } });
+    assert(r.status === 0, 'ESM named imports work for every entry point', (r.stderr || '').slice(0, 300));
+  } else {
+    process.stdout.write('  (dist/ not built; ESM import check runs after `npm run build`)\n');
+  }
 }
 
 // ---------------------------------------------------------------------------

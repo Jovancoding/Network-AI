@@ -85,6 +85,25 @@ export class AgentIdentityIssuer {
     this.revokedBefore.set(agentId, this.now());
   }
 
+  /**
+   * Plain-data revocations to persist across restarts (credentials outlive
+   * the process for up to `ttlMs`). Expired revocations are left out.
+   */
+  exportState(): AgentIdentityState {
+    const horizon = this.now() - this.ttl - 30_000;
+    return { v: 'nai-identity-v1', revokedBefore: [...this.revokedBefore].filter(([, t]) => t >= horizon) };
+  }
+
+  /** Restore {@link exportState} revocations. Only ever adds or extends revocations. */
+  restoreState(state: AgentIdentityState): void {
+    const s = JSON.parse(JSON.stringify(state)) as AgentIdentityState;
+    if (!s || s.v !== 'nai-identity-v1' || !Array.isArray(s.revokedBefore) || s.revokedBefore.length > 100_000) throw new TypeError('AgentIdentityIssuer.restoreState: malformed state');
+    for (const e of s.revokedBefore) {
+      if (!Array.isArray(e) || typeof e[0] !== 'string' || !AGENT.test(e[0]) || !Number.isFinite(e[1])) throw new TypeError('AgentIdentityIssuer.restoreState: malformed entry');
+    }
+    for (const [agentId, t] of s.revokedBefore) this.revokedBefore.set(agentId, Math.max(t, this.revokedBefore.get(agentId) ?? -Infinity));
+  }
+
   private mac(payload: string): string {
     return createHmac('sha256', this.secret).update(`nai-id1.${payload}`, 'utf8').digest('base64url');
   }
@@ -174,4 +193,32 @@ export class AuthorizationVerifier {
     this.used.set(claims.nonce, claims.issuedAt);
     return entry.role;
   }
+
+  /** Plain-data used nonces to persist across restarts, so a statement cannot be replayed after one. */
+  exportState(): AuthorizationVerifierState {
+    const horizon = this.now() - this.maxAge - 30_000;
+    return { v: 'nai-authz-used-v1', used: [...this.used].filter(([, at]) => at >= horizon) };
+  }
+
+  /** Restore {@link exportState} nonces. Only ever adds used nonces. */
+  restoreState(state: AuthorizationVerifierState): void {
+    const s = JSON.parse(JSON.stringify(state)) as AuthorizationVerifierState;
+    if (!s || s.v !== 'nai-authz-used-v1' || !Array.isArray(s.used) || s.used.length > 100_000) throw new TypeError('AuthorizationVerifier.restoreState: malformed state');
+    for (const e of s.used) {
+      if (!Array.isArray(e) || typeof e[0] !== 'string' || e[0].length > 128 || !Number.isFinite(e[1])) throw new TypeError('AuthorizationVerifier.restoreState: malformed entry');
+    }
+    for (const [nonce, at] of s.used) this.used.set(nonce, at);
+  }
+}
+
+/** Persisted {@link AgentIdentityIssuer} revocations. */
+export interface AgentIdentityState {
+  v: 'nai-identity-v1';
+  revokedBefore: [string, number][];
+}
+
+/** Persisted {@link AuthorizationVerifier} used nonces. */
+export interface AuthorizationVerifierState {
+  v: 'nai-authz-used-v1';
+  used: [string, number][];
 }

@@ -38,35 +38,9 @@ jobs:
       - name: Build
         run: npm run build
 
-      - name: Test - Core (79 tests)
-        run: npx ts-node test-standalone.ts
-
-      - name: Test - Security (33 tests)
-        run: npx ts-node test-security.ts
-
-      - name: Test - Adapters (139 tests)
-        run: npx ts-node test-adapters.ts
-
-      - name: Test - Integration (64 tests)
-        run: npx ts-node test.ts
-
-      - name: Test - Phase 4 Behavioral (147 tests)
-        run: npx ts-node test-phase4.ts
-
-      - name: Test - CLI
-        run: npx ts-node test-cli.ts
-
-      - name: Test - ClawHub skill scripts (Python, real symlinks on Linux)
-        run: npx ts-node test-skill-scripts.ts
-
-      - name: Test - Post-quantum signatures (Ed25519 + ML-DSA-65)
-        run: npx ts-node test-pq-crypto.ts
-
-      - name: Test - Adversarial assurance (veto chain, separation of duties)
-        run: npx ts-node test-assurance.ts
-
-      - name: Test - Release pins (launchers name the exact package version)
-        run: npx ts-node test-plugin-pins.ts
+      # Every suite, on every push and pull request (the same runner the release uses).
+      - name: Test - all suites
+        run: npm run test:all
 
       - name: Smoke - compiled CLI loads on this Node version
         run: node dist/bin/cli.js --help

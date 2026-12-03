@@ -223,11 +223,11 @@ before each release.
 The published npm package includes:
 
 ```
-dist/          compiled JavaScript + declaration files (CJS, CommonJS target ES2022)
-dist/esm/      ESM build (module: Node16, for bundlers and native ESM consumers)
+dist/          compiled JavaScript + declaration files (CommonJS, target ES2022;
+               ESM consumers import it through the exports map)
 bin/           CLI entry points (TypeScript source)
 types/         additional .d.ts declarations
-scripts/       Python helper scripts
+scripts/       Python helper scripts (without __pycache__)
 socket.json    MCP socket configuration
 README.md
 QUICKSTART.md
@@ -243,12 +243,13 @@ Notably **excluded** from the published package:
 - `.github/`
 - `node_modules/`
 - TypeScript source files (other than `bin/`)
+- Source maps, compiled examples and demos, and Python bytecode caches
 
 ---
 
 ## 10. Dependency Update Policy
 
 - Dependabot is enabled for npm (weekly PRs for patch/minor updates).
-- All dependency update PRs run the full test suite (4,958 tests) before merge.
+- All dependency update PRs run the full test suite (4,989 tests) before merge.
 - Major version bumps require manual review and a CHANGELOG entry.
 - New **runtime** dependencies require explicit approval and an update to this file.
