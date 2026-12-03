@@ -43,6 +43,7 @@ All tests must pass before any commit. No test should be skipped or marked `.onl
 - `lib/locked-blackboard.ts` — LockedBlackboard with atomic propose → validate → commit
 - `lib/auth-guardian.ts` — Weighted permission scoring (justification 40%, trust 30%, risk 30%)
 - `lib/a2a-server.ts` — A2AServer: expose the orchestrator as a Google A2A agent (agent card + tasks)
+- `lib/agent-channel.ts` — AgentChannel/AgentDirectory: inter-agent messages signed by each agent's own post-quantum key, replay-protected, optionally encrypted (X25519 + ML-KEM-768); SwarmTransport channel mode (OWASP ASI-07)
 - `lib/asi/` — ASI Strict Mode (opt-in): proof-gated actions, BFT consensus, auditor receipts, kill switch
 - `lib/pq-crypto.ts` — post-quantum signatures: hybrid Ed25519 + ML-DSA-65 (FIPS 204) or SLH-DSA (FIPS 205) keys, sign/verify (both halves must verify), strict PEM, split HSM signing, key rotation, PQ TLS check; legacy Ed25519 refused unless `NETWORK_AI_PQ_LEGACY=allow`
 - `lib/assurance/` — Adversarial assurance (opt-in): AssuranceGate veto chain at blackboard commit (sentry, quality validator, consensus, random reviewer), signed post-quantum receipts, separation of duties; `LockedBlackboard({ assurance })` refuses commits without a receipt and direct writes

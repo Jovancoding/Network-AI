@@ -1145,6 +1145,8 @@ export * from './lib/assurance';
 export { createAdapterTestSuite } from './lib/adapter-test-harness';
 export type { AdapterTestSuiteConfig, AdapterTestResult, AssertFn, SectionFn } from './lib/adapter-test-harness';
 export { SwarmTransportServer, SwarmTransportClient } from './lib/swarm-transport';
+export { AgentChannel, AgentDirectory, AgentMessageError, generateAgentKeys, signAgentKeyCard, AGENT_MESSAGE_ENCRYPTION } from './lib/agent-channel';
+export type { AgentKeys, AgentKeyCard, SignedAgentKeyCard, SignedAgentMessage, OpenedAgentMessage, AgentMessageBody, AgentMessageErrorCode, AgentChannelOptions, AgentChannelState, AgentDirectoryState } from './lib/agent-channel';
 export type { TransportEnvelope, TransportMeta, TransportResponse, TransportServerConfig, TransportClientConfig, TransportHandler } from './lib/swarm-transport';
 export { JobQueue, FileJobStore } from './lib/job-queue';
 export type { JobRecord, JobCreateOptions, JobHandler, JobQueueConfig, JobQueueStats, JobStatus, JobPriority, IJobStore } from './lib/job-queue';

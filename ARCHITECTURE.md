@@ -1,6 +1,6 @@
 # Architecture
 
-Network-AI v7.2.0 — TypeScript/Node.js multi-agent orchestrator with 32 adapters, 4,989 tests, 80+ modules.
+Network-AI v7.2.0 — TypeScript/Node.js multi-agent orchestrator with 32 adapters, 5,022 tests, 80+ modules.
 
 > **Two governance layers.** Policy engines govern *what an agent may do* before it acts (pre-wire tool gating). Network-AI adds the layer underneath — **model-interaction lifecycle governance**: when a frontier model returns a classifier refusal, the `GovernedModelGateway` audits it, falls over to another model, reprices the retry with fallback credit, hands off thinking blocks, and accounts the cost — one governed, budgeted, audited call. The two layers are complementary.
 
@@ -234,6 +234,7 @@ Two-layer validation before blackboard writes:
 **Layer 2 — QualityGateAgent (AI-assisted)**
 - Async, intended for high-value writes only
 - Quarantine system for suspicious content
+- Optional fact check (`factCheck` option): claims are checked against retrieved sources; contradicted results are rejected, unverifiable ones quarantined, and a failing checker quarantines (`lib/assurance/fact-check.ts`)
 - Adds LLM latency — use selectively
 
 **Layer 3 — QAOrchestratorAgent (coordination)**
@@ -304,7 +305,8 @@ python scripts/context_manager.py update --section milestones --complete "Ship v
 | `ComparisonRunner` | `lib/comparison-runner.ts` | Side-by-side adapter comparison with scoring |
 | `CoverageReporter` | `lib/coverage-reporter.ts` | V8 coverage collection + threshold enforcement |
 | `JobQueue` / `FileJobStore` | `lib/job-queue.ts` | Persistent priority FIFO with crash recovery |
-| `SwarmTransportServer` | `lib/swarm-transport.ts` | JSON-RPC 2.0 over HTTP with HMAC auth |
+| `SwarmTransportServer` | `lib/swarm-transport.ts` | JSON-RPC 2.0 over HTTP with HMAC auth, or per-agent signed (optionally encrypted) requests and responses via `AgentChannel` |
+| `AgentChannel` / `AgentDirectory` | `lib/agent-channel.ts` | Inter-agent messages signed by each agent's own hybrid post-quantum key, replay-protected, optionally encrypted (X25519 + ML-KEM-768); operator-signed agent key cards (OWASP ASI-07) |
 | `GoalDSL` | `lib/goal-dsl.ts` | YAML/JSON goal definitions + cycle detection |
 | `startPlayground` | `lib/playground.ts` | Interactive REPL sandbox with mock agents |
 | `createAdapterTestSuite` | `lib/adapter-test-harness.ts` | Parameterized adapter test battery |
@@ -418,8 +420,18 @@ Opt-in long-running execution under human control. A run continues only while an
 | `self-healing.ts` | `StateSnapshotter` (HMAC-signed, hash-chained manifest, verified restore) and `SelfHealer` (canaries → failing health, rollback, session purge) |
 | `budget-balancer.ts` | Operator-signed `BudgetPolicy`; authorize/record spend; cheapest-source selection; effort throttling; lower-only ceilings |
 | `files.ts` | Key files (0600, never overwritten), JSON files, route files (credentials by env-var name only), role and per-sentry secrets |
+| `authority-state.ts` | Signed, atomically written (file + directory fsync), optionally TPM-anchored authority state; unauthenticated or missing state starts the authority latched |
+| `tpm-anchor.ts`, `shirudo.ts` | TPM-anchored audit roots; Shirudo kernel-shield attestation, shielded sandbox runner, shield governance |
 
 Threat assumptions: the operator key, role secrets, snapshot secret, pipeline key, and upstream credentials are held outside the agents' reach; the authority, proxy, and sentries run where agents cannot write or signal; agents run in the sandbox with network access only through the proxy.
+
+---
+
+## Adversarial Assurance, Post-Quantum Signatures, and Secure Messaging
+
+- **Post-quantum signatures** (`lib/pq-crypto.ts`): every public-key signature is hybrid Ed25519 + ML-DSA-65 (or SLH-DSA for long-lived keys); both halves must verify, and Ed25519-only keys are refused unless explicitly allowed during migration.
+- **Adversarial assurance** (`lib/assurance/`, opt-in): `AssuranceGate` runs a veto chain (sentry detectors, quality validator, consensus across model families, a randomly drawn reviewer that is never the proposer) and signs a receipt; `LockedBlackboard({ assurance, identity })` then commits only with a valid receipt from a credential-authenticated proposer. Further checks plug into the chain: trust ledger with known-answer spot checks, commit-reveal cross-checks, staged commits with k-of-n approvals, plan-versus-action enforcement, and fact checking against sources. State that must survive restarts exposes `exportState()` / `restoreState()`.
+- **Secure agent-to-agent messaging** (`lib/agent-channel.ts`, opt-in): `AgentChannel` signs each message with the sending agent's own hybrid key, binds it to one recipient and a short window, accepts it once, and can encrypt it to the recipient (X25519 + ML-KEM-768, AES-256-GCM). `AgentDirectory` holds operator-signed agent key cards. `SwarmTransport` channel mode carries these signed (and optionally encrypted) requests and responses between hosts.
 
 ---
 
@@ -432,7 +444,7 @@ Network-AI/
 ├── setup.ts                      # Developer setup & installation checker
 ├── bin/
 │   └── cli.ts                    # Full CLI — bb, auth, budget, audit commands (in-process)
-├── adapters/                     # 17 plug-and-play agent framework adapters
+├── adapters/                     # 32 plug-and-play agent framework adapters (BYOC)
 │   ├── adapter-registry.ts       # Multi-adapter routing & discovery
 │   ├── base-adapter.ts           # Abstract base class
 │   ├── custom-adapter.ts         # Custom function/HTTP agent adapter
@@ -483,9 +495,12 @@ Network-AI/
 │   ├── claude-hooks.ts           # ClaudeHookBridge: AuthGuardian-gated coding-agent tool calls (v5.14)
 │   ├── mcp-elicitation.ts        # StdioElicitationChannel + elicitation ApprovalCallback (v5.14)
 │   ├── a2a-server.ts             # A2AServer: agent card + tasks/send — A2A server mode (v5.14)
+│   ├── agent-channel.ts          # AgentChannel/AgentDirectory: signed, replay-protected, encrypted inter-agent messages (ASI-07)
 │   ├── context-composer.ts       # ContextComposer: token-budgeted, relevance-ranked context packs (v5.15)
 │   ├── mcp-tools-context.ts      # context_pack + blackboard_search MCP tools (v5.15)
 │   ├── asi/                      # ASI Strict Mode: ProofGate, consensus, receipts, kill switch (v5.16)
+│   ├── assurance/                # Adversarial assurance: veto chain, trust ledger, staging, plans, fact checking (v7.1)
+│   ├── pq-crypto.ts              # Hybrid Ed25519 + ML-DSA-65 / SLH-DSA signatures (v7.0)
 │   └── perpetual/                # Perpetual Runtime: leases, egress, guarded paths, sandbox, sentries, pipeline, self-healing, budget (v5.17)
 ├── scripts/                      # Python helper scripts (local orchestration only)
 │   ├── blackboard.py             # Shared state management with atomic commits

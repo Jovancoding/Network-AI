@@ -148,6 +148,22 @@ or hijack another agent's goal.
 
 **Residual risk**: ML-DSA is young compared with Ed25519 (hence the hybrid; operators who want the most conservative assumptions can put the operator key on SLH-DSA, which relies on hash functions only); the implementation is pure JavaScript and not constant-time-audited, so keep signing keys off shared hosts (the posture gate already requires this). TLS key exchange is provided by Node/OpenSSL or the operator's proxy — configure hybrid `X25519MLKEM768` there and verify with `perpetual tls-check`. Signatures already made with 6.x Ed25519-only keys should be treated as forgeable once such an attacker exists: re-sign policies and rotate keys (`perpetual rotate`).
 
+### 3.9 Attacker Between Agents (spoofing, tampering, replay, eavesdropping)
+
+**Who**: Anyone who can read or inject traffic between agents — on the network between hosts, on a shared message bus, or inside the system as a compromised agent that knows a shared transport secret.
+
+**Goal**: Send a message as another agent, change a message in transit, deliver a captured message again, read sensitive content, or answer in place of the real recipient.
+
+**Mitigations** (`AgentChannel`, `lib/agent-channel.ts`; opt-in):
+- **Per-agent identity.** Each agent signs its messages with its own hybrid post-quantum key. Keys come from an `AgentDirectory` that accepts only key cards signed by an operator or orchestrator key, and agents can be revoked. A shared secret no longer lets one node pose as another.
+- **Integrity and binding.** The signature covers sender, recipient, message id, time window, kind, and body; a message is opened only by the agent it names.
+- **Replay.** Messages expire (default 60 s, at most 10 min) and each id is accepted once; the accepted-id set can be persisted across restarts.
+- **Confidentiality.** Bodies can be encrypted to the recipient (hybrid X25519 + ML-KEM-768, AES-256-GCM, bound to the signed header); a channel can refuse plaintext.
+- **Content.** A filter (for example a prompt-injection detector) runs on every opened payload.
+- **Across hosts.** `SwarmTransportServer` / `SwarmTransportClient` channel mode signs requests and responses with these keys; the server allowlist checks the authenticated sender, and the client refuses unsigned responses.
+
+**Residual risk**: an agent whose own private key is stolen can be impersonated until it is revoked; the directory authority key must stay with the operator or orchestrator. Local agents that coordinate only through the shared blackboard rely on credential-authenticated proposers (`proposeAs`, assurance mode) and on file permissions, not on message signatures.
+
 ---
 
 ## 4. Trust Boundaries
@@ -196,6 +212,11 @@ Agents reach the network only through the proxy, which holds the credentials.
 disposable container (gVisor by default) with a read-only root, one writable workspace,
 no capabilities, and no network (or the egress network only).
 
+**Boundary 7 — Agent to agent** (opt-in `AgentChannel`): a message crosses this boundary
+only if it is signed by the sending agent's own key from the signed directory, addressed
+to the receiving agent, unexpired, and not seen before; encrypted bodies are readable only
+by the recipient.
+
 ---
 
 ## 5. Explicit Non-Goals
@@ -206,7 +227,7 @@ operators must address them at the infrastructure layer:
 | Non-goal | Rationale |
 |----------|-----------|
 | Protection against root/OS-level access | If the attacker owns the process or OS, all file-based protections are void. |
-| Encryption of blackboard data in transit between processes on the same host | IPC on localhost is assumed trusted. |
+| Encryption of blackboard data in transit between processes on the same host | IPC on localhost is assumed trusted. Messages between agents (including across hosts) can be encrypted end to end with `AgentChannel`. |
 | Protection against a malicious Node.js require() hook | Pre-loaded modules run before any of our code. |
 | SLA guarantees for operator-hosted deployments | Network-AI is a library; the operator's SLA is their own. |
 | Anti-analysis / obfuscation | Open source; security through obscurity is not a goal. |
@@ -244,6 +265,8 @@ operators must address them at the infrastructure layer:
 | Self-improvement receipts bound to the patch hash | `lib/perpetual/improvement-pipeline.ts` | Adversary 3.6 |
 | Signed, hash-chained snapshots and canary rollback | `lib/perpetual/self-healing.ts` | Adversary 3.3, 3.6 |
 | Lower-only budget ceilings, approved sources only | `lib/perpetual/budget-balancer.ts` | Adversary 3.6 |
+| Per-agent signed, replay-protected, optionally encrypted inter-agent messages; signed agent directory | `lib/agent-channel.ts`, `lib/swarm-transport.ts` | Adversary 3.2, 3.9 |
+| Durable signed lease-authority state (restart cannot undo a stop) | `lib/perpetual/authority-state.ts` | Adversary 3.6 |
 
 ---
 
@@ -281,7 +304,7 @@ Findings in the following categories will be acknowledged but closed as by-desig
 - **ASI01** — Agent goal hijack via LLM decomposition: the 3-subtask decomposition boundary is intentional; SKILL.md documents when to enable/disable.
 - **ASI03** — Advisory token identity: tokens are explicitly marked advisory; separate platform authentication is required.
 - **ASI06** — Persistent context poisoning: `_validate_context()` injection detection is the mitigation; operators must clear `data/` between untrusted projects.
-- **ASI07** — Inter-agent communication boundary: all inter-agent messaging is the host platform's responsibility.
+- **ASI07** — Inter-agent communication boundary: for the Python skill, all inter-agent messaging is the host platform's responsibility. The TypeScript engine provides `AgentChannel` (signed, replay-protected, optionally encrypted messages; §3.9).
 
 ---
 

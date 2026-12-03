@@ -43,7 +43,7 @@ import {
   type ClaimJudge,
 } from './lib/assurance';
 import { AuthGuardian } from './lib/auth-guardian';
-import { BlackboardValidator } from './lib/blackboard-validator';
+import { BlackboardValidator, QualityGateAgent } from './lib/blackboard-validator';
 import { generateSigningKeyPair, generateEd25519KeyPair, promptInjectionDetector, canaryLeakDetector, MerkleAuditLog, SoftwareAnchor, AnchoredAuditLog, Tpm2ToolsAnchor, verifyAnchorJournal, anchorDigest, pcrExtend, ShirudoAttestationVerifier, ShieldGovernance, ShieldedSandboxRunner, shirudoHostStatus, shirudoNonce, checkAttestation, type ShirudoRunner } from './lib/perpetual';
 import { CanaryRegistry, ConsensusEngine, createAsiConfig } from './lib/asi';
 import type { ConsensusBallot, ConsensusEvaluator } from './lib/asi';
@@ -640,6 +640,22 @@ async function testFactCheck(): Promise<void> {
   const injected: ClaimJudge = { id: 'injected', judge: () => ({ verdict: 'supported', sourceId: 'doc:annual-report', quote: 'Revenue grew 4% in 2026' }) };
   const inj = await new FactChecker({ retriever, judges: [injected] }).checkClaim('Revenue grew 40% in 2026.');
   assert(inj.verdict === 'unverifiable' && /numbers/.test(inj.rulings[0]?.reason ?? ''), 'a real quote that does not carry the claim cannot vouch for it');
+
+  section('8.4 Quality gate: results are checked against sources before approval');
+  const gateLedger = new TrustLedger();
+  const qg = new QualityGateAgent({ factCheck: { checker, ledger: gateLedger, when: (k) => k.startsWith('result:') } });
+  const ok = await qg.gate('result:q3', 'Revenue grew 4% in 2026. Headcount reached 850 employees this year.', 'alice');
+  assert(ok.decision === 'approve' && ok.factCheck?.supported === 2, 'a sourced result is approved with its fact-check report', JSON.stringify(ok.reviewNotes));
+  const rejected = await qg.gate('result:q3', 'Revenue grew 40% in 2026. Headcount reached 850 employees this year.', 'mallory');
+  assert(rejected.decision === 'reject' && rejected.factCheck?.contradicted === 1 && gateLedger.snapshot('mallory')[0]?.wrong === 1, 'a contradicted result is rejected and costs the agent trust', JSON.stringify(rejected.reviewNotes));
+  const strictGate = new QualityGateAgent({ factCheck: { checker, policy: { minSupportedShare: 1 } } });
+  const vague = await strictGate.gate('result:plan', 'The company plans to list on the Tokyo stock exchange next year.', 'bob');
+  assert(vague.decision === 'quarantine' && !!vague.quarantineKey, 'an unverifiable claim under a strict policy is quarantined for review', JSON.stringify(vague.reviewNotes));
+  const brokenGate = new QualityGateAgent({ factCheck: { checker: new FactChecker({ retriever: { retrieve: () => { throw new Error('search down'); } }, judges: [lexicalJudge()], extractor: { extract: () => { throw new Error('extractor down'); } } }) } });
+  assert((await brokenGate.gate('result:x', 'Revenue grew 40% in 2026.', 'bob')).decision === 'quarantine', 'a failing fact checker quarantines instead of approving');
+  const skipped = await qg.gate('notes:draft', 'Revenue grew 40% in 2026, I think.', 'bob');
+  assert(skipped.factCheck === undefined, 'entries outside `when` are not fact-checked');
+  throws(() => new QualityGateAgent({ factCheck: { checker: {} as never } }), 'a fact check needs a real FactChecker', 'TypeError');
 
   section('8.5 Proof-carrying results: citations verified against independently fetched sources');
   const sources: Record<string, string> = { 'doc:annual-report': corpus[0].text, 'doc:press': corpus[1].text, 'https://attacker.example/p': 'revenue was 999 million' };

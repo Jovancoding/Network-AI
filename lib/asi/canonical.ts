@@ -19,7 +19,9 @@ function normalize(value: unknown, depth: number): unknown {
   if (depth > 64) throw new TypeError('canonicalJson: value nested deeper than 64 levels');
   if (Array.isArray(value)) return value.map((v) => normalize(v, depth + 1));
   if (value !== null && typeof value === 'object') {
-    const out: Record<string, unknown> = {};
+    // Null prototype: a "__proto__" key is copied as data instead of changing the prototype
+    // (and silently dropping out of the signed bytes).
+    const out: Record<string, unknown> = Object.create(null) as Record<string, unknown>;
     for (const key of Object.keys(value as Record<string, unknown>).sort()) {
       const v = (value as Record<string, unknown>)[key];
       if (v !== undefined) out[key] = normalize(v, depth + 1);

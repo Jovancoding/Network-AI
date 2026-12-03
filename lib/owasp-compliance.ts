@@ -70,7 +70,7 @@ export const OWASP_AGENTIC_TOP10_2026: readonly OwaspControl[] = Object.freeze([
     risk: 'Identity & Privilege Abuse',
     status: 'covered',
     controls: [
-      'SecureTokenManager HMAC-SHA256 / Ed25519 signed tokens with TTL (security.ts)',
+      'SecureTokenManager HMAC-SHA256 / hybrid Ed25519 + ML-DSA-65 signed tokens with TTL (security.ts, lib/pq-crypto.ts)',
       'AuthGuardian trust scoring (trust 30%) keyed to data/trust_levels.json',
       'Grant tokens are advisory-only; platform auth required for destructive actions',
     ],
@@ -80,7 +80,7 @@ export const OWASP_AGENTIC_TOP10_2026: readonly OwaspControl[] = Object.freeze([
     risk: 'Supply Chain Risks',
     status: 'covered',
     controls: [
-      'Single runtime dependency (commander); BYOC adapters add none',
+      'Two pinned runtime dependencies (commander, @noble/post-quantum); BYOC adapters add none',
       'socket.json capability declarations + scripts/socket-check.js pre-publish gate',
       'scripts/clawhub-check.js bundle hygiene + scripts/codeql-check.js alert gate',
     ],
@@ -108,11 +108,13 @@ export const OWASP_AGENTIC_TOP10_2026: readonly OwaspControl[] = Object.freeze([
   {
     id: 'ASI-07',
     risk: 'Insecure Inter-Agent Communication',
-    status: 'partial',
+    status: 'covered',
     controls: [
-      'LockedBlackboard file-system mutex for local coordination origin',
-      'Signed grant tokens (security.ts) authenticate cross-agent handoffs',
-      'Documented boundary: run in a trusted workspace; restrict data/ permissions',
+      'AgentChannel: every message signed by the sending agent\'s own hybrid post-quantum key, addressed to one recipient, time-limited, and accepted once (lib/agent-channel.ts)',
+      'AgentDirectory accepts agent keys only on cards signed by an operator/orchestrator key, with revocation',
+      'Optional or mandatory end-to-end encryption to the recipient (X25519 + ML-KEM-768, AES-256-GCM) and a content filter on every opened message',
+      'SwarmTransport channel mode: per-agent signed requests and signed responses across hosts; the allowlist checks the authenticated sender (lib/swarm-transport.ts)',
+      'Shared blackboard: proposers authenticated by credential (proposeAs) under assurance; LockedBlackboard file-system mutex locally',
     ],
   },
   {

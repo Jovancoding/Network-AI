@@ -17,6 +17,9 @@
  * @module BlackboardValidator
  */
 
+import { FactChecker, type FactCheckPolicy, type FactCheckReport } from './assurance/fact-check';
+import type { TrustLedger } from './assurance/trust-ledger';
+
 // ============================================================================
 // TYPES
 // ============================================================================
@@ -98,6 +101,25 @@ export interface QualityGateResult {
   reviewNotes: string[];
   /** Reviewer agent ID (if AI review was used) */
   reviewedBy?: string;
+  /** Claim-by-claim result when a fact checker is configured and applied */
+  factCheck?: FactCheckReport;
+}
+
+/**
+ * Check what an entry claims against sources before it is approved (see
+ * `FactChecker`). Contradicted claims beyond the policy reject the entry;
+ * any other policy failure (unverifiable or unsupported claims), or a
+ * checker failure, quarantines it for review.
+ */
+export interface QualityGateFactCheck {
+  checker: FactChecker;
+  policy?: FactCheckPolicy;
+  /** Text to check (default: string values as-is, other values as JSON) */
+  textOf?: (key: string, value: unknown) => string | undefined;
+  /** Which entries to check (default: all) */
+  when?: (key: string, value: unknown) => boolean;
+  /** Record contradicted claims as wrong answers for the submitting agent */
+  ledger?: TrustLedger;
 }
 
 /** Callback type for AI review delegation */
@@ -977,18 +999,23 @@ export class QualityGateAgent {
   private autoRejectThreshold: number;
   /** Whether to invoke AI review for borderline entries */
   private aiReviewEnabled: boolean;
+  private readonly factCheck?: QualityGateFactCheck;
 
   constructor(options?: {
     validationConfig?: Partial<ValidationConfig>;
     qualityThreshold?: number;
     autoRejectThreshold?: number;
     aiReviewCallback?: AIReviewCallback;
+    /** Verify claims against sources before approving (see {@link QualityGateFactCheck}) */
+    factCheck?: QualityGateFactCheck;
   }) {
     this.validator = new BlackboardValidator(options?.validationConfig);
     this.qualityThreshold = options?.qualityThreshold ?? 0.7;
     this.autoRejectThreshold = options?.autoRejectThreshold ?? 0.3;
     this.reviewCallback = options?.aiReviewCallback;
     this.aiReviewEnabled = !!options?.aiReviewCallback;
+    if (options?.factCheck !== undefined && !(options.factCheck.checker instanceof FactChecker)) throw new TypeError('QualityGateAgent: factCheck.checker must be a FactChecker');
+    this.factCheck = options?.factCheck;
   }
 
   /**
@@ -1034,6 +1061,61 @@ export class QualityGateAgent {
         reviewNotes,
       };
     }
+
+    // Fact check: claims are verified against sources before any approval path.
+    const facts = await this.runFactCheck(key, value, sourceAgent, reviewNotes);
+    if (facts.decision === 'reject') {
+      this.metrics.rejected++;
+      return { decision: 'reject', validation, reviewNotes, factCheck: facts.report };
+    }
+    if (facts.decision === 'quarantine') {
+      const qKey = this.addToQuarantine(key, value, validation.issues, sourceAgent);
+      this.metrics.quarantined++;
+      return { decision: 'quarantine', validation, quarantineKey: qKey, reviewNotes, ...(facts.report ? { factCheck: facts.report } : {}) };
+    }
+    const withFacts = <T extends QualityGateResult>(r: T): T => (facts.report ? { ...r, factCheck: facts.report } : r);
+    return withFacts(await this._gateAfterFacts(key, value, sourceAgent, validation, reviewNotes));
+  }
+
+  /** @internal — fact check step; `pass` when not configured, not applicable, or within the policy. */
+  private async runFactCheck(key: string, value: unknown, sourceAgent: string, notes: string[]): Promise<{ decision: 'pass' | 'reject' | 'quarantine'; report?: FactCheckReport }> {
+    const fc = this.factCheck;
+    if (!fc) return { decision: 'pass' };
+    let text: string | undefined;
+    try {
+      if (fc.when && !fc.when(key, value)) return { decision: 'pass' };
+      text = fc.textOf ? fc.textOf(key, value) : typeof value === 'string' ? value : JSON.stringify(value);
+    } catch (err) {
+      notes.push(`Fact check skipped input: ${err instanceof Error ? err.message : String(err)} -- quarantined`);
+      return { decision: 'quarantine' };
+    }
+    if (text === undefined) return { decision: 'pass' };
+    let report: FactCheckReport;
+    try {
+      report = await fc.checker.check(text);
+    } catch (err) {
+      notes.push(`Fact check failed: ${err instanceof Error ? err.message : String(err)} -- quarantined`);
+      return { decision: 'quarantine' };
+    }
+    if (fc.ledger) for (let i = 0; i < report.contradicted; i++) {
+      try { fc.ledger.record(sourceAgent, 'wrong', 'claim contradicted by sources'); } catch { /* invalid agent id: nothing to record */ }
+    }
+    const reason = FactChecker.evaluate(report, fc.policy);
+    notes.push(`Fact check: ${report.supported} supported, ${report.contradicted} contradicted, ${report.unverifiable} unverifiable${report.unchecked ? `, ${report.unchecked} unchecked` : ''}`);
+    if (!reason) return { decision: 'pass', report };
+    const contradicted = report.contradicted > (fc.policy?.maxContradicted ?? 0);
+    notes.push(`${contradicted ? 'Rejected' : 'Quarantined'}: ${reason}`);
+    return { decision: contradicted ? 'reject' : 'quarantine', report };
+  }
+
+  /** @internal — rule-score and AI-review decision after the fact check passed. */
+  private async _gateAfterFacts(
+    key: string,
+    value: unknown,
+    sourceAgent: string,
+    validation: ValidationResult,
+    reviewNotes: string[],
+  ): Promise<QualityGateResult> {
 
     // Clean pass: no issues, high quality
     if (validation.passed && validation.score >= this.qualityThreshold) {

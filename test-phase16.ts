@@ -108,6 +108,9 @@ function testOwaspMatrix() {
   assert(report.total === 10, 'report totals 10');
   assert(report.allAddressed, 'all risks addressed (no gaps)');
   assert(report.covered + report.partial === 10, 'covered + partial = 10', `${report.covered}+${report.partial}`);
+  const cited = OWASP_AGENTIC_TOP10_2026.flatMap((c) => c.controls.join(' ').match(/(?:lib\/[\w/.-]+|[\w-]+)\.ts\b/g) ?? []);
+  const missing = cited.filter((f) => !require('fs').existsSync(require('path').join(__dirname, f)));
+  assert(cited.length > 0 && missing.length === 0, 'every module a control cites exists', missing.join(', '));
 
   const text = formatOwaspReport(report);
   assert(ids.every((id) => text.includes(id)), 'formatted report lists every risk id');

@@ -16,7 +16,7 @@ Unsolicited PRs without a linked, approved issue will be closed.
 
 ### Code Quality
 
-- All 4,989 existing tests must pass (`npm run test:all`)
+- All 5,022 existing tests must pass (`npm run test:all`) — CI runs every suite on Node 20, 22, and 24 for each pull request
 - Zero TypeScript compile errors (`npm run typecheck`)
 - New features must include tests with >90% branch coverage
 - Follow existing code style and patterns
@@ -24,12 +24,13 @@ Unsolicited PRs without a linked, approved issue will be closed.
 
 ### Security
 
-- No hardcoded secrets, keys, or credentials
+- No hardcoded secrets, keys, or credentials — test fixtures build fake credentials at runtime (e.g. `['sk', 'live', '123'].join('-')`), because CI's secret scan reads test files
 - No new network calls without explicit justification
 - Input validation required on all public API entry points
 - Path traversal and injection protections where applicable
 - New network listeners bind loopback by default and fail closed without a secret
-- Changes to `lib/asi/` or `lib/perpetual/` must keep the control invariants intact — configuration can only be tightened at runtime, the external stop works without agent cooperation, agents never modify their own limits, and spending stays inside operator-signed ceilings — and must add regression tests for each invariant they touch
+- New signatures use hybrid post-quantum keys (`generateSigningKeyPair()`, `lib/pq-crypto.ts`); never add Ed25519-only signing
+- Changes to `lib/asi/`, `lib/perpetual/`, or `lib/assurance/` must keep the control invariants intact — configuration can only be tightened at runtime, the external stop works without agent cooperation, agents never modify their own limits, spending stays inside operator-signed ceilings, and verification fails closed — and must add regression tests for each invariant they touch
 
 ### Documentation
 
@@ -43,7 +44,7 @@ Unsolicited PRs without a linked, approved issue will be closed.
 2. Implement your change with tests
 3. Run the full test suite:
    ```bash
-   npm run test:all   # 4,989 tests across 49 suites
+   npm run test:all   # 5,022 tests across 49 suites
    npm run typecheck
    ```
 4. Open a PR referencing the approved issue
@@ -77,14 +78,19 @@ Unsolicited PRs without a linked, approved issue will be closed.
 
 ## Development Setup
 
+Requires Node.js 20.19 or newer (the post-quantum library is loaded with `require()` of an ES module).
+
 ```bash
 git clone https://github.com/Jovancoding/Network-AI.git
 cd Network-AI
 npm install
-npm run test:all  # Run all 4,989 tests (49 suites)
+npm run test:all  # Run all 5,022 tests (49 suites)
 npm run test:phase4  # Phase 4 behavioral control plane tests only
-npx ts-node test-perpetual.ts         # Perpetual Runtime: leases, egress, CLI
+npx ts-node test-perpetual.ts         # Perpetual Runtime: leases, durable authority state, egress, CLI
 npx ts-node test-perpetual-safety.ts  # Perpetual Runtime: guarded paths, sandbox, sentries, pipeline, budget
+npx ts-node test-pq-crypto.ts         # Post-quantum signatures
+npx ts-node test-assurance.ts         # Adversarial assurance, fact checking, restart state
+npx ts-node test-phase20.ts           # Network surfaces, transport auth, secure agent messaging
 npm run typecheck  # Type-check
 ```
 

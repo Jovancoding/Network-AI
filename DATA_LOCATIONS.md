@@ -33,6 +33,8 @@ Created only when the operator uses the opt-in Perpetual Runtime (`network-ai pe
 | `perpetual_audit.jsonl` | `perpetual authority` | Every lease decision: issue, renew, refuse, revoke, pause, resume, tighten, alert, policy, stop | Sensitive | No |
 | `egress_audit.jsonl` | `perpetual proxy` | Every egress decision: forwarded, denied, error (route, lease, run, status, reason) | Sensitive | No |
 | `sentry_<id>.jsonl` | `perpetual sentry` | Findings from one sentry (detector, level, reason) | Sensitive | No |
+| `<--state file>` (e.g. `perpetual/authority.state.json`) | `perpetual authority --state` | Signed authority state: revocations, stop latch, pause, per-run spend and lease sequence, checkpoints, tightening, runtime key rotations, installed policy. Written atomically (mode 0600) after every change | Sensitive | No |
+| `<--state file>.rejected-<time>` | `perpetual authority --state` | Copy of a state file that could not be used (tampered, foreign, malformed), kept for inspection | Sensitive | No |
 
 Signed policies (`policy.signed.json`, budget policies, guarded-path approvals) are written only where the operator points `--out`. Role secrets, the snapshot secret, and upstream credentials are read from environment variables and never written to disk.
 

@@ -11,7 +11,7 @@ Network-AI is a TypeScript/Node.js multi-agent orchestrator — shared state, gu
 ```bash
 npm install                   # Install dependencies
 npm run typecheck              # Type-check (zero errors expected)
-npm run test:all              # Run all 4,989 tests across 49 suites
+npm run test:all              # Run all 5,022 tests across 49 suites
 npm test                      # Core orchestrator tests only
 npm run test:security         # Security module tests
 npm run test:adapters         # All 32 adapter tests
@@ -44,6 +44,7 @@ All tests must pass before any commit. No test should be skipped or marked `.onl
 - `lib/claude-hooks.ts` — ClaudeHookBridge: AuthGuardian-gated coding-agent tool calls (Claude Code PreToolUse/PostToolUse hooks), observe/enforce modes, `network-ai hook` CLI
 - `lib/mcp-elicitation.ts` — StdioElicitationChannel + createElicitationApprovalCallback: native in-client approval prompts over MCP elicitation (fail closed)
 - `lib/a2a-server.ts` — A2AServer: expose the orchestrator as a Google A2A agent (agent card + tasks/send, Bearer-gated)
+- `lib/agent-channel.ts` — AgentChannel/AgentDirectory: inter-agent messages signed by each agent's own post-quantum key, replay-protected, optionally encrypted (X25519 + ML-KEM-768); SwarmTransport channel mode (OWASP ASI-07)
 - `lib/context-composer.ts` — ContextComposer: token-budgeted, relevance-ranked context assembly (semantic/lexical × recency half-life × scope affinity, position-aware layout); estimateTokens()
 - `lib/mcp-tools-context.ts` — ContextMcpTools: `context_pack` + `blackboard_search` MCP tools (signal-over-noise retrieval)
 - `lib/asi/` — ASI Strict Mode (opt-in `ASI_STRICT_MODE=audit|enforce`): ProofGate, ConsensusEngine, auditor receipts, HaltCoordinator kill switch, trust-tiered context, cognitive caps, canaries, HashChainSink
@@ -106,4 +107,4 @@ Tools: `blackboard_read`, `blackboard_write`, `blackboard_list`, `blackboard_del
 5. Update README adapter table
 
 **Bumping a version:**
-See `RELEASING.md` for the full checklist. Key files: `package.json`, `skill.json`, `openapi.yaml`, `README.md` badge, `CHANGELOG.md`, `SECURITY.md`, `.github/SECURITY.md`.
+The maintainer's release checklist (`RELEASING.md`) is kept out of the repository. Key files: `package.json`, `skill.json`, `openapi.yaml`, `README.md` badge, `CHANGELOG.md`, `SECURITY.md`, `.github/SECURITY.md`; every `network-ai@<version>` pin must match `package.json` (`test-plugin-pins.ts` enforces it).

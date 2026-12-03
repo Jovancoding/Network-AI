@@ -27,6 +27,10 @@ import { createServer, IncomingMessage, ServerResponse, Server } from 'http';
 import { EventEmitter } from 'events';
 import { randomBytes, createHmac, timingSafeEqual } from 'crypto';
 import { isLoopbackHost } from './http-guards';
+import { AgentMessageError, type AgentChannel, type SignedAgentMessage } from './agent-channel';
+
+/** Outer method name of a channel-mode request (the real method is inside the signed message). */
+const SEALED_METHOD = 'nai.sealed';
 
 // ============================================================================
 // TYPES
@@ -58,6 +62,8 @@ export interface TransportMeta {
   ttlMs: number;
   /** HMAC-SHA256 (hex) over id, method, params, sourceNode, timestamp, and ttlMs */
   signature?: string;
+  /** Agent-signed request (channel mode); carries the real method and params */
+  message?: SignedAgentMessage;
 }
 
 /** Transport response */
@@ -66,6 +72,8 @@ export interface TransportResponse {
   id: string;
   result?: unknown;
   error?: { code: number; message: string; data?: unknown };
+  /** Server-signed result or error (channel mode) */
+  message?: SignedAgentMessage;
 }
 
 /** Server configuration */
@@ -97,6 +105,13 @@ export interface TransportServerConfig {
   allowedNodes?: string[];
   /** Node identifier for this server */
   nodeId?: string;
+  /**
+   * Per-agent identity instead of (or on top of) the shared secret: every
+   * request must be a message signed by the calling agent's own key and
+   * addressed to this channel's agent (optionally encrypted); responses are
+   * signed back. The authenticated sender replaces `sourceNode`.
+   */
+  channel?: AgentChannel;
 }
 
 /** Client configuration */
@@ -111,6 +126,12 @@ export interface TransportClientConfig {
   timeoutMs?: number;
   /** Default TTL for messages in ms (default: 60000) */
   ttlMs?: number;
+  /** Sign each request with this agent's own key (see `TransportServerConfig.channel`) */
+  channel?: AgentChannel;
+  /** Agent id of the server's channel (required with `channel`); responses must be signed by it */
+  serverId?: string;
+  /** Encrypt requests to the server (X25519 + ML-KEM-768, AES-256-GCM); responses come back encrypted */
+  encrypt?: boolean;
 }
 
 /**
@@ -142,18 +163,20 @@ function signTransport(secret: string, envelope: Pick<TransportEnvelope, 'id' | 
 export class SwarmTransportServer extends EventEmitter {
   private server: Server | null = null;
   private handlers = new Map<string, TransportHandler>();
-  private readonly config: Required<TransportServerConfig>;
+  private readonly config: Required<Omit<TransportServerConfig, 'channel'>>;
+  private readonly channel: AgentChannel | undefined;
   private readonly seenSignatures = new Map<string, number>();
 
   /**
-   * @throws Error if no `sharedSecret` is set and `allowUnauthenticated` is not true.
+   * @throws Error if neither `sharedSecret` nor `channel` is set and `allowUnauthenticated` is not true.
    */
   constructor(config: TransportServerConfig = {}) {
     super();
     const secret = typeof config.sharedSecret === 'string' ? config.sharedSecret : '';
-    if (secret.trim() === '' && config.allowUnauthenticated !== true) {
+    this.channel = config.channel;
+    if (secret.trim() === '' && !this.channel && config.allowUnauthenticated !== true) {
       throw new Error(
-        'SwarmTransportServer: sharedSecret is required. Configure a shared HMAC secret, or set '
+        'SwarmTransportServer: sharedSecret or channel is required. Configure per-agent identity (channel) or a shared HMAC secret, or set '
         + 'allowUnauthenticated: true for loopback-only local development.'
       );
     }
@@ -187,9 +210,9 @@ export class SwarmTransportServer extends EventEmitter {
    */
   async start(): Promise<void> {
     if (this.server) return;
-    if (!this.config.sharedSecret && !isLoopbackHost(this.config.hostname)) {
+    if (!this.config.sharedSecret && !this.channel && !isLoopbackHost(this.config.hostname)) {
       throw new Error(
-        `SwarmTransportServer: refusing to bind ${this.config.hostname} without a sharedSecret. `
+        `SwarmTransportServer: refusing to bind ${this.config.hostname} without a sharedSecret or channel. `
         + 'Unauthenticated mode is loopback-only.'
       );
     }
@@ -270,14 +293,35 @@ export class SwarmTransportServer extends EventEmitter {
         return;
       }
 
+      // Channel mode: the request is a message signed by the calling agent; its sender is authenticated.
+      let method = envelope.method;
+      let params = envelope.params;
+      let source = envelope.meta?.sourceNode;
+      let caller: { from: string; encrypted: boolean } | null = null;
+      if (this.channel) {
+        try {
+          if (envelope.method !== SEALED_METHOD) throw new AgentMessageError('malformed', 'agent-signed request required');
+          const opened = this.channel.open(envelope.meta?.message);
+          const inner = opened.payload as { id?: unknown; method?: unknown; params?: unknown } | null;
+          if (opened.kind !== 'rpc' || !inner || inner.id !== envelope.id || typeof inner.method !== 'string' || !inner.method
+            || (inner.params !== undefined && (inner.params === null || typeof inner.params !== 'object' || Array.isArray(inner.params)))) {
+            throw new AgentMessageError('malformed', 'signed request does not match the envelope');
+          }
+          method = inner.method;
+          params = (inner.params ?? {}) as Record<string, unknown>;
+          source = opened.from;
+          caller = { from: opened.from, encrypted: opened.encrypted };
+        } catch (err) {
+          const code = err instanceof AgentMessageError ? err.code : 'malformed';
+          this.sendResponse(res, { jsonrpc: '2.0', id: envelope.id, error: { code: -32006, message: `Agent message refused: ${code}` } });
+          return;
+        }
+      }
+
       // Check node allowlist (a listed sourceNode is mandatory once an allowlist exists)
       if (this.config.allowedNodes.length > 0) {
-        const source = envelope.meta?.sourceNode;
         if (typeof source !== 'string' || !this.config.allowedNodes.includes(source)) {
-          this.sendResponse(res, {
-            jsonrpc: '2.0', id: envelope.id,
-            error: { code: -32001, message: 'Source node not allowed' },
-          });
+          this.reply(res, envelope.id, caller, { error: { code: -32001, message: 'Source node not allowed' } });
           return;
         }
       }
@@ -286,34 +330,45 @@ export class SwarmTransportServer extends EventEmitter {
       if (envelope.meta?.ttlMs && envelope.meta.ttlMs > 0) {
         const age = Date.now() - envelope.meta.timestamp;
         if (age > envelope.meta.ttlMs) {
-          this.sendResponse(res, {
-            jsonrpc: '2.0', id: envelope.id,
-            error: { code: -32004, message: 'Message expired' },
-          });
+          this.reply(res, envelope.id, caller, { error: { code: -32004, message: 'Message expired' } });
           return;
         }
       }
 
       // Find handler
-      const handler = this.handlers.get(envelope.method);
+      const handler = this.handlers.get(method);
       if (!handler) {
-        this.sendResponse(res, {
-          jsonrpc: '2.0', id: envelope.id,
-          error: { code: -32601, message: `Method not found: ${envelope.method}` },
-        });
+        this.reply(res, envelope.id, caller, { error: { code: -32601, message: `Method not found: ${method}` } });
         return;
       }
 
       // Execute
-      this.emit('request', { method: envelope.method, id: envelope.id, source: envelope.meta?.sourceNode });
-      const result = await handler(envelope.params);
-      this.sendResponse(res, { jsonrpc: '2.0', id: envelope.id, result });
+      this.emit('request', { method, id: envelope.id, source, authenticated: caller !== null });
+      let result: unknown;
+      try {
+        result = await handler(params);
+      } catch (err) {
+        if (!caller) throw err;
+        this.reply(res, envelope.id, caller, { error: { code: -32000, message: err instanceof Error ? err.message : 'Handler failed' } });
+        return;
+      }
+      this.reply(res, envelope.id, caller, { result });
     } catch (err) {
       this.sendResponse(res, {
         jsonrpc: '2.0', id: '',
         error: { code: -32700, message: err instanceof Error ? err.message : 'Parse error' },
       });
     }
+  }
+
+  /** Send a result or error; in channel mode it is signed (and encrypted if the request was) for the caller. */
+  private reply(res: ServerResponse, id: string, caller: { from: string; encrypted: boolean } | null, outcome: { result?: unknown; error?: { code: number; message: string } }): void {
+    if (!caller || !this.channel) {
+      this.sendResponse(res, { jsonrpc: '2.0', id, ...outcome });
+      return;
+    }
+    const message = this.channel.seal(caller.from, { id, ...outcome }, { kind: 'rpc-response', encrypt: caller.encrypted });
+    this.sendResponse(res, { jsonrpc: '2.0', id, message });
   }
 
   private readBody(req: IncomingMessage): Promise<string> {
@@ -382,17 +437,25 @@ export class SwarmTransportServer extends EventEmitter {
  * Supports HMAC authentication, correlation IDs, and TTL.
  */
 export class SwarmTransportClient extends EventEmitter {
-  private readonly config: Required<TransportClientConfig>;
+  private readonly config: Required<Omit<TransportClientConfig, 'channel' | 'serverId' | 'encrypt'>>;
+  private readonly channel: AgentChannel | undefined;
+  private readonly serverId: string | undefined;
+  private readonly encrypt: boolean;
 
   constructor(config: TransportClientConfig) {
     super();
     this.config = {
       url: config.url.replace(/\/$/, ''),
       sharedSecret: config.sharedSecret ?? '',
-      nodeId: config.nodeId ?? `client-${randomBytes(4).toString('hex')}`,
+      nodeId: config.nodeId ?? config.channel?.agentId ?? `client-${randomBytes(4).toString('hex')}`,
       timeoutMs: config.timeoutMs ?? 30_000,
       ttlMs: config.ttlMs ?? 60_000,
     };
+    this.channel = config.channel;
+    this.serverId = config.serverId;
+    this.encrypt = config.encrypt === true;
+    if (this.channel && (typeof this.serverId !== 'string' || this.serverId === '')) throw new TypeError('SwarmTransportClient: serverId is required with channel');
+    if (this.encrypt && !this.channel) throw new TypeError('SwarmTransportClient: encrypt needs a channel');
   }
 
   /**
@@ -412,16 +475,26 @@ export class SwarmTransportClient extends EventEmitter {
       ttlMs: this.config.ttlMs,
     };
 
+    // Channel mode: the real method and params travel inside a message signed by this agent.
+    let outerMethod = method;
+    let outerParams: Record<string, unknown> = params;
+    if (this.channel) {
+      meta.sourceNode = this.channel.agentId;
+      meta.message = this.channel.seal(this.serverId as string, { id, method, params }, { kind: 'rpc', encrypt: this.encrypt, ...(this.config.ttlMs > 0 ? { ttlMs: this.config.ttlMs } : {}) });
+      outerMethod = SEALED_METHOD;
+      outerParams = {};
+    }
+
     // Sign if shared secret is configured
     if (this.config.sharedSecret) {
-      meta.signature = signTransport(this.config.sharedSecret, { id, method, params }, meta);
+      meta.signature = signTransport(this.config.sharedSecret, { id, method: outerMethod, params: outerParams }, meta);
     }
 
     const envelope: TransportEnvelope = {
       jsonrpc: '2.0',
       id,
-      method,
-      params,
+      method: outerMethod,
+      params: outerParams,
       meta,
     };
 
@@ -438,6 +511,26 @@ export class SwarmTransportClient extends EventEmitter {
       });
 
       const data = await response.json() as TransportResponse;
+
+      if (this.channel) {
+        // Only a response signed by the expected server counts; an unsigned error's text and code are not trusted.
+        if (!data.message) {
+          const err = new Error('unsigned response from server');
+          (err as unknown as Record<string, unknown>)['code'] = -32006;
+          (err as unknown as Record<string, unknown>)['unverifiedError'] = data.error;
+          throw err;
+        }
+        const opened = this.channel.open(data.message);
+        const inner = opened.payload as { id?: unknown; result?: unknown; error?: { code?: number; message?: string } } | null;
+        if (opened.from !== this.serverId || opened.kind !== 'rpc-response' || !inner || inner.id !== id) throw new AgentMessageError('malformed', 'response is not from the expected server for this request');
+        if (inner.error) {
+          const err = new Error(String(inner.error.message ?? 'remote error'));
+          (err as unknown as Record<string, unknown>)['code'] = inner.error.code;
+          throw err;
+        }
+        this.emit('response', { method, id, correlationId, durationMs: Date.now() - timestamp, authenticated: true });
+        return inner.result;
+      }
 
       if (data.error) {
         const err = new Error(data.error.message);

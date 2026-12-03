@@ -34,6 +34,7 @@ npm run test:cli              # CLI layer tests
 - `lib/claude-hooks.ts` — ClaudeHookBridge: AuthGuardian-backed permission gating for coding-agent tool calls
 - `lib/mcp-elicitation.ts` — MCP elicitation channel: native in-client approval prompts
 - `lib/a2a-server.ts` — A2AServer: expose the orchestrator as a Google A2A agent
+- `lib/agent-channel.ts` — AgentChannel/AgentDirectory: inter-agent messages signed by each agent's own post-quantum key, replay-protected, optionally encrypted (X25519 + ML-KEM-768); SwarmTransport channel mode (OWASP ASI-07)
 - `lib/asi/` — ASI Strict Mode (opt-in `ASI_STRICT_MODE=audit|enforce`): proof-gated actions, BFT consensus, auditor receipts, kill switch
 - `lib/pq-crypto.ts` — post-quantum signatures: hybrid Ed25519 + ML-DSA-65 (FIPS 204) or SLH-DSA (FIPS 205) keys, sign/verify (both halves must verify), strict PEM, split HSM signing, key rotation, PQ TLS check; legacy Ed25519 refused unless `NETWORK_AI_PQ_LEGACY=allow`
 - `lib/assurance/` — Adversarial assurance (opt-in): AssuranceGate veto chain at blackboard commit (sentry, quality validator, consensus, random reviewer), signed post-quantum receipts, separation of duties; `LockedBlackboard({ assurance })` refuses commits without a receipt and direct writes
@@ -87,6 +88,9 @@ Tools: `blackboard_read`, `blackboard_write`, `blackboard_list`, `budget_status`
 
 ## Releasing
 
-See `RELEASING.md`. Version files: `package.json`, `skill.json`, `openapi.yaml`,
+The maintainer's release checklist (`RELEASING.md`) is kept out of the repository.
+Version files: `package.json`, `skill.json`, `openapi.yaml`,
 README badge, `CHANGELOG.md`, plugin manifests (`.claude-plugin/`,
-`gemini-extension.json`, `server.json`).
+`gemini-extension.json`, `server.json`). Every `network-ai@<version>` pin in
+docs and launchers must match `package.json` (`test-plugin-pins.ts` enforces
+it); pushing a `v*` tag publishes to npm from CI.

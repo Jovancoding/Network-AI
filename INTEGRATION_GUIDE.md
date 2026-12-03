@@ -401,8 +401,11 @@ Adopt it in this order; each step is useful on its own:
    network-ai perpetual keygen operator && network-ai perpetual keygen authority
    network-ai perpetual sign-policy policy.json --key data/perpetual/keys/operator.key --out policy.signed.json
    network-ai perpetual authority --operator-pub data/perpetual/keys/operator.pub \
-     --authority-key data/perpetual/keys/authority.key --policy policy.signed.json
+     --authority-key data/perpetual/keys/authority.key --policy policy.signed.json \
+     --state data/perpetual/authority.state.json --state-init   # drop --state-init after the first start
    ```
+
+   `--state` keeps revocations, the stop latch, pause, and spend across authority restarts; without it a restart forgets them.
 
    In the agent process, start a `LeaseGuard` and pass it to `AgentRuntime`, `GovernedModelGateway`, and `LockedBlackboard` via the `lease` option. `network-ai perpetual pause | revoke` now stops the run within one poll interval; if the authority is unreachable the run halts when the lease expires.
 
@@ -432,6 +435,18 @@ const runtime = new AgentRuntime({ policy: { basePath: '.', allowedCommands: ['n
 ```
 
 Keep the operator private key off the agent hosts, and run the authority, proxy, and sentries where agents cannot write or signal — the guarantees depend on it.
+
+### Phase 9 — Untrusted Agents and Agent-to-Agent Traffic (v7.x, opt-in)
+
+**Goal:** Assume an agent may lie, sabotage, or be impersonated, and keep that from reaching shared state or other agents.
+
+1. **Post-quantum keys.** From 7.0 every signing key is hybrid (Ed25519 + ML-DSA-65). Regenerate 6.x keys with `network-ai perpetual keygen`, or migrate them with `network-ai perpetual rotate`.
+2. **Veto at commit.** Give each agent a credential from `AgentIdentityIssuer`, attach an `AssuranceGate` (sentry detectors, quality validator, cross-vendor consensus, random reviewer), and construct `LockedBlackboard({ assurance, identity })`. Agents then write with `proposeAs(credential, …)` and nothing commits without a receipt.
+3. **Check what agents claim.** Pass a `FactChecker` to `QualityGateAgent({ factCheck: { checker, ledger } })` or add `factCheck()` to the veto chain; results that contradict your sources are rejected and cost the agent trust in the `TrustLedger`.
+4. **Secure agent-to-agent messages.** Generate keys per agent (`generateAgentKeys`), sign each agent's key card with the orchestrator key (`signAgentKeyCard`) into an `AgentDirectory`, and send through `AgentChannel` (add `encrypt: true` for sensitive content). Between hosts, give `SwarmTransportServer` and `SwarmTransportClient` a `channel` instead of a shared secret.
+5. **Persist what must survive a restart.** Save `exportState()` from `TrustLedger`, `AgentIdentityIssuer`, `AuthorizationVerifier`, `DelayedFinality`, `AgentDirectory`, and `AgentChannel` where agents cannot write, and `restoreState()` at startup.
+
+Keep the orchestrator key that signs credentials and key cards out of agent processes.
 
 ---
 
@@ -549,7 +564,7 @@ Run these before declaring the integration production-ready:
 - [ ] `npx ts-node test-phase4.ts` — 147 behavioral tests pass
 - [ ] `npx ts-node test-qa.ts` — 67 QA orchestrator tests pass
 - [ ] `npx ts-node test-phase7.ts` — 94 Phase 7 tests pass (hooks, flow control, composer, semantic search)
-- [ ] `npm run test:all` — all 4,989 tests pass across 49 suites
+- [ ] `npm run test:all` — all 5,022 tests pass across 49 suites
 - [ ] `npm run demo -- --08` runs to completion in < 10 seconds
 
 ### Race Condition Safety
@@ -593,6 +608,14 @@ Run these before declaring the integration production-ready:
 - [ ] Two sentries are needed to stop renewal when `sentryQuorum` is 2
 - [ ] `npx ts-node test-perpetual.ts` and `npx ts-node test-perpetual-safety.ts` pass
 - [ ] (v6.0.0, autonomous or high-risk runs) `network-ai perpetual doctor` passes on every control-plane host; revoking at one of k authorities halts the run; a lapsed human checkpoint stops renewal; a decoy credential revokes every run; a modified agent image cannot renew; `test-perpetual-phase5.ts` and `test-perpetual-fuzz.ts` pass. Follow [docs/hardened-deployment.md](docs/hardened-deployment.md)
+- [ ] (v7.2.0) The authority runs with `--state`; a run revoked before an authority restart is still revoked after it
+
+### Untrusted agents and agent-to-agent traffic (if enabled)
+
+- [ ] A blackboard write without an assurance receipt, or from a plain `propose()` name, is refused
+- [ ] A result that contradicts your sources is rejected by the quality gate or veto chain
+- [ ] A message changed in transit, replayed, sent under another agent's name, or from a revoked agent is refused by `AgentChannel`
+- [ ] Encrypted messages never show their content on the wire; a channel with `requireEncryption` refuses plaintext
 
 ---
 
@@ -623,6 +646,8 @@ Run these before declaring the integration production-ready:
 | [references/auth-guardian.md](references/auth-guardian.md) | Permission system, justification scoring, token lifecycle |
 | [references/blackboard-schema.md](references/blackboard-schema.md) | Blackboard key conventions and namespacing |
 | [references/mcp-roadmap.md](references/mcp-roadmap.md) | MCP server tools reference |
+| [docs/hardened-deployment.md](docs/hardened-deployment.md) | Hardened production deployment of the Perpetual Runtime: keys, posture gate, durable state, attestation, drills |
+| [THREAT_MODEL.md](THREAT_MODEL.md) | Adversaries, trust boundaries, non-goals |
 | [examples/README.md](examples/README.md) | All runnable demos |
 | [CHANGELOG.md](CHANGELOG.md) | Full version history |
 
