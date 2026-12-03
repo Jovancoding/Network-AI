@@ -161,7 +161,8 @@ export class ConsensusEngine {
     if (ballots.length < this.quorum) return fail(`quorum not met: ${ballots.length}/${this.quorum} valid ballots`);
     const dims = ballots[0].scores.length;
     if (!ballots.every((b) => b.scores.length === dims)) return fail('ballots use different score dimensions');
-    const families = new Set(ballots.map((b) => b.modelFamily)).size;
+    const familyOf = (b: ConsensusBallot): string => String(b.modelFamily ?? '').trim().toLowerCase();
+    const families = new Set(ballots.map(familyOf).filter((x) => x !== '')).size;
     if (families < (this.policy.minModelFamilies ?? 1)) {
       return fail(`need ballots from ${this.policy.minModelFamilies} model families, got ${families}`);
     }
@@ -180,17 +181,28 @@ export class ConsensusEngine {
     if (flagged.length > f) return fail(`disagreement exceeds fault tolerance: ${flagged.length} outliers > f=${f}`, median, 0, outliers);
 
     const inliers = ballots.map((b, i) => ({ b, w: weights[i] })).filter((x) => !outliers.includes(x.b.evaluatorId));
+    if (this.policy.familyBalanced) {
+      const totals = new Map<string, number>();
+      for (const x of inliers) if (x.b.decision !== 'abstain') totals.set(familyOf(x.b), (totals.get(familyOf(x.b)) ?? 0) + x.w);
+      for (const x of inliers) x.w = x.w / (totals.get(familyOf(x.b)) || 1);
+    }
     let approve = 0;
     let voting = 0;
+    const approvingFamilies = new Set<string>();
     for (const { b, w } of inliers) {
       if (b.decision === 'abstain') continue;
       voting += w;
-      if (b.decision === 'approve') approve += w;
+      if (b.decision === 'approve') {
+        approve += w;
+        approvingFamilies.add(familyOf(b));
+      }
     }
     const agreement = voting > 0 ? approve / voting : 0;
     const threshold = this.policy.agreementThreshold ?? 2 / 3;
     if (inliers.length < 2 * f + 1) return fail('too few consistent evaluators', median, agreement, outliers);
     if (agreement < threshold) return fail(`agreement ${agreement.toFixed(3)} below ${threshold.toFixed(3)}`, median, agreement, outliers);
+    const minApproving = this.policy.minApprovingFamilies ?? 1;
+    if (approvingFamilies.size < minApproving) return fail(`approvals from ${approvingFamilies.size} model families; ${minApproving} required`, median, agreement, outliers);
     return { accepted: true, median, agreement, outliers, ballots };
   }
 }

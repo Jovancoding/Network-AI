@@ -28,3 +28,15 @@ export type {
   DetectorLike,
   ConsensusLike,
 } from './veto-chain';
+export { TrustLedger, SpotChecker, trustCheck } from './trust-ledger';
+export type {
+  ProbeOutcome,
+  TrustRecord,
+  TrustSink,
+  TrustEvent,
+  TrustLedgerOptions,
+  KnownAnswerItem,
+  IssuedTask,
+  SubmitResult,
+  SpotCheckerOptions,
+} from './trust-ledger';

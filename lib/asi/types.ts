@@ -173,8 +173,18 @@ export interface ConsensusPolicy {
   maxFaulty: number;
   /** Override the 3f + 1 minimum upward */
   minEvaluators?: number;
-  /** Require ballots from at least this many distinct model families (default: 1) */
+  /** Require ballots from at least this many distinct model families (default: 1; families compare trimmed, case-insensitively) */
   minModelFamilies?: number;
+  /**
+   * Require approving votes from at least this many distinct model families,
+   * so one vendor's shared blind spot cannot carry a decision (default: 1).
+   */
+  minApprovingFamilies?: number;
+  /**
+   * Weight each model family equally (each family's inlier weights sum to 1),
+   * so a vendor with many evaluators cannot outvote the others (default: false).
+   */
+  familyBalanced?: boolean;
   /** Weighted approve share among inliers required to accept (0..1, default 2/3) */
   agreementThreshold?: number;
   /** Ballots farther than `outlierFactor` × median distance are outliers (default 3) */

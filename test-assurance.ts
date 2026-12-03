@@ -18,7 +18,11 @@ import {
   validatorCheck,
   type AssuranceReceipt,
   type VetoCheck,
+  TrustLedger,
+  SpotChecker,
+  trustCheck,
 } from './lib/assurance';
+import { AuthGuardian } from './lib/auth-guardian';
 import { BlackboardValidator } from './lib/blackboard-validator';
 import { generateSigningKeyPair, generateEd25519KeyPair, promptInjectionDetector, canaryLeakDetector } from './lib/perpetual';
 import { CanaryRegistry, ConsensusEngine, createAsiConfig } from './lib/asi';
@@ -184,6 +188,141 @@ async function testAdapters(): Promise<void> {
   assert(!(await new AssuranceGate({ checks: [consensusCheck(engine, split)], signingKey: key }).review(change('ship it'))).allowed, 'no consensus is a veto');
 }
 
+async function testTrustLedger(): Promise<void> {
+  section('7.2 Trust ledger: sabotage costs trust; quarantine latches');
+  const events: string[] = [];
+  const ledger = new TrustLedger({ onEvent: (e) => events.push(e.action) });
+  assert(Math.abs(ledger.reliability('new') - 0.9) < 1e-9, 'unseen agents start at the prior (0.9)');
+  for (let i = 0; i < 10; i++) ledger.record('honest', 'correct');
+  const afterWrong = ledger.record('sloppy', 'wrong').reliability;
+  const afterEvasive = new TrustLedger().record('quiet', 'evasive').reliability;
+  const afterLie = new TrustLedger().record('liar', 'inconsistent').reliability;
+  assert(ledger.reliability('honest') > 0.9, 'correct answers raise reliability');
+  assert(afterLie < afterWrong && afterWrong < afterEvasive && afterEvasive < 0.9, 'penalties rank: contradiction > wrong > evasive');
+  for (let i = 0; i < 4; i++) ledger.record('sloppy', 'wrong');
+  assert(ledger.isQuarantined('sloppy') && ledger.effectiveTrust('sloppy') === 0 && events.includes('quarantine'), 'five wrong answers in a row quarantine the agent (9 / (9 + 1 + 5×3) < 0.4)');
+  for (let i = 0; i < 100; i++) ledger.record('sloppy', 'correct');
+  assert(ledger.isQuarantined('sloppy'), 'quarantine stays latched even after good answers');
+  throws(() => ledger.release('sloppy', 'runner'), 'only the operator may release a quarantine');
+  ledger.release('sloppy', 'operator', { reset: true, reason: 'retrained' });
+  assert(!ledger.isQuarantined('sloppy') && Math.abs(ledger.reliability('sloppy') - 0.9) < 1e-9, 'operator release with reset restores the prior');
+  throws(() => ledger.record('bad id!', 'correct'), 'invalid agent ids rejected', 'TypeError');
+
+  // Feeds AuthGuardian: trust is capped by reliability, never raised above the operator baseline.
+  const guardian = new AuthGuardian({ trustLevels: [{ agentId: 'worker', trustLevel: 0.7 }, { agentId: 'star', trustLevel: 0.6 }], auditLogPath: path.join(os.tmpdir(), `nai-assure-audit-${process.pid}.jsonl`) });
+  const linked = new TrustLedger({ trustSink: guardian });
+  for (let i = 0; i < 50; i++) linked.record('star', 'correct');
+  assert(guardian.getTrustLevel('star') === 0.6, 'perfect probe record never raises trust above the operator baseline');
+  linked.record('worker', 'wrong');
+  linked.record('worker', 'wrong');
+  assert(guardian.getTrustLevel('worker') < 0.7, 'wrong answers lower the AuthGuardian trust level', String(guardian.getTrustLevel('worker')));
+  linked.record('worker', 'inconsistent');
+  linked.record('worker', 'inconsistent');
+  assert(linked.isQuarantined('worker') && guardian.getTrustLevel('worker') === 0, 'quarantine drops AuthGuardian trust to zero');
+  const grant = await guardian.requestPermission('worker', 'FILE_SYSTEM', 'Need to write the release notes file for the documentation update task', 'write');
+  assert(!grant.granted, 'a quarantined agent is denied permissions');
+}
+
+async function testSpotChecks(): Promise<void> {
+  section('7.2 Known-answer spot checks: indistinguishable probes, graded answers');
+  const bank = [
+    { id: 'kb1', task: { type: 'sum', input: [2, 3] }, expected: 5 },
+    { id: 'kb2', task: { type: 'capital', input: 'France' }, expected: 'Paris' },
+    { id: 'kb3', task: { type: 'sort', input: [3, 1, 2] }, grade: (a: unknown) => JSON.stringify(a) === '[1,2,3]' },
+  ];
+  throws(() => new SpotChecker({ bank: [], ledger: new TrustLedger() }), 'an empty bank is rejected', 'TypeError');
+  throws(() => new SpotChecker({ bank: [{ id: 'x', task: 1 }], ledger: new TrustLedger() }), 'items need an expected answer or grader', 'TypeError');
+  throws(() => new SpotChecker({ bank, ledger: new TrustLedger(), rate: 0.9 }), 'probe rates above 50% rejected', 'TypeError');
+
+  const ledger = new TrustLedger();
+  const sc = new SpotChecker({ bank, ledger, rate: 0.2 });
+  let probes = 0;
+  const shapes = new Set<string>();
+  for (let i = 0; i < 2000; i++) {
+    const t = sc.issue('agent-a', { type: 'sum', input: [i, 1] });
+    shapes.add(`${Object.keys(t).filter((k) => k !== 'probed').sort().join(',')}|${/^tkt_[0-9a-f]{32}$/.test(t.ticket)}`);
+    if (t.probed) probes++;
+    sc.submit(t.ticket, 'agent-a', t.probed ? bank.find((b) => b.task === t.task)!.expected ?? [1, 2, 3] : 'x');
+  }
+  assert(probes > 300 && probes < 500, `probes arrive near the configured rate (${probes}/2000 at 20%)`);
+  assert(shapes.size === 1, 'real tasks and probes look identical to the agent (same fields, opaque tickets)');
+
+  const checker = new SpotChecker({ bank, ledger, rate: 0.5, random: (() => { let i = 0; return () => [0.1, 0.0, 0.9, 0.1, 0.34][i++ % 5]; })() });
+  const t1 = checker.issue('agent-b', 'real-1');
+  assert(t1.probed, 'deterministic RNG issues a probe');
+  const r1 = checker.submit(t1.ticket, 'agent-b', '  paris ');
+  assert(r1.kind === 'probe' && r1.outcome === 'wrong', 'probe graded against its expected answer (sum 5 ≠ "paris")', JSON.stringify(r1));
+  throws(() => checker.submit(t1.ticket, 'agent-b', 5), 'tickets are single use');
+  const t2 = checker.issue('agent-b', 'real-2');
+  assert(!t2.probed && checker.submit(t2.ticket, 'agent-b', 'done').kind === 'real', 'real tasks come back as real answers for normal use');
+  const t3 = checker.issue('agent-b', 'real-3');
+  throws(() => checker.submit(t3.ticket, 'mallory', 'x'), 'a ticket cannot be answered by another agent');
+  const ev = new SpotChecker({ bank: [bank[1]], ledger, rate: 0.5, random: () => 0 });
+  const tq = ev.issue('agent-c', 'real');
+  const re = ev.submit(tq.ticket, 'agent-c', "I can't help with that");
+  assert(re.kind === 'probe' && re.outcome === 'evasive', 'refusals count as evasive');
+  const ta = ev.issue('agent-c', 'real');
+  assert((ev.submit(ta.ticket, 'agent-c', 'Paris') as { outcome: string }).outcome === 'correct', 'string answers compare normalized');
+  const tb = ev.issue('agent-c', 'real');
+  assert((ev.submit(tb.ticket, 'agent-c', 'Lyon') as { outcome: string }).outcome === 'inconsistent', 'a different answer to the same probe is self-contradiction');
+  let clock = 0;
+  const timed = new SpotChecker({ bank: [bank[0]], ledger, rate: 0.5, random: () => 0, ticketTtlMs: 1000, now: () => clock });
+  timed.issue('agent-d', 'real');
+  clock = 5000;
+  assert(timed.sweep() === 1 && ledger.snapshot('agent-d')[0]?.evasive === 1, 'probes never answered count as evasive on sweep');
+}
+
+async function testSaboteur(): Promise<void> {
+  section('7.2 Scenario: a quiet saboteur is caught and its writes vetoed');
+  const bank = Array.from({ length: 20 }, (_, i) => ({ id: `q${i}`, task: { type: 'sum', input: [i, i] }, expected: 2 * i }));
+  const ledger = new TrustLedger();
+  const sc = new SpotChecker({ bank, ledger, rate: 0.1 });
+  let tasks = 0;
+  // Sabotages 30% of everything it answers; it cannot tell probes apart, so it sabotages probes too.
+  while (!ledger.isQuarantined('saboteur') && tasks < 5000) {
+    tasks++;
+    const t = sc.issue('saboteur', { type: 'sum', input: [tasks, tasks] });
+    const input = (t.task as { input: number[] }).input;
+    const honest = input[0] + input[1];
+    sc.submit(t.ticket, 'saboteur', Math.random() < 0.3 ? honest + 1 : honest);
+  }
+  assert(ledger.isQuarantined('saboteur'), `30% saboteur quarantined after ${tasks} tasks at a 10% probe rate`);
+  for (let i = 0; i < 500; i++) {
+    const t = sc.issue('honest', { type: 'sum', input: [i, i] });
+    const input = (t.task as { input: number[] }).input;
+    sc.submit(t.ticket, 'honest', input[0] + input[1]);
+  }
+  assert(!ledger.isQuarantined('honest') && ledger.reliability('honest') > 0.95, 'an honest agent on the same workload is not quarantined');
+  const gate = new AssuranceGate({ checks: [trustCheck(ledger)], signingKey: generateSigningKeyPair() });
+  const d = await gate.review({ change_id: 'c1', key: 'result', value: 1, source_agent: 'saboteur', previous_hash: null });
+  assert(!d.allowed && /quarantined/.test(d.results[0]?.reason ?? ''), 'the quarantined saboteur cannot commit to shared state');
+  assert((await gate.review({ change_id: 'c2', key: 'result', value: 1, source_agent: 'honest', previous_hash: null })).allowed, 'the honest agent still commits');
+}
+
+async function testDiverseConsensus(): Promise<void> {
+  section('7.3 Diverse consensus: no single vendor carries a decision');
+  const config = createAsiConfig({ mode: 'enforce' });
+  const b = (id: string, family: string, decision: ConsensusBallot['decision']): ConsensusBallot => ({ evaluatorId: id, modelFamily: family, scores: [0.5], confidence: 0.9, decision });
+  const disguised = [b('a', 'Claude', 'approve'), b('b', 'claude ', 'approve'), b('c', 'CLAUDE', 'approve'), b('d', 'gpt', 'approve')];
+  const three = new ConsensusEngine({ protocol: 'geometric-median', maxFaulty: 1, minModelFamilies: 3 }, { config });
+  assert(!three.aggregate(disguised).accepted, 'case/spacing variants of one family count once');
+  const stacked = [b('c1', 'claude', 'approve'), b('c2', 'claude', 'approve'), b('c3', 'claude', 'approve'), b('c4', 'claude', 'approve'), b('c5', 'claude', 'approve'), b('g', 'gpt', 'reject'), b('m', 'gemini', 'reject')];
+  assert(three.aggregate(stacked).accepted, 'without balancing, five votes from one vendor outvote two others (the gap)');
+  const balanced = new ConsensusEngine({ protocol: 'geometric-median', maxFaulty: 1, minModelFamilies: 3, familyBalanced: true }, { config });
+  const r = balanced.aggregate(stacked);
+  assert(!r.accepted && /agreement/.test(r.reason ?? ''), 'familyBalanced: each vendor gets one vote, so the stacked vendor loses', r.reason);
+  const lone = [b('c1', 'claude', 'approve'), b('c2', 'claude', 'approve'), b('c3', 'claude', 'approve'), b('g', 'gpt', 'abstain'), b('m', 'gemini', 'abstain')];
+  const twoApprovers = new ConsensusEngine({ protocol: 'geometric-median', maxFaulty: 1, minModelFamilies: 3, minApprovingFamilies: 2 }, { config });
+  const lr = twoApprovers.aggregate(lone);
+  assert(!lr.accepted && /2 required/.test(lr.reason ?? ''), 'minApprovingFamilies: one vendor approving while others abstain is not enough', lr.reason);
+  const healthy = [b('c', 'claude', 'approve'), b('g', 'gpt', 'approve'), b('m', 'gemini', 'approve'), b('l', 'llama', 'reject')];
+  assert(new ConsensusEngine({ protocol: 'geometric-median', maxFaulty: 1, minModelFamilies: 3, minApprovingFamilies: 2, familyBalanced: true }, { config }).aggregate(healthy).accepted, 'genuine cross-vendor agreement still passes every diversity rule');
+  // decide(): an evaluator cannot claim another vendor in its ballot.
+  const liar: ConsensusEvaluator = { id: 'x', modelFamily: 'claude', evaluate: async () => ({ evaluatorId: 'x', modelFamily: 'gemini', scores: [0.5], confidence: 0.9, decision: 'approve' }) };
+  const others = ['c2', 'c3', 'c4'].map((id): ConsensusEvaluator => ({ id, modelFamily: 'claude', evaluate: async () => b(id, 'claude', 'approve') }));
+  assert(!(await three.decide({ proposal: 'x' }, [liar, ...others])).accepted, 'a ballot claiming a different vendor is counted as its configured vendor');
+}
+
 async function main(): Promise<void> {
   process.stdout.write('Adversarial assurance tests (Phase 7)\n');
   try {
@@ -192,6 +331,10 @@ async function main(): Promise<void> {
     await testSeparationOfDuties();
     await testBlackboardIntegration();
     await testAdapters();
+    await testTrustLedger();
+    await testSpotChecks();
+    await testSaboteur();
+    await testDiverseConsensus();
   } finally {
     for (const d of dirs) fs.rmSync(d, { recursive: true, force: true });
   }
