@@ -23,7 +23,7 @@
  *     "PreToolUse": [{
  *       "matcher": "Bash|Write|Edit|WebFetch",
  *       "hooks": [{ "type": "command",
- *                   "command": "npx -y -p network-ai@7.2.0 network-ai hook pre-tool-use --mode enforce" }]
+ *                   "command": "npx -y -p network-ai@7.3.0 network-ai hook pre-tool-use --mode enforce" }]
  *     }]
  *   }
  * }

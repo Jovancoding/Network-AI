@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [7.3.0] - 2026-12-04
+
 ### Added
 - **Secure agent-to-agent messaging** (OWASP ASI-07, `lib/agent-channel.ts`, opt-in) — `AgentChannel` signs every message with the sending agent's own hybrid post-quantum key (Ed25519 + ML-DSA-65), binds it to one recipient, a kind, and a short time window (default 60 s, at most 10 min), and accepts each message id once; `exportState()` / `restoreState()` keep replay protection across restarts. Bodies can be encrypted to the recipient (`encrypt: true`, or `requireEncryption` for the whole channel) with hybrid X25519 + ML-KEM-768 and AES-256-GCM, bound to the signed header, using the post-quantum library already shipped (no new dependency). A `filter` (for example a prompt-injection detector) runs on every opened payload. Agent keys come from `AgentDirectory`, which accepts only key cards signed by an operator or orchestrator key (`generateAgentKeys`, `signAgentKeyCard`) and supports revocation. Refusals raise `AgentMessageError` with a code (`bad-signature`, `replay`, `expired`, `not-for-me`, `unknown-sender`, `encryption-required`, `decrypt-failed`, `filtered`, …).
 - **`SwarmTransport` channel mode** — `SwarmTransportServer({ channel })` and `SwarmTransportClient({ channel, serverId, encrypt? })` carry requests as agent-signed (optionally encrypted) messages and sign every response back, so cross-host calls no longer depend on one shared secret that lets any node pose as any other. The server's `allowedNodes` checks the authenticated sender, and the client refuses unsigned responses. Shared-secret mode is unchanged.

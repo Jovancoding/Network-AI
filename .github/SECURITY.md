@@ -4,7 +4,8 @@
 
 | Version | Supported |
 |---------|-----------|
-| 7.2.x   | ✅ Yes — full support (current) |
+| 7.3.x   | ✅ Yes — full support (current) |
+| 7.2.x   | ✅ Security fixes only |
 | 7.1.x   | ✅ Security fixes only |
 | 7.0.x   | ✅ Security fixes only |
 | 6.0.x   | ✅ Security fixes only (Ed25519-only signatures — upgrade to 7.x for post-quantum) |
@@ -98,7 +99,7 @@ Network-AI includes built-in security features:
 - **Post-quantum signatures** (v7.0.0) — every public-key signature (leases, policies, checkpoints, approvals, receipts, audit tree heads, ProofGate capabilities, AuthGuardian tokens) is hybrid Ed25519 + ML-DSA-65 (NIST FIPS 204); both halves must verify. SLH-DSA (FIPS 205) is available for long-lived keys, plus split HSM signing, key rotation, and a post-quantum TLS check (7.1). Ed25519-only keys are refused unless `NETWORK_AI_PQ_LEGACY=allow`.
 - **Adversarial assurance** (v7.1.0, opt-in) — a veto chain at blackboard commit (sentry detectors, quality validator, cross-vendor consensus, random reviewer) with signed receipts; credential-authenticated proposers; trust ledger with known-answer spot checks; commit-reveal cross-checks; staged commits with k-of-n approvals; plan-versus-action enforcement; fact checking against sources (also in `QualityGateAgent`); TPM-anchored audit; Shirudo kernel-shield attestation.
 - **Durable lease-authority state** (v7.2.0) — `perpetual authority --state` keeps revocations, the stop latch, pause, and spend across restarts in a signed, optionally TPM-anchored file; unauthenticated or missing state starts the authority latched.
-- **Secure inter-agent messaging** (OWASP ASI-07, opt-in) — `AgentChannel`: messages signed by each agent's own post-quantum key, bound to one recipient and a short window, accepted once, optionally encrypted (X25519 + ML-KEM-768, AES-256-GCM); operator-signed agent directory; signed `SwarmTransport` requests and responses. See [SECURITY.md](../SECURITY.md).
+- **Secure inter-agent messaging** (v7.3.0, OWASP ASI-07, opt-in) — `AgentChannel`: messages signed by each agent's own post-quantum key, bound to one recipient and a short window, accepted once, optionally encrypted (X25519 + ML-KEM-768, AES-256-GCM); operator-signed agent directory; signed `SwarmTransport` requests and responses. See [SECURITY.md](../SECURITY.md).
 
 ## Security Scan Results
 
