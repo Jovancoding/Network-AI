@@ -10,14 +10,21 @@ import * as fs from 'fs';
 import * as os from 'os';
 import * as path from 'path';
 import { createPrivateKey, generateKeyPairSync, sign } from 'crypto';
+import { spawnSync } from 'child_process';
 import {
   HYBRID_ALG,
+  HYBRID_SLH_ALG,
   HYBRID_SIGNATURE_BYTES,
   HybridPrivateKey,
   LegacyKeyError,
+  hybridSchemeParams,
+  parsePostQuantumSeedPem,
+  type HybridPublicKey,
+  algOf,
   exportPrivateKeyPem,
   exportPublicKeyPem,
   generateHybridKeyPair,
+  isHybridPrivateKey,
   keyIdOf,
   parsePrivateKeyPem,
   parsePublicKeyPem,
@@ -31,7 +38,18 @@ import {
   generateEd25519KeyPair,
   generateSigningKeyPair,
   readKeyPair,
+  readPublicKey,
   runPostureChecks,
+  SplitHybridSigner,
+  writeSplitKeyPair,
+  checkPostQuantumTls,
+  parseTlsTarget,
+  postQuantumTlsSupported,
+  PQ_TLS_GROUP,
+  LeaseAuthority,
+  signKeyRotation,
+  verifyKeyRotation,
+  resolveRotatedKey,
   signLease,
   signPolicy,
   verifyLease,
@@ -41,6 +59,7 @@ import {
   type LeaseClaims,
   type RenewalPolicy,
 } from './lib/perpetual';
+import { signWith } from './lib/perpetual/signing';
 
 let passed = 0;
 let failed = 0;
@@ -158,6 +177,210 @@ function claims(): LeaseClaims {
   };
 }
 
+function testSlhDsa(): void {
+  section('SLH-DSA (FIPS 205) hybrid for long-lived keys');
+  const kp = generateHybridKeyPair('slh-dsa-sha2-128s');
+  assert(algOf(kp.publicKey) === HYBRID_SLH_ALG && kp.publicKey.scheme === 'slh-dsa-sha2-128s', 'SLH hybrid key reports its algorithm');
+  const sig = signBytes(msg, kp.privateKey);
+  assert(sig.length === 64 + 7856 && verifyBytes(msg, sig, kp.publicKey), 'Ed25519 ‖ SLH-DSA-SHA2-128s signature (7920 bytes) verifies');
+  const bad = Buffer.from(sig); bad[4000] ^= 1;
+  assert(!verifyBytes(msg, bad, kp.publicKey), 'tampered SLH-DSA half rejected');
+  assert(!verifyHex(msg, sig.toString('hex'), kp.publicKey, HYBRID_ALG), 'SLH signature labelled as ML-DSA rejected');
+  const ml = generateHybridKeyPair();
+  const mlSig = signBytes(msg, ml.privateKey);
+  assert(!verifyBytes(msg, Buffer.concat([mlSig.subarray(0, 64), sig.subarray(64)]), kp.publicKey), 'Ed25519 half from another scheme cannot be transplanted');
+  // Same Ed25519 key in both schemes: the Ed25519 half is still bound to the scheme's domain.
+  const shared = new HybridPrivateKey(kp.privateKey.ed25519, new Uint8Array(32).fill(9));
+  const sharedSig = signBytes(msg, shared);
+  assert(!verifyBytes(msg, Buffer.concat([sharedSig.subarray(0, 64), sig.subarray(64)]), kp.publicKey), 'ML-scheme Ed25519 half from the same Ed25519 key rejected by the SLH key');
+  assert(keyIdOf(parsePublicKeyPem(exportPublicKeyPem(kp.publicKey))) === kp.keyId, 'SLH public key PEM round-trips');
+  const priv = parsePrivateKeyPem(exportPrivateKeyPem(kp.privateKey));
+  assert(isHybridPrivateKey(priv) && priv.scheme === 'slh-dsa-sha2-128s' && keyIdOf(priv) === kp.keyId, 'SLH private key PEM round-trips');
+  throws(() => parsePublicKeyPem(exportPublicKeyPem(kp.publicKey) + exportPublicKeyPem(ml.publicKey).split('-----END PUBLIC KEY-----\n')[1]), 'PEM with two post-quantum blocks rejected');
+  throws(() => generateHybridKeyPair('rsa' as unknown as 'ml-dsa-65'), 'unknown scheme rejected', 'TypeError');
+  const ed = createPrivateKey({ key: Buffer.concat([Buffer.from('302e020100300506032b657004220420', 'hex'), Buffer.alloc(32, 1)]), format: 'der', type: 'pkcs8' });
+  const kat = new HybridPrivateKey(ed, new Uint8Array(48).fill(4), 'slh-dsa-sha2-128s');
+  assert(keyIdOf(kat) === '82d4de3af925094a', 'SLH hybrid key id from fixed seeds', keyIdOf(kat));
+  assert(Buffer.from(kat.publicKey.pq).toString('hex') === '040404040404040404040404040404040c47c2b9d22437b91718456670d0865a', 'SLH-DSA public key from a fixed seed (derivation cross-checked against an independent FIPS 205 implementation)');
+  throws(() => kat.publicKey.mlDsa65, 'mlDsa65 accessor refuses SLH keys', 'TypeError');
+  const signed = signPolicy(policy(), kp);
+  assert(signed.alg === HYBRID_SLH_ALG && verifySignedPolicy(signed, kp.publicKey) === null, 'operator policy signed with an SLH hybrid key verifies');
+  assert(verifySignedPolicy({ ...signed, alg: HYBRID_ALG }, kp.publicKey) !== null, 'SLH policy relabelled as ML-DSA rejected');
+}
+
+function testSplitSigner(): void {
+  section('Split hybrid signer: halves held apart (HSM / KMS)');
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'nai-split-'));
+  try {
+    const w = writeSplitKeyPair(dir, 'op');
+    assert(!!w.ed25519KeyPath && fs.existsSync(w.pqSeedPath) && !fs.existsSync(path.join(dir, 'op.key')), 'split keygen writes the halves to separate files');
+    const pub = readPublicKey(w.publicKeyPath) as HybridPublicKey;
+    const edKey = createPrivateKey(fs.readFileSync(w.ed25519KeyPath!, 'utf8'));
+    const seed = parsePostQuantumSeedPem(fs.readFileSync(w.pqSeedPath, 'utf8'));
+    throws(() => parsePrivateKeyPem(fs.readFileSync(w.pqSeedPath, 'utf8')), 'a seed-only file is not a usable private key on its own');
+    const inProc = new SplitHybridSigner({ publicKey: pub, ed25519: { privateKey: edKey }, pq: { seed: seed.seed } });
+    const signed = signPolicy(policy(), inProc);
+    assert(signed.keyId === w.keyId && verifySignedPolicy(signed, pub) === null, 'in-process halves assemble a verifying policy signature');
+
+    const edScript = path.join(dir, 'ed.js');
+    fs.writeFileSync(edScript, "const {createPrivateKey,sign}=require('crypto');const k=createPrivateKey(require('fs').readFileSync(process.argv[2]));const c=[];process.stdin.on('data',d=>c.push(d));process.stdin.on('end',()=>process.stdout.write(sign(null,Buffer.concat(c),k)));");
+    const pqScript = path.join(dir, 'pq.js');
+    fs.writeFileSync(pqScript, [
+      "const {ml_dsa65}=require(process.env.NAI_MLDSA_MODULE);",
+      "const pem=require('fs').readFileSync(process.argv[2],'utf8');",
+      "const seed=Buffer.from(pem.split('\\n').filter(l=>l&&!l.startsWith('-----')).join(''),'base64');",
+      "const {secretKey}=ml_dsa65.keygen(new Uint8Array(seed));",
+      "const c=[];process.stdin.on('data',d=>c.push(d));",
+      "process.stdin.on('end',()=>process.stdout.write(Buffer.from(ml_dsa65.sign(new Uint8Array(Buffer.concat(c)),secretKey,{context:Buffer.from(process.argv[3],'hex')})).toString('hex')));",
+    ].join('\n'));
+    process.env.NAI_MLDSA_MODULE = require.resolve('@noble/post-quantum/ml-dsa.js');
+    const ctx = hybridSchemeParams('ml-dsa-65').pqContext.toString('hex');
+    const viaPrograms = new SplitHybridSigner({
+      publicKey: pub,
+      ed25519: { command: process.execPath, args: [edScript, w.ed25519KeyPath!] },
+      pq: { command: process.execPath, args: [pqScript, w.pqSeedPath, ctx] },
+    });
+    assert(verifySignedPolicy(signPolicy(policy(), viaPrograms), pub) === null, 'external Ed25519 and ML-DSA programs assemble a verifying signature');
+    const wrongCtx = new SplitHybridSigner({ publicKey: pub, ed25519: { privateKey: edKey }, pq: { command: process.execPath, args: [pqScript, w.pqSeedPath, '00'] } });
+    throws(() => signPolicy(policy(), wrongCtx), 'post-quantum half signed without the scheme context is refused');
+    const other = writeSplitKeyPair(dir, 'other');
+    const wrongSeed = new SplitHybridSigner({ publicKey: pub, ed25519: { privateKey: edKey }, pq: { seed: parsePostQuantumSeedPem(fs.readFileSync(other.pqSeedPath, 'utf8')).seed } });
+    throws(() => signPolicy(policy(), wrongSeed), 'a half from another key is refused (fail closed)');
+
+    // Ed25519 half lives in an HSM: only its public key is given to keygen.
+    const hsm = generateKeyPairSync('ed25519');
+    const hsmKeyFile = path.join(dir, 'hsm-ed25519.key');
+    fs.writeFileSync(hsmKeyFile, hsm.privateKey.export({ type: 'pkcs8', format: 'pem' }));
+    const bound = writeSplitKeyPair(dir, 'hsm', 'ml-dsa-65', hsm.publicKey.export({ type: 'spki', format: 'pem' }).toString());
+    assert(bound.ed25519KeyPath === undefined, 'HSM mode writes no Ed25519 private key');
+    const hsmSigner = new SplitHybridSigner({
+      publicKey: readPublicKey(bound.publicKeyPath) as HybridPublicKey,
+      ed25519: { command: process.execPath, args: [edScript, hsmKeyFile] },
+      pq: { seed: parsePostQuantumSeedPem(fs.readFileSync(bound.pqSeedPath, 'utf8')).seed },
+    });
+    assert(verifySignedPolicy(signPolicy(policy(), hsmSigner), hsmSigner.publicKey) === null, 'HSM-held Ed25519 half + local ML-DSA seed sign a verifying policy');
+
+    // CLI: perpetual hybrid-sign as a --signer-cmd program.
+    const cli = path.join(__dirname, 'bin', 'cli.ts');
+    const env = { ...process.env, TS_NODE_TRANSPILE_ONLY: 'true', NETWORK_AI_MINIMAL: '1' };
+    const r = spawnSync(process.execPath, ['-r', 'ts-node/register', cli, 'perpetual', 'hybrid-sign', '--pub', w.publicKeyPath, '--ed25519-key', w.ed25519KeyPath!, '--pq-seed', w.pqSeedPath], { input: msg, env, encoding: 'utf8', timeout: 120_000 });
+    assert(r.status === 0 && verifyBytes(msg, Buffer.from(r.stdout.trim(), 'hex'), pub), 'CLI hybrid-sign writes a verifying hex signature', r.stderr);
+    const slh = writeSplitKeyPair(dir, 'slh', 'slh-dsa-sha2-128s');
+    const mismatch = spawnSync(process.execPath, ['-r', 'ts-node/register', cli, 'perpetual', 'hybrid-sign', '--pub', w.publicKeyPath, '--ed25519-key', w.ed25519KeyPath!, '--pq-seed', slh.pqSeedPath], { input: msg, env, encoding: 'utf8', timeout: 120_000 });
+    assert(mismatch.status !== 0 && /slh-dsa/.test(mismatch.stderr), 'CLI hybrid-sign refuses a seed of the wrong scheme', mismatch.stderr);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+}
+
+function findOpenssl(): string | null {
+  for (const cand of ['openssl', 'C:\\Program Files\\Git\\usr\\bin\\openssl.exe']) {
+    const r = spawnSync(cand, ['version'], { encoding: 'utf8' });
+    if (r.status === 0) return cand;
+  }
+  return null;
+}
+
+async function testPqTls(): Promise<void> {
+  section('Post-quantum TLS key-exchange check (X25519MLKEM768)');
+  assert(parseTlsTarget('https://auth.example:8443').port === 8443 && parseTlsTarget('auth.example').port === 443, 'targets parse (URL, host, default port)');
+  throws(() => parseTlsTarget('http://auth.example'), 'plain http target rejected', 'TypeError');
+  if (!postQuantumTlsSupported()) {
+    const r = await checkPostQuantumTls('127.0.0.1:1');
+    assert(r.clientSupportsPq === false && !r.ok && /OpenSSL/.test(r.error ?? ''), `old OpenSSL (${process.versions.openssl}) reported instead of guessed`);
+    process.stdout.write('  (skipping server tests: this Node.js cannot offer ML-KEM)\n');
+    return;
+  }
+  const openssl = findOpenssl();
+  if (!openssl) {
+    process.stdout.write('  (skipping server tests: no openssl CLI to make a test certificate; CI runs them)\n');
+    return;
+  }
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'nai-tls-'));
+  const servers: import('tls').Server[] = [];
+  try {
+    const keyFile = path.join(dir, 'k.pem');
+    const certFile = path.join(dir, 'c.pem');
+    const gen = spawnSync(openssl, ['req', '-x509', '-newkey', 'ec', '-pkeyopt', 'ec_paramgen_curve:P-256', '-keyout', keyFile, '-out', certFile, '-days', '1', '-nodes', '-subj', '/CN=localhost', '-addext', 'subjectAltName=DNS:localhost'], { encoding: 'utf8' });
+    assert(gen.status === 0, 'test certificate generated', gen.stderr);
+    const tlsMod = require('tls') as typeof import('tls');
+    const start = (groups: string) => new Promise<number>((resolve) => {
+      const s = tlsMod.createServer({ key: fs.readFileSync(keyFile), cert: fs.readFileSync(certFile), ecdhCurve: groups, minVersion: 'TLSv1.3' }, (sock) => sock.end());
+      s.on('tlsClientError', () => { /* refused handshakes are expected */ });
+      servers.push(s);
+      s.listen(0, '127.0.0.1', () => resolve((s.address() as import('net').AddressInfo).port));
+    });
+    const ca = fs.readFileSync(certFile);
+    const pqPort = await start(`${PQ_TLS_GROUP}:X25519`);
+    const classicalPort = await start('X25519');
+    // Connect by name so the certificate's DNS:localhost matches; pin IPv4 via the target host.
+    const pq = await checkPostQuantumTls(`https://localhost:${pqPort}`, { ca });
+    assert(pq.ok && pq.pqHybrid === true && pq.classicalAccepted === true, 'hybrid-capable endpoint passes (classical fallback reported)', JSON.stringify(pq));
+    const classical = await checkPostQuantumTls(`https://localhost:${classicalPort}`, { ca });
+    assert(!classical.ok && classical.pqHybrid === false && classical.classicalAccepted === true, 'classical-only endpoint fails with a harvest-now-decrypt-later warning', JSON.stringify(classical));
+    const untrusted = await checkPostQuantumTls(`https://localhost:${pqPort}`);
+    assert(!untrusted.ok && /certificate not trusted/.test(untrusted.error ?? ''), 'untrusted certificate is an error, not a pass', JSON.stringify(untrusted));
+    const insecure = await checkPostQuantumTls(`https://localhost:${pqPort}`, { rejectUnauthorized: false });
+    assert(insecure.ok, 'key exchange can be probed without trust when asked explicitly');
+    const refused = await checkPostQuantumTls('https://127.0.0.1:1', { timeoutMs: 3000 });
+    assert(!refused.ok && refused.pqHybrid === null, 'unreachable endpoint reported as an error');
+  } finally {
+    servers.forEach((s) => s.close());
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+}
+
+function testKeyRotation(): void {
+  section('Key rotation: old key authorizes, new key proves possession');
+  const k0 = generateSigningKeyPair();
+  const k1 = generateSigningKeyPair();
+  const k2 = generateSigningKeyPair();
+  const r01 = signKeyRotation({ role: 'operator', reason: 'scheduled', now: T0 }, k0, k1);
+  const v = verifyKeyRotation(r01, k0.publicKey, { role: 'operator', now: T0 });
+  assert('key' in v && keyIdOf(v.key) === k1.keyId, 'rotation verifies and yields the new key');
+  assert('error' in verifyKeyRotation(r01, k0.publicKey, { role: 'authority', now: T0 }), 'rotation for another role rejected');
+  assert('error' in verifyKeyRotation(r01, k1.publicKey, { role: 'operator', now: T0 }), 'rotation that does not start at the current key rejected');
+  assert('error' in verifyKeyRotation({ ...r01, newKey: { ...r01.newKey, signature: r01.signature } }, k0.publicKey, { role: 'operator', now: T0 }), 'missing proof of possession rejected');
+  // Hijack attempt: the old key validly points trust at a victim key; the possession proof comes from another key.
+  const victim = generateSigningKeyPair();
+  const claims0 = { v: 'nai-rotation-v1' as const, role: 'operator' as const, fromKeyId: k0.keyId, toKeyId: victim.keyId, toPublicKeyPem: exportPublicKeyPem(victim.publicKey), issuedAt: T0 };
+  const oldSig = signWith(claims0, k0);
+  const fakePossession = signWith(claims0, k1);
+  const hijacked = { rotation: claims0, alg: oldSig.alg, keyId: oldSig.keyId, signature: oldSig.signature, newKey: { alg: fakePossession.alg, keyId: victim.keyId, signature: fakePossession.signature } };
+  const hv = verifyKeyRotation(hijacked, k0.publicKey, { role: 'operator', now: T0 });
+  assert('error' in hv && /possession/.test(hv.error), 'rotation onto a key the signer does not hold rejected (proof of possession)', JSON.stringify(hv));
+  assert('error' in verifyKeyRotation(r01, k0.publicKey, { role: 'operator', notBefore: T0, now: T0 }), 'rotation not newer than the previous one rejected');
+  assert('error' in verifyKeyRotation(signKeyRotation({ role: 'operator', now: T0 + 3_600_000 }, k0, k1), k0.publicKey, { role: 'operator', now: T0 }), 'rotation dated in the future rejected');
+
+  const r12 = signKeyRotation({ role: 'operator', now: T0 + 1000 }, k1, k2);
+  assert(resolveRotatedKey(k0.publicKey, [r01, r12], 'operator', T0 + 2000).key && keyIdOf(resolveRotatedKey(k0.publicKey, [r01, r12], 'operator', T0 + 2000).key) === k2.keyId, 'chain k0 → k1 → k2 resolves to k2');
+  throws(() => resolveRotatedKey(k0.publicKey, [r12, r01], 'operator', T0 + 2000), 'out-of-order chain rejected');
+  const back = signKeyRotation({ role: 'operator', now: T0 + 2000 }, k2, k0);
+  throws(() => resolveRotatedKey(k0.publicKey, [r01, r12, back], 'operator', T0 + 3000), 'chain returning to an earlier key rejected');
+  throws(() => resolveRotatedKey(k0.publicKey, new Array(17).fill(r01), 'operator', T0), 'over-long chain rejected', 'TypeError');
+  assert(keyIdOf(resolveRotatedKey(k0.publicKey, [], 'operator').key) === k0.keyId, 'empty chain keeps the anchor');
+
+  // 6.x Ed25519 → hybrid migration is one rotation, verifiable only with legacy allowed.
+  const legacy = withLegacy(() => generateEd25519KeyPair());
+  const migrate = withLegacy(() => signKeyRotation({ role: 'operator', now: T0 }, legacy, k1));
+  assert(withLegacy(() => 'key' in verifyKeyRotation(migrate, legacy.publicKey, { role: 'operator', now: T0 })), 'Ed25519 → hybrid migration verifies with legacy allowed');
+  throws(() => withLegacy(() => signKeyRotation({ role: 'operator', now: T0 }, k1, generateEd25519KeyPair())), 'rotating onto an Ed25519-only key refused', 'TypeError');
+
+  // Running authority moves to the new operator key.
+  const authorityKey = generateSigningKeyPair();
+  const authority = new LeaseAuthority({ operatorPublicKey: k0.publicKey, authorityKey, policy: signPolicy(policy(), k0), now: () => T0 + 10_000 });
+  throws(() => authority.rotateOperatorKey(r01, 'runner'), 'only the operator role may rotate the operator key');
+  assert(authority.rotateOperatorKey(r01, 'operator').keyId === k1.keyId && authority.operatorKeyId === k1.keyId, 'authority accepts the rotation');
+  throws(() => authority.rotateOperatorKey(r01, 'operator'), 'replayed rotation rejected');
+  throws(() => authority.installPolicy(signPolicy({ ...policy(), issuedAt: T0 + 1 }, k0), 'operator'), 'policy signed by the retired key rejected');
+  authority.installPolicy(signPolicy({ ...policy(), issuedAt: T0 + 2 }, k1), 'operator');
+  pass('policy signed by the new key accepted');
+  throws(() => authority.rotateOperatorKey(signKeyRotation({ role: 'operator', now: T0 + 2000 }, k1, authorityKey), 'operator'), 'operator key may not become the authority key');
+  const restarted = new LeaseAuthority({ operatorPublicKey: k0.publicKey, operatorKeyRotations: [r01, r12], authorityKey, policy: signPolicy(policy(), k2), now: () => T0 + 10_000 });
+  assert(restarted.operatorKeyId === k2.keyId, 'authority starts from the anchor plus its rotation chain');
+  throws(() => new LeaseAuthority({ operatorPublicKey: k0.publicKey, operatorKeyRotations: [r01, r12], authorityKey, policy: signPolicy(policy(), k0), now: () => T0 + 10_000 }), 'startup policy must be signed by the current key, not a retired one');
+}
+
 function testPerpetualArtifacts(): void {
   section('Perpetual artifacts are hybrid-signed and refuse downgrades');
   const operator = generateSigningKeyPair();
@@ -203,6 +426,10 @@ function testKeyFilesAndPosture(): void {
     throws(() => readKeyPair(legacyFile), 'legacy key file refused', 'LegacyKeyError');
     const good = runPostureChecks({ role: 'authority', privateKeyFiles: [written.privateKeyPath], operatorPublicKey: generateSigningKeyPair().publicKey });
     assert(good.checks.find((c) => c.id === 'post-quantum-keys')?.ok === true, 'posture passes with hybrid keys');
+    const slhFile = writeKeyPair(dir, 'op-slh', 'slh-dsa-sha2-128s');
+    assert(fs.readFileSync(slhFile.privateKeyPath, 'utf8').includes('BEGIN NAI SLH-DSA-SHA2-128S SEED'), 'keygen writes SLH-DSA key files on request');
+    const slhPosture = runPostureChecks({ role: 'authority', privateKeyFiles: [slhFile.privateKeyPath], operatorPublicKey: readKeyPair(slhFile.privateKeyPath).publicKey });
+    assert(slhPosture.checks.find((c) => c.id === 'post-quantum-keys')?.ok === true, 'posture accepts SLH-DSA hybrid keys');
     const bad = runPostureChecks({ role: 'authority', privateKeyFiles: [legacyFile] });
     const pq = bad.checks.find((c) => c.id === 'post-quantum-keys');
     assert(pq?.ok === false && pq.severity === 'fail' && pq.detail.includes('legacy.key'), 'posture fails on an Ed25519-only key file');
@@ -213,13 +440,17 @@ function testKeyFilesAndPosture(): void {
   }
 }
 
-function main(): void {
-  process.stdout.write('Post-quantum signature tests (Ed25519 + ML-DSA-65)\n');
+async function main(): Promise<void> {
+  process.stdout.write('Post-quantum tests (hybrid signatures, split signing, TLS key exchange)\n');
   testHybrid();
   testDowngrade();
   testLegacyGate();
   testPem();
   testKnownAnswer();
+  testSlhDsa();
+  testSplitSigner();
+  await testPqTls();
+  testKeyRotation();
   testPerpetualArtifacts();
   testKeyFilesAndPosture();
   process.stdout.write(`\n${passed + failed} checks — ${passed} passed, ${failed} failed\n`);
@@ -227,4 +458,4 @@ function main(): void {
   process.stdout.write('ALL POST-QUANTUM TESTS PASSED ✓\n');
 }
 
-main();
+main().catch((err) => { process.stdout.write(`\nFATAL ${err instanceof Error ? err.stack : String(err)}\n`); process.exit(1); });

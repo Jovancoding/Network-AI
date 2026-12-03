@@ -34,6 +34,7 @@ import { verifyCheckpoint, type SignedCheckpoint } from './checkpoint';
 import { checkAttestation, type AttestationVerifier } from './attestation';
 import { verifyCapabilityEval, type SignedCapabilityEval } from './capability-eval';
 import { nextRunState, recordSpend, tightenError } from './core';
+import { resolveRotatedKey, verifyKeyRotation, type SignedKeyRotation } from './key-rotation';
 import { algOf, exportPublicKeyPem, type PublicKeyLike } from '../pq-crypto';
 import type {
   AttestationEvidence,
@@ -66,7 +67,7 @@ export interface TightenDelta {
 /** One authority decision, for the audit trail. */
 export interface AuthorityEvent {
   at: number;
-  action: 'issue' | 'renew' | 'refuse' | 'revoke' | 'pause' | 'resume' | 'tighten' | 'alert' | 'policy' | 'stop' | 'checkpoint' | 'cosign' | 'capability-eval';
+  action: 'issue' | 'renew' | 'refuse' | 'revoke' | 'pause' | 'resume' | 'tighten' | 'alert' | 'policy' | 'stop' | 'checkpoint' | 'cosign' | 'capability-eval' | 'operator-key-rotated';
   role: ControlRole;
   runId?: string;
   leaseId?: string;
@@ -100,6 +101,11 @@ export interface LeaseAuthorityOptions {
    * every lease starts at some authority's full issue/renew checks.
    */
   peerAuthorityKeys?: readonly PublicKeyLike[];
+  /**
+   * Signed operator-key rotations to follow from `operatorPublicKey` (the
+   * trust anchor) at startup. `policy` must then be signed by the resulting key.
+   */
+  operatorKeyRotations?: readonly SignedKeyRotation[];
 }
 
 /** What one authority knows about a lease. `unknown`: it never granted or co-signed it. */
@@ -163,15 +169,20 @@ export class LeaseAuthority {
   /** Set by `revoke --all`; runs this authority never saw then read as inactive until an operator resume */
   private revokedAll = false;
   private readonly now: () => number;
-  private readonly operatorPublicKey: PublicKeyLike;
+  private operatorPublicKey: PublicKeyLike;
+  /** issuedAt of the newest accepted operator-key rotation */
+  private operatorRotatedAt: number | null = null;
   private readonly authorityKey: SigningKeyPair | Signer;
   private readonly onEvent?: (event: AuthorityEvent) => void;
 
   constructor(options: LeaseAuthorityOptions) {
-    this.operatorPublicKey = options.operatorPublicKey;
     this.authorityKey = options.authorityKey;
     this.now = options.now ?? Date.now;
     this.onEvent = options.onEvent;
+    ensureKey(options.operatorPublicKey, 'public', 'operatorPublicKey');
+    const resolved = resolveRotatedKey(options.operatorPublicKey, options.operatorKeyRotations ?? [], 'operator', this.now());
+    this.operatorPublicKey = resolved.key;
+    this.operatorRotatedAt = resolved.issuedAt;
     if (keyIdOf(this.authorityKey.publicKey) === keyIdOf(this.operatorPublicKey)) {
       throw new TypeError('LeaseAuthority: authority and operator keys must differ');
     }
@@ -420,6 +431,29 @@ export class LeaseAuthority {
     for (const [id, run] of this.runs) {
       if (run.state === 'active') this.stop(run, id, role, reason);
     }
+  }
+
+  /** Key id of the operator key currently trusted (after any rotations). */
+  get operatorKeyId(): string {
+    return keyIdOf(this.operatorPublicKey);
+  }
+
+  /**
+   * Move operator trust to a new key with a statement signed by the current
+   * operator key and the new key. Operator only. The active policy stays in
+   * force; later policies and checkpoints must be signed by the new key.
+   */
+  rotateOperatorKey(signed: SignedKeyRotation, role: ControlRole): { keyId: string } {
+    this.assertRole(role, ['operator'], 'rotate the operator key');
+    const v = verifyKeyRotation(signed, this.operatorPublicKey, { role: 'operator', notBefore: this.operatorRotatedAt ?? undefined, now: this.now() });
+    if ('error' in v) throw new Error(`rotateOperatorKey: ${v.error}`);
+    const id = keyIdOf(v.key);
+    if (id === keyIdOf(this.authorityKey.publicKey) || this.peers.has(id)) throw new Error('rotateOperatorKey: the operator key must differ from every authority key');
+    const from = keyIdOf(this.operatorPublicKey);
+    this.operatorPublicKey = v.key;
+    this.operatorRotatedAt = v.issuedAt;
+    this.emit({ action: 'operator-key-rotated', role, reason: `${from} -> ${id}` });
+    return { keyId: id };
   }
 
   /** Install a newer operator-signed policy. Clears tightening, alert, and checkpoint state. */
@@ -740,6 +774,7 @@ export class LeaseAuthority {
         this.reportAlert(str(body, 'level') as AlertLevel, caller.identity, role, kind as 'tripwire' | undefined);
         return void send(res, 200, { ok: true });
       }
+      if (req.method === 'POST' && p === '/v1/operator-key/rotate') return void send(res, 200, { ok: true, ...this.rotateOperatorKey(body as unknown as SignedKeyRotation, role) });
       if (req.method === 'POST' && p === '/v1/policy') { this.installPolicy(body as unknown as SignedPolicy, role); return void send(res, 200, { ok: true }); }
       if (req.method === 'POST' && p === '/v1/checkpoint') return void send(res, 200, { ok: true, ...this.checkpoint(body as unknown as SignedCheckpoint, role) });
       send(res, 404, { error: 'not found' });

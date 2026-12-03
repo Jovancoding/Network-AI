@@ -145,7 +145,7 @@ or hijack another agent's goal.
 - **No downgrade.** The two halves sign domain-separated messages, so the Ed25519 half of a hybrid signature is never a valid legacy signature; a hybrid key never accepts an Ed25519-only signature; declared algorithms must match the key; Ed25519-only keys are refused for signing and verifying unless an operator sets `NETWORK_AI_PQ_LEGACY=allow`, which the `post-quantum-keys` posture check reports as a failure.
 - **Symmetric primitives are already quantum-safe.** AES-256-GCM, HMAC-SHA256, and SHA-256 keep ≥ 128-bit security against Grover's algorithm.
 
-**Residual risk**: ML-DSA is young compared with Ed25519 (hence the hybrid); the implementation is pure JavaScript and not constant-time-audited, so keep signing keys off shared hosts (the posture gate already requires this). TLS key exchange is provided by Node/OpenSSL or the operator's proxy — configure hybrid `X25519MLKEM768` there. Signatures already made with 6.x Ed25519-only keys should be treated as forgeable once such an attacker exists: re-sign policies and rotate keys.
+**Residual risk**: ML-DSA is young compared with Ed25519 (hence the hybrid; operators who want the most conservative assumptions can put the operator key on SLH-DSA, which relies on hash functions only); the implementation is pure JavaScript and not constant-time-audited, so keep signing keys off shared hosts (the posture gate already requires this). TLS key exchange is provided by Node/OpenSSL or the operator's proxy — configure hybrid `X25519MLKEM768` there and verify with `perpetual tls-check`. Signatures already made with 6.x Ed25519-only keys should be treated as forgeable once such an attacker exists: re-sign policies and rotate keys (`perpetual rotate`).
 
 ---
 

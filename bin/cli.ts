@@ -59,8 +59,18 @@ import {
   isSigner,
   velocityDetector,
   writeKeyPair,
+  writeSplitKeyPair,
+  KeyObjectSigner,
+  SplitHybridSigner,
+  isHybridPublicKey,
+  parsePostQuantumSeedPem,
+  checkPostQuantumTls,
+  formatPqTls,
+  signKeyRotation,
+  resolveRotatedKey,
 } from '../lib/perpetual';
-import type { BudgetPolicy, CapabilityEval, PostureInput, RenewalPolicy, SignedPolicy, SigningKey } from '../lib/perpetual';
+import type { BudgetPolicy, CapabilityEval, PostureInput, RenewalPolicy, RotationRole, Signer, SignedKeyRotation, SignedPolicy, SigningKey } from '../lib/perpetual';
+import { createPrivateKey } from 'crypto';
 
 // eslint-disable-next-line @typescript-eslint/no-var-requires
 const pkg = (() => {
@@ -1005,13 +1015,109 @@ function loadTripwires(file: string): TripwireSet {
 }
 
 perpetualCmd.command('keygen <name>')
-  .description('Generate a hybrid post-quantum key pair (Ed25519 + ML-DSA-65): <name>.key (0600) and <name>.pub. Never overwrites.')
+  .description('Generate a hybrid post-quantum key pair (Ed25519 + ML-DSA-65, or --pq slh-dsa-sha2-128s): <name>.key (0600) and <name>.pub. Never overwrites.')
   .option('--out <dir>', 'output directory (default: <data>/perpetual/keys)')
-  .action((name: string, opts: { out?: string }, cmd: Command) => {
+  .option('--pq <scheme>', 'post-quantum half: ml-dsa-65 (default) or slh-dsa-sha2-128s (hash-based, slow signing; for operator/root keys)', 'ml-dsa-65')
+  .option('--split', 'store the halves apart: <name>.ed25519.key and <name>.pq.key (sign with `perpetual hybrid-sign`)')
+  .option('--ed25519-pub <file>', 'the Ed25519 half lives in an HSM/KMS: bind a new post-quantum half to this SPKI public key (implies --split)')
+  .action((name: string, opts: { out?: string; pq: string; split?: boolean; ed25519Pub?: string }, cmd: Command) => {
     const g = cmd.optsWithGlobals<{ data: string; json: boolean }>();
     try {
-      const written = writeKeyPair(opts.out ?? path.join(resolveData(g), 'perpetual', 'keys'), name);
+      if (opts.pq !== 'ml-dsa-65' && opts.pq !== 'slh-dsa-sha2-128s') throw new Error('--pq must be ml-dsa-65 or slh-dsa-sha2-128s');
+      const out = opts.out ?? path.join(resolveData(g), 'perpetual', 'keys');
+      if (opts.split || opts.ed25519Pub) {
+        const edPem = opts.ed25519Pub ? fs.readFileSync(opts.ed25519Pub, 'utf8') : undefined;
+        const w = writeSplitKeyPair(out, name, opts.pq, edPem);
+        print(g.json ? w : `✓ ${name} key ${w.keyId} (split)\n  public:     ${w.publicKeyPath}\n  pq seed:    ${w.pqSeedPath}\n  ed25519:    ${w.ed25519KeyPath ?? `held by your HSM (${opts.ed25519Pub})`}`, g.json);
+        return;
+      }
+      const written = writeKeyPair(out, name, opts.pq);
       print(g.json ? written : `✓ ${name} key ${written.keyId}\n  private: ${written.privateKeyPath}\n  public:  ${written.publicKeyPath}`, g.json);
+    } catch (err) {
+      die(err instanceof Error ? err.message : String(err));
+    }
+  });
+
+perpetualCmd.command('hybrid-sign')
+  .description('Sign stdin with a hybrid post-quantum key assembled from separately held halves (HSM/KMS bridge); writes the signature in hex. Use as a --signer-cmd program.')
+  .requiredOption('--pub <file>', 'hybrid public key (.pub) the halves must add up to; the result is verified against it')
+  .option('--key <file>', 'complete hybrid private key file (both halves in this process)')
+  .option('--ed25519-key <file>', 'Ed25519 half: PKCS#8 PEM holding only the Ed25519 key')
+  .option('--ed25519-cmd <program>', 'Ed25519 half: program that signs "prefix ‖ message" from stdin (raw or hex, 64 bytes)')
+  .option('--ed25519-arg <arg>', 'argument for --ed25519-cmd (repeatable)', (v: string, prev: string[]) => [...prev, v], [] as string[])
+  .option('--pq-seed <file>', 'post-quantum half: PEM holding only the NAI ML-DSA-65 / SLH-DSA seed block')
+  .option('--pq-cmd <program>', 'post-quantum half: program that signs the message from stdin with the scheme context (raw or hex)')
+  .option('--pq-arg <arg>', 'argument for --pq-cmd (repeatable)', (v: string, prev: string[]) => [...prev, v], [] as string[])
+  .option('--raw', 'write raw signature bytes instead of hex')
+  .action((opts: { pub: string; key?: string; ed25519Key?: string; ed25519Cmd?: string; ed25519Arg: string[]; pqSeed?: string; pqCmd?: string; pqArg: string[]; raw?: boolean }) => {
+    try {
+      const pub = readPublicKey(opts.pub);
+      if (!isHybridPublicKey(pub)) throw new Error('--pub must be a hybrid public key');
+      const small = (file: string) => {
+        if (fs.statSync(file).size > 64 * 1024) throw new Error(`${file} is too large for a key file`);
+        return fs.readFileSync(file, 'utf8');
+      };
+      let signer: Signer;
+      if (opts.key !== undefined) {
+        if (opts.ed25519Key || opts.ed25519Cmd || opts.pqSeed || opts.pqCmd) throw new Error('give --key, or the two halves, not both');
+        const pair = readKeyPair(opts.key);
+        if (pair.keyId !== keyIdOf(pub)) throw new Error('--key does not match --pub');
+        signer = new KeyObjectSigner(pair.privateKey);
+      } else {
+        if (!!opts.ed25519Key === !!opts.ed25519Cmd) throw new Error('give exactly one of --ed25519-key or --ed25519-cmd');
+        if (!!opts.pqSeed === !!opts.pqCmd) throw new Error('give exactly one of --pq-seed or --pq-cmd');
+        let pqSeed: Uint8Array | undefined;
+        if (opts.pqSeed) {
+          const parsed = parsePostQuantumSeedPem(small(opts.pqSeed), opts.pqSeed);
+          if (parsed.scheme !== pub.scheme) throw new Error(`--pq-seed is ${parsed.scheme} but --pub is ${pub.scheme}`);
+          pqSeed = parsed.seed;
+        }
+        signer = new SplitHybridSigner({
+          publicKey: pub,
+          ed25519: opts.ed25519Key ? { privateKey: createPrivateKey(small(opts.ed25519Key)) } : { command: opts.ed25519Cmd as string, args: opts.ed25519Arg },
+          pq: pqSeed ? { seed: pqSeed } : { command: opts.pqCmd as string, args: opts.pqArg },
+        });
+      }
+      const chunks: Buffer[] = [];
+      let size = 0;
+      const fd = 0;
+      const buf = Buffer.alloc(64 * 1024);
+      for (;;) {
+        let n = 0;
+        try {
+          n = fs.readSync(fd, buf, 0, buf.length, null);
+        } catch (err) {
+          if ((err as NodeJS.ErrnoException).code === 'EAGAIN') continue;
+          if ((err as NodeJS.ErrnoException).code === 'EOF') break;
+          throw err;
+        }
+        if (n === 0) break;
+        size += n;
+        if (size > 1024 * 1024) throw new Error('message on stdin is larger than 1 MiB');
+        chunks.push(Buffer.from(buf.subarray(0, n)));
+      }
+      const sig = signer.sign(Buffer.concat(chunks));
+      process.stdout.write(opts.raw ? sig : sig.toString('hex'));
+    } catch (err) {
+      die(err instanceof Error ? err.message : String(err));
+    }
+  });
+
+perpetualCmd.command('tls-check <targets...>')
+  .description('Check that endpoints (authority, proxy, upstreams) negotiate post-quantum TLS key exchange (X25519MLKEM768). Exits 1 if any does not.')
+  .option('--ca <file>', 'extra trusted CA certificate (PEM) for private endpoints')
+  .option('--insecure', 'skip certificate verification (probe key exchange only; never for production decisions)')
+  .option('--timeout <ms>', 'per-handshake timeout', '10000')
+  .action(async (targets: string[], opts: { ca?: string; insecure?: boolean; timeout: string }, cmd: Command) => {
+    const g = cmd.optsWithGlobals<{ json: boolean }>();
+    try {
+      const ca = opts.ca ? fs.readFileSync(opts.ca) : undefined;
+      const timeoutMs = Number(opts.timeout);
+      if (!Number.isInteger(timeoutMs) || timeoutMs < 100 || timeoutMs > 120_000) throw new Error('--timeout must be 100–120000 ms');
+      const results = [];
+      for (const t of targets.slice(0, 64)) results.push(await checkPostQuantumTls(t, { ca, rejectUnauthorized: !opts.insecure, timeoutMs }));
+      print(g.json ? results : results.map(formatPqTls).join('\n'), g.json);
+      if (results.some((r) => !r.ok)) process.exitCode = 1;
     } catch (err) {
       die(err instanceof Error ? err.message : String(err));
     }
@@ -1056,12 +1162,15 @@ perpetualCmd.command('authority')
   .option('--agent-user <user>', 'OS user (name or uid) the agents run as; the authority refuses to run as it')
   .option('--attestation-pub <file>', 'public key of the measured-boot quoting key (reference "custom" attestation verifier)')
   .option('--peer-pub <files...>', 'public keys of the other authorities in the policy\'s authorityQuorum (needed to co-sign)')
+  .option('--operator-rotation <files...>', 'signed operator-key rotations to follow from --operator-pub, oldest first (`perpetual rotate`)')
   .option('--accept-risk <ids...>', 'start despite these failed posture checks (audited)')
-  .action((opts: { operatorPub: string; authorityKey?: string; signerCmd?: string; signerArg?: string[]; signerPub?: string; policy: string; port: number; host: string; allowRemote?: boolean; tlsTerminated?: boolean; agentUser?: string; attestationPub?: string; peerPub?: string[]; acceptRisk?: string[] }, cmd: Command) => {
+  .action((opts: { operatorRotation?: string[]; operatorPub: string; authorityKey?: string; signerCmd?: string; signerArg?: string[]; signerPub?: string; policy: string; port: number; host: string; allowRemote?: boolean; tlsTerminated?: boolean; agentUser?: string; attestationPub?: string; peerPub?: string[]; acceptRisk?: string[] }, cmd: Command) => {
     const g = cmd.optsWithGlobals<{ data: string; json: boolean }>();
     const auditFile = path.join(resolveData(g), 'perpetual_audit.jsonl');
     try {
-      const operatorPublicKey = readPublicKey(opts.operatorPub);
+      const operatorAnchor = readPublicKey(opts.operatorPub);
+      const operatorKeyRotations = (opts.operatorRotation ?? []).map((f) => readJsonFile(f) as SignedKeyRotation);
+      const operatorPublicKey = resolveRotatedKey(operatorAnchor, operatorKeyRotations, 'operator').key;
       const signedPolicy = readJsonFile(opts.policy) as SignedPolicy;
       postureGate('lease-authority', {
         role: 'authority',
@@ -1074,7 +1183,8 @@ perpetualCmd.command('authority')
       }, opts.acceptRisk ?? [], auditFile);
       const key = signingKeyFrom({ key: opts.authorityKey, signerCmd: opts.signerCmd, signerArg: opts.signerArg, signerPub: opts.signerPub });
       const authority = new LeaseAuthority({
-        operatorPublicKey,
+        operatorPublicKey: operatorAnchor,
+        operatorKeyRotations,
         authorityKey: isSigner(key) ? key : readKeyPair(opts.authorityKey as string),
         policy: signedPolicy,
         attestationVerifiers: opts.attestationPub ? [new SignedQuoteVerifier(readPublicKey(opts.attestationPub))] : [],
@@ -1210,6 +1320,31 @@ perpetualCmd.command('install-policy <signedPolicyFile>')
     try { signed = readJsonFile(signedPolicyFile); } catch (err) { die(err instanceof Error ? err.message : String(err)); }
     await operatorCall(opts.authorityUrl, 'POST', '/v1/policy', signed);
     print('✓ policy installed', false);
+  });
+
+perpetualCmd.command('rotate')
+  .description('Sign a key rotation (old key authorizes, new key proves possession); prints the statement JSON. With --authority-url, also moves a running authority to the new operator key.')
+  .requiredOption('--role <role>', 'operator | authority | evaluator | log | attestation | pipeline')
+  .option('--old-key <file>', 'current private key (.key)')
+  .option('--new-key <file>', 'new hybrid private key (.key); create it first with `perpetual keygen`')
+  .option('--signer-cmd <program>', 'sign the old-key half with an external program instead of --old-key')
+  .option('--signer-arg <args...>', 'arguments for --signer-cmd')
+  .option('--signer-pub <file>', 'current public key the --signer-cmd signs for (.pub)')
+  .option('--reason <text>', 'why the key is rotated (audited)')
+  .option('--authority-url <url>', 'submit an operator rotation to this running authority')
+  .action(async (opts: { role: string; oldKey?: string; newKey?: string; signerCmd?: string; signerArg?: string[]; signerPub?: string; reason?: string; authorityUrl?: string }) => {
+    try {
+      if (!opts.newKey) throw new Error('--new-key is required');
+      const oldKey = signingKeyFrom({ key: opts.oldKey, signerCmd: opts.signerCmd, signerArg: opts.signerArg, signerPub: opts.signerPub });
+      const signed = signKeyRotation({ role: opts.role as RotationRole, reason: opts.reason }, oldKey, readKeyPair(opts.newKey));
+      if (opts.authorityUrl) {
+        if (signed.rotation.role !== 'operator') throw new Error('only operator rotations are submitted to an authority; other roles take the statement in their configuration');
+        await operatorCall(opts.authorityUrl, 'POST', '/v1/operator-key/rotate', signed);
+      }
+      print(signed, true);
+    } catch (err) {
+      die(err instanceof Error ? err.message : String(err));
+    }
   });
 
 perpetualCmd.command('sign-guarded')

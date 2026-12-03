@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+- **SLH-DSA option for long-lived keys** (Phase 6.8) — `generateSigningKeyPair('slh-dsa-sha2-128s')` / `perpetual keygen --pq slh-dsa-sha2-128s` pair Ed25519 with SLH-DSA-SHA2-128s (FIPS 205, hash-based; algorithm `ed25519+slh-dsa-sha2-128s`). Its own domain tag keeps halves from moving between schemes. Signing takes ~1.5 s, so it is meant for the operator key; ML-DSA-65 stays the default. Key derivation and signatures are cross-checked against an independent FIPS 205 implementation. ML-DSA keys, key ids, and signatures are unchanged.
+- **Split hybrid signing for HSM/KMS** (Phase 6.11) — `SplitHybridSigner` assembles a hybrid signature from an Ed25519 half (key or external program) and a post-quantum half (seed or external program) and verifies it before use; CLI `perpetual hybrid-sign` (usable as `--signer-cmd`); `perpetual keygen --split` and `--ed25519-pub <hsm.pub>` (bind a new ML-DSA seed to an HSM-held Ed25519 key); `writeSplitKeyPair`, `hybridSchemeParams`, `signPostQuantumHalf`, `parsePostQuantumSeedPem`.
+- **Post-quantum TLS check** (Phase 6.10) — `checkPostQuantumTls` / `perpetual tls-check <targets…>` connect offering only `X25519MLKEM768` (ML-KEM-768, FIPS 203) and report whether authorities, proxies, and upstreams negotiate post-quantum key exchange (harvest-now-decrypt-later exposure otherwise); exits 1 on any classical-only endpoint. Requires OpenSSL 3.5 in Node (22.20+ / 24); older builds report that instead of guessing.
+- **Signed key rotation** (Phase 6.9) — `signKeyRotation` / `verifyKeyRotation` / `resolveRotatedKey`: the old key authorizes and the new (hybrid) key proves possession; chains are role-bound, strictly newer, at most 16 links, and never return to an earlier key. `LeaseAuthority.rotateOperatorKey` (`POST /v1/operator-key/rotate`, operator role) switches a running authority to the new operator key; `operatorKeyRotations` / CLI `--operator-rotation` resolve the chain at startup. CLI `perpetual rotate`. The same mechanism migrates a 6.x Ed25519 operator key (with `NETWORK_AI_PQ_LEGACY=allow` for that one command).
+
 ## [7.0.0] - 2026-12-03
 
 Post-quantum signatures. Responds to the December 2026 US government guidance, backed by Amazon, Anthropic, Apple, Cloudflare, Google, Microsoft, OpenAI, and Oracle, to migrate to the NIST post-quantum standards as fast as possible.
@@ -26,7 +32,7 @@ Post-quantum signatures. Responds to the December 2026 US government guidance, b
 - New runtime dependency **`@noble/post-quantum` 0.7.1** (pinned exactly; MIT, pure JS, npm provenance; brings `@noble/hashes`, `@noble/curves`, `@noble/ciphers`). Loaded only when something signs or verifies.
 
 ### Changed
-- Larger signatures: `EgressProxy.startServer` sets `maxHeaderSize` to `LEASE_HEADER_MAX_BYTES` (256 KiB) and the lease header limit follows it — set the same on your own server if you mount `httpHandler()`; `VsockRelay` frames may be up to 256 KiB (default 256 KiB, was 16 KiB ? room for a 16-authority hybrid lease); spool lines up to 256 KiB. `GET /v1/public-key` returns `alg` and a hybrid PEM.
+- Larger signatures: `EgressProxy.startServer` sets `maxHeaderSize` to `LEASE_HEADER_MAX_BYTES` (256 KiB) and the lease header limit follows it — set the same on your own server if you mount `httpHandler()`; `VsockRelay` frames may be up to 256 KiB (default 256 KiB, was 16 KiB — room for a 16-authority hybrid lease); spool lines up to 256 KiB. `GET /v1/public-key` returns `alg` and a hybrid PEM.
 - `AuthGuardian.exportPublicKey()` returns the hybrid PEM; `SignedQuoteVerifier.fromPem`, `readPublicKey`, `readKeyPair` parse hybrid PEM strictly (unknown, duplicate, or malformed blocks are rejected).
 
 ### Added

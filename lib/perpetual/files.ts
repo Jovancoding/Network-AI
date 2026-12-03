@@ -10,7 +10,20 @@
 
 import * as fs from 'fs';
 import * as path from 'path';
-import { exportPrivateKeyPem, exportPublicKeyPem, parsePrivateKeyPem, parsePublicKeyPem, publicKeyOf, type PublicKeyLike } from '../pq-crypto';
+import { createPublicKey, generateKeyPairSync, randomBytes, type KeyObject } from 'crypto';
+import {
+  HybridPublicKey,
+  derivePostQuantumPublicKey,
+  exportPrivateKeyPem,
+  exportPublicKeyPem,
+  hybridSchemeParams,
+  parsePrivateKeyPem,
+  parsePublicKeyPem,
+  postQuantumSeedPem,
+  publicKeyOf,
+  type PqScheme,
+  type PublicKeyLike,
+} from '../pq-crypto';
 import { generateSigningKeyPair, keyIdOf, type SigningKeyPair } from './signing';
 import type { ControlRole } from './types';
 import type { EgressRoute } from './egress-proxy';
@@ -27,43 +40,92 @@ export interface WrittenKeyPair {
   publicKeyPath: string;
 }
 
+/** Paths written by {@link writeSplitKeyPair}. */
+export interface WrittenSplitKeyPair {
+  keyId: string;
+  publicKeyPath: string;
+  /** Ed25519-only PKCS#8 PEM; absent when the Ed25519 half lives in an HSM (`ed25519PublicPem` given) */
+  ed25519KeyPath?: string;
+  /** Post-quantum seed-only PEM */
+  pqSeedPath: string;
+}
+
 /**
- * Generate a hybrid Ed25519 + ML-DSA-65 key pair and write `<name>.key`
- * (PKCS#8 PEM + ML-DSA-65 seed block, 0600) and `<name>.pub` (SPKI PEM +
- * ML-DSA-65 public key block). Fails if either file already exists.
+ * Exclusive create claims every path first, so nothing is ever overwritten
+ * (no check-then-write window); on any failure, files already claimed are removed.
  */
-export function writeKeyPair(dir: string, name: string): WrittenKeyPair {
+function claimExclusive(root: string, name: string, files: ReadonlyArray<{ file: string; mode: number }>): number[] {
+  const fds: number[] = [];
+  try {
+    for (const f of files) fds.push(fs.openSync(f.file, 'wx', f.mode));
+    return fds;
+  } catch (err) {
+    fds.forEach((fd, i) => { fs.closeSync(fd); fs.unlinkSync(files[i].file); });
+    if ((err as NodeJS.ErrnoException).code === 'EEXIST') throw new Error(`refusing to overwrite existing key files for "${name}" in ${root}`);
+    throw err;
+  }
+}
+
+function writeAll(fds: number[], contents: string[]): void {
+  try {
+    fds.forEach((fd, i) => fs.writeFileSync(fd, contents[i]));
+  } finally {
+    fds.forEach((fd) => fs.closeSync(fd));
+  }
+}
+
+function keyDir(dir: string, name: string): string {
   if (!KEY_NAME.test(name)) throw new TypeError('key name must be 1-64 characters of A-Z, a-z, 0-9, _ or -');
   const root = path.resolve(dir);
   fs.mkdirSync(root, { recursive: true });
+  return root;
+}
+
+/**
+ * Generate a hybrid key pair (Ed25519 + ML-DSA-65 by default) and write
+ * `<name>.key` (PKCS#8 PEM + post-quantum seed block, 0600) and `<name>.pub`
+ * (SPKI PEM + post-quantum public key block). Fails if either file already exists.
+ */
+export function writeKeyPair(dir: string, name: string, scheme: PqScheme = 'ml-dsa-65'): WrittenKeyPair {
+  const root = keyDir(dir, name);
   const privateKeyPath = path.join(root, `${name}.key`);
   const publicKeyPath = path.join(root, `${name}.pub`);
-  // Exclusive create claims both paths first, so nothing is ever overwritten (no check-then-write window).
-  let privFd: number;
-  try {
-    privFd = fs.openSync(privateKeyPath, 'wx', 0o600);
-  } catch (err) {
-    if ((err as NodeJS.ErrnoException).code === 'EEXIST') throw new Error(`refusing to overwrite existing key files for "${name}" in ${root}`);
-    throw err;
-  }
-  let pubFd: number;
-  try {
-    pubFd = fs.openSync(publicKeyPath, 'wx', 0o644);
-  } catch (err) {
-    fs.closeSync(privFd);
-    fs.unlinkSync(privateKeyPath);
-    if ((err as NodeJS.ErrnoException).code === 'EEXIST') throw new Error(`refusing to overwrite existing key files for "${name}" in ${root}`);
-    throw err;
-  }
-  const pair = generateSigningKeyPair();
-  try {
-    fs.writeFileSync(privFd, exportPrivateKeyPem(pair.privateKey));
-    fs.writeFileSync(pubFd, exportPublicKeyPem(pair.publicKey));
-  } finally {
-    fs.closeSync(privFd);
-    fs.closeSync(pubFd);
-  }
+  const fds = claimExclusive(root, name, [{ file: privateKeyPath, mode: 0o600 }, { file: publicKeyPath, mode: 0o644 }]);
+  const pair = generateSigningKeyPair(scheme);
+  writeAll(fds, [exportPrivateKeyPem(pair.privateKey), exportPublicKeyPem(pair.publicKey)]);
   return { keyId: pair.keyId, privateKeyPath, publicKeyPath };
+}
+
+/**
+ * Generate a hybrid key whose halves are stored apart (Phase 6.11): writes
+ * `<name>.pq.key` (seed-only PEM, 0600), `<name>.pub`, and — unless the
+ * Ed25519 half already lives in hardware — `<name>.ed25519.key` (0600).
+ * Pass `ed25519PublicPem` (SPKI PEM exported from an HSM/KMS) to generate only
+ * the post-quantum half and bind it to that Ed25519 key. Sign with
+ * `SplitHybridSigner` or `network-ai perpetual hybrid-sign`.
+ */
+export function writeSplitKeyPair(dir: string, name: string, scheme: PqScheme = 'ml-dsa-65', ed25519PublicPem?: string): WrittenSplitKeyPair {
+  const root = keyDir(dir, name);
+  let edPublic: KeyObject;
+  let edPrivatePem: string | undefined;
+  if (ed25519PublicPem !== undefined) {
+    if (typeof ed25519PublicPem !== 'string' || ed25519PublicPem.length > 16_384) throw new TypeError('ed25519PublicPem must be a PEM string');
+    edPublic = createPublicKey(ed25519PublicPem);
+    if (edPublic.asymmetricKeyType !== 'ed25519') throw new TypeError('ed25519PublicPem is not an Ed25519 public key');
+  } else {
+    const ed = generateKeyPairSync('ed25519');
+    edPublic = ed.publicKey;
+    edPrivatePem = ed.privateKey.export({ type: 'pkcs8', format: 'pem' }).toString();
+  }
+  const seed = randomBytes(hybridSchemeParams(scheme).pqSeedBytes);
+  const publicKey = new HybridPublicKey(edPublic, derivePostQuantumPublicKey(scheme, seed), scheme);
+  const publicKeyPath = path.join(root, `${name}.pub`);
+  const pqSeedPath = path.join(root, `${name}.pq.key`);
+  const ed25519KeyPath = edPrivatePem !== undefined ? path.join(root, `${name}.ed25519.key`) : undefined;
+  const files = [{ file: pqSeedPath, mode: 0o600 }, { file: publicKeyPath, mode: 0o644 }, ...(ed25519KeyPath ? [{ file: ed25519KeyPath, mode: 0o600 }] : [])];
+  const fds = claimExclusive(root, name, files);
+  writeAll(fds, [postQuantumSeedPem(scheme, seed), exportPublicKeyPem(publicKey), ...(edPrivatePem !== undefined ? [edPrivatePem] : [])]);
+  return { keyId: keyIdOf(publicKey), publicKeyPath, pqSeedPath, ...(ed25519KeyPath ? { ed25519KeyPath } : {}) };
 }
 
 function readBounded(file: string): string {

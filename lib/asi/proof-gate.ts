@@ -26,6 +26,7 @@ import {
   signBytes,
   verifyHex,
   type HYBRID_ALG,
+  type HYBRID_SLH_ALG,
   type HybridPrivateKey,
   type PrivateKeyLike,
   type PublicKeyLike,
@@ -72,7 +73,7 @@ function attestationPayload(alg: string, signer: string, binding: ActionBinding)
 /** Signing material for {@link CapabilityIssuer}. */
 export type CapabilitySigningKey =
   | { alg: 'hmac-sha256'; secret: string | Buffer }
-  | { alg: typeof HYBRID_ALG; privateKey: HybridPrivateKey | string }
+  | { alg: typeof HYBRID_ALG | typeof HYBRID_SLH_ALG; privateKey: HybridPrivateKey | string }
   /** @deprecated Ed25519-only is not quantum-safe; refused unless `NETWORK_AI_PQ_LEGACY=allow`. */
   | { alg: 'ed25519'; privateKey: KeyObject | string };
 

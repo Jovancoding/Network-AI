@@ -1,21 +1,23 @@
 /**
- * Post-quantum signatures — hybrid Ed25519 + ML-DSA-65 (NIST FIPS 204).
+ * Post-quantum signatures — hybrid Ed25519 + ML-DSA-65 (NIST FIPS 204), or
+ * Ed25519 + SLH-DSA-SHA2-128s (FIPS 205) for long-lived keys.
  *
  * Every Network-AI signature that used Ed25519 alone (leases, policies,
  * checkpoints, receipts, tree heads, approvals, tokens) now signs with a
- * hybrid key: a classical Ed25519 key plus an ML-DSA-65 key. A hybrid
+ * hybrid key: a classical Ed25519 key plus a post-quantum key. A hybrid
  * signature verifies only if BOTH components verify, so forging one needs
- * Ed25519 (Shor-vulnerable) and ML-DSA-65 (lattice-based) broken at once.
+ * Ed25519 (Shor-vulnerable) and the post-quantum scheme broken at once.
  *
  * Downgrade protection:
- * - Each component signs a domain-separated message, so the Ed25519 half of a
- *   hybrid signature is never a valid legacy Ed25519 signature.
+ * - Each component signs a domain-separated message bound to its scheme, so
+ *   the Ed25519 half of a hybrid signature is never a valid legacy Ed25519
+ *   signature and halves cannot move between schemes.
  * - Ed25519-only keys are refused for signing and verifying unless the
  *   operator opts in with `NETWORK_AI_PQ_LEGACY=allow` (or
  *   {@link setPostQuantumPolicy}) during a migration window.
  *
- * ML-DSA comes from `@noble/post-quantum` (pure JS, pinned exactly), loaded on
- * first use so code paths that never sign stay free of it.
+ * The post-quantum halves come from `@noble/post-quantum` (pure JS, pinned
+ * exactly), loaded on first use so code paths that never sign stay free of it.
  *
  * @module PostQuantumCrypto
  */
@@ -24,39 +26,81 @@ import { createHash, createPrivateKey, createPublicKey, generateKeyPairSync, ran
 
 /** Classical algorithm id (legacy; refused by default). */
 export const ED25519_ALG = 'ed25519' as const;
-/** Hybrid algorithm id: both components must verify. */
+/** Hybrid algorithm id: Ed25519 + ML-DSA-65 (default; both components must verify). */
 export const HYBRID_ALG = 'ed25519+ml-dsa-65' as const;
+/**
+ * Hybrid algorithm id: Ed25519 + SLH-DSA-SHA2-128s (FIPS 205, hash-based).
+ * Most conservative assumptions; ~1.5 s to sign, so meant for rarely-used,
+ * long-lived keys such as the operator key.
+ */
+export const HYBRID_SLH_ALG = 'ed25519+slh-dsa-sha2-128s' as const;
 /** Signature algorithms Network-AI understands. */
-export type SignatureAlg = typeof ED25519_ALG | typeof HYBRID_ALG;
+export type SignatureAlg = typeof ED25519_ALG | typeof HYBRID_ALG | typeof HYBRID_SLH_ALG;
+/** Post-quantum half of a hybrid key. */
+export type PqScheme = 'ml-dsa-65' | 'slh-dsa-sha2-128s';
 
-const DOMAIN = 'nai-hybrid-v1';
-const ED_PREFIX = Buffer.from(`${DOMAIN}\0`, 'utf8');
-const ML_CONTEXT = new Uint8Array(Buffer.from(DOMAIN, 'utf8'));
-const ML_PK_BYTES = 1952;
-const ML_SIG_BYTES = 3309;
-const ML_SEED_BYTES = 32;
 const ED_SIG_BYTES = 64;
-/** Byte length of a hybrid signature (Ed25519 ‖ ML-DSA-65). */
-export const HYBRID_SIGNATURE_BYTES = ED_SIG_BYTES + ML_SIG_BYTES;
 
-const PEM_ML_PUBLIC = 'NAI ML-DSA-65 PUBLIC KEY';
-const PEM_ML_SEED = 'NAI ML-DSA-65 SEED';
-
-interface MlDsa {
+interface PqImpl {
   keygen(seed: Uint8Array): { publicKey: Uint8Array; secretKey: Uint8Array };
   sign(msg: Uint8Array, secretKey: Uint8Array, opts?: { context?: Uint8Array }): Uint8Array;
   verify(sig: Uint8Array, msg: Uint8Array, publicKey: Uint8Array, opts?: { context?: Uint8Array }): boolean;
 }
 
-let mlDsaImpl: MlDsa | null = null;
-function mlDsa65(): MlDsa {
-  if (!mlDsaImpl) {
-    // Lazy: @noble/post-quantum is ESM; require(esm) needs Node >= 20.19.
-    // eslint-disable-next-line @typescript-eslint/no-require-imports
-    const mod = require('@noble/post-quantum/ml-dsa.js') as { ml_dsa65: MlDsa };
-    mlDsaImpl = mod.ml_dsa65;
-  }
-  return mlDsaImpl;
+interface SchemeSpec {
+  scheme: PqScheme;
+  alg: typeof HYBRID_ALG | typeof HYBRID_SLH_ALG;
+  label: string;
+  /** Ed25519 half signs `edPrefix ‖ msg`; the PQ half uses `context` — both bind the scheme */
+  edPrefix: Buffer;
+  context: Uint8Array;
+  pkBytes: number;
+  sigBytes: number;
+  seedBytes: number;
+  pemPublic: string;
+  pemSeed: string;
+  load: () => PqImpl;
+}
+
+const impls = new Map<PqScheme, PqImpl>();
+function lazy(scheme: PqScheme, mod: string, exportName: string): () => PqImpl {
+  return () => {
+    let impl = impls.get(scheme);
+    if (!impl) {
+      // Lazy: @noble/post-quantum is ESM; require(esm) needs Node >= 20.19.
+      // eslint-disable-next-line @typescript-eslint/no-require-imports
+      impl = (require(mod) as Record<string, PqImpl>)[exportName];
+      impls.set(scheme, impl);
+    }
+    return impl;
+  };
+}
+
+function spec(scheme: PqScheme, alg: SchemeSpec['alg'], label: string, domain: string, sizes: { pk: number; sig: number; seed: number }, load: () => PqImpl): SchemeSpec {
+  return {
+    scheme, alg, label, load,
+    edPrefix: Buffer.from(`${domain}\0`, 'utf8'),
+    context: new Uint8Array(Buffer.from(domain, 'utf8')),
+    pkBytes: sizes.pk, sigBytes: sizes.sig, seedBytes: sizes.seed,
+    pemPublic: `NAI ${label} PUBLIC KEY`,
+    pemSeed: `NAI ${label} SEED`,
+  };
+}
+
+const SCHEMES: Readonly<Record<PqScheme, SchemeSpec>> = {
+  // Domain "nai-hybrid-v1" is the 7.0.0 wire format; do not change.
+  'ml-dsa-65': spec('ml-dsa-65', HYBRID_ALG, 'ML-DSA-65', 'nai-hybrid-v1', { pk: 1952, sig: 3309, seed: 32 }, lazy('ml-dsa-65', '@noble/post-quantum/ml-dsa.js', 'ml_dsa65')),
+  'slh-dsa-sha2-128s': spec('slh-dsa-sha2-128s', HYBRID_SLH_ALG, 'SLH-DSA-SHA2-128S', 'nai-hybrid-slh-sha2-128s-v1', { pk: 32, sig: 7856, seed: 48 }, lazy('slh-dsa-sha2-128s', '@noble/post-quantum/slh-dsa.js', 'slh_dsa_sha2_128s')),
+};
+const SCHEME_BY_ALG = new Map<string, SchemeSpec>(Object.values(SCHEMES).map((s) => [s.alg, s]));
+
+/** Byte length of a default hybrid signature (Ed25519 ‖ ML-DSA-65). */
+export const HYBRID_SIGNATURE_BYTES = ED_SIG_BYTES + SCHEMES['ml-dsa-65'].sigBytes;
+
+function schemeSpec(scheme: unknown): SchemeSpec {
+  const s = typeof scheme === 'string' ? (SCHEMES as Record<string, SchemeSpec | undefined>)[scheme] : undefined;
+  if (!s) throw new TypeError(`unknown post-quantum scheme "${String(scheme)}" (expected ${Object.keys(SCHEMES).join(' or ')})`);
+  return s;
 }
 
 // ── Policy ────────────────────────────────────────────────────────────────────
@@ -94,14 +138,25 @@ export class HybridPublicKey {
   readonly kind = 'nai-hybrid-public' as const;
   readonly type = 'public' as const;
   readonly ed25519: KeyObject;
-  readonly mlDsa65: Uint8Array;
+  /** Post-quantum scheme of the second half */
+  readonly scheme: PqScheme;
+  /** Post-quantum public key bytes */
+  readonly pq: Uint8Array;
 
-  constructor(ed25519: KeyObject, mlDsa65: Uint8Array) {
+  constructor(ed25519: KeyObject, pqPublicKey: Uint8Array, scheme: PqScheme = 'ml-dsa-65') {
+    const s = schemeSpec(scheme);
     if (!ed25519 || ed25519.asymmetricKeyType !== 'ed25519' || ed25519.type !== 'public') throw new TypeError('hybrid key: ed25519 must be an Ed25519 public KeyObject');
-    if (!(mlDsa65 instanceof Uint8Array) || mlDsa65.length !== ML_PK_BYTES) throw new TypeError('hybrid key: ML-DSA-65 public key must be 1952 bytes');
+    if (!(pqPublicKey instanceof Uint8Array) || pqPublicKey.length !== s.pkBytes) throw new TypeError(`hybrid key: ${s.label} public key must be ${s.pkBytes} bytes`);
     this.ed25519 = ed25519;
-    this.mlDsa65 = Uint8Array.from(mlDsa65);
+    this.scheme = s.scheme;
+    this.pq = Uint8Array.from(pqPublicKey);
     Object.freeze(this);
+  }
+
+  /** ML-DSA-65 public key bytes (ML-DSA keys only). */
+  get mlDsa65(): Uint8Array {
+    if (this.scheme !== 'ml-dsa-65') throw new TypeError('not an ML-DSA-65 hybrid key');
+    return this.pq;
   }
 
   /** Whether `other` is the same hybrid public key. */
@@ -109,16 +164,16 @@ export class HybridPublicKey {
     return isHybridPublicKey(other) && keyIdOf(other) === keyIdOf(this);
   }
 
-  toJSON(): { kind: string; keyId: string } {
-    return { kind: this.kind, keyId: keyIdOf(this) };
+  toJSON(): { kind: string; alg: SignatureAlg; keyId: string } {
+    return { kind: this.kind, alg: algOf(this), keyId: keyIdOf(this) };
   }
 }
 
 const SEEDS = new WeakMap<HybridPrivateKey, { seed: Buffer; secretKey: Uint8Array }>();
 
 /**
- * Private half of a hybrid key. The ML-DSA seed is held outside the object
- * (it never appears in JSON or enumerable fields); export it only with
+ * Private half of a hybrid key. The post-quantum seed is held outside the
+ * object (it never appears in JSON or enumerable fields); export it only with
  * {@link exportPrivateKeyPem}.
  */
 export class HybridPrivateKey {
@@ -127,19 +182,25 @@ export class HybridPrivateKey {
   readonly ed25519: KeyObject;
   readonly publicKey: HybridPublicKey;
 
-  constructor(ed25519: KeyObject, mlDsa65Seed: Uint8Array) {
+  constructor(ed25519: KeyObject, pqSeed: Uint8Array, scheme: PqScheme = 'ml-dsa-65') {
+    const s = schemeSpec(scheme);
     if (!ed25519 || ed25519.asymmetricKeyType !== 'ed25519' || ed25519.type !== 'private') throw new TypeError('hybrid key: ed25519 must be an Ed25519 private KeyObject');
-    if (!(mlDsa65Seed instanceof Uint8Array) || mlDsa65Seed.length !== ML_SEED_BYTES) throw new TypeError('hybrid key: ML-DSA-65 seed must be 32 bytes');
-    const seed = Buffer.from(mlDsa65Seed);
-    const { publicKey, secretKey } = mlDsa65().keygen(new Uint8Array(seed));
+    if (!(pqSeed instanceof Uint8Array) || pqSeed.length !== s.seedBytes) throw new TypeError(`hybrid key: ${s.label} seed must be ${s.seedBytes} bytes`);
+    const seed = Buffer.from(pqSeed);
+    const { publicKey, secretKey } = s.load().keygen(new Uint8Array(seed));
     this.ed25519 = ed25519;
-    this.publicKey = new HybridPublicKey(createPublicKey(ed25519), publicKey);
+    this.publicKey = new HybridPublicKey(createPublicKey(ed25519), publicKey, s.scheme);
     SEEDS.set(this, { seed, secretKey });
     Object.freeze(this);
   }
 
-  toJSON(): { kind: string; keyId: string } {
-    return { kind: this.kind, keyId: keyIdOf(this.publicKey) };
+  /** Post-quantum scheme of the second half */
+  get scheme(): PqScheme {
+    return this.publicKey.scheme;
+  }
+
+  toJSON(): { kind: string; alg: SignatureAlg; keyId: string } {
+    return { kind: this.kind, alg: algOf(this.publicKey), keyId: keyIdOf(this.publicKey) };
   }
 }
 
@@ -155,10 +216,14 @@ export interface HybridKeyPair {
   keyId: string;
 }
 
-/** Generate a fresh hybrid Ed25519 + ML-DSA-65 key pair. */
-export function generateHybridKeyPair(): HybridKeyPair {
+/**
+ * Generate a fresh hybrid key pair: Ed25519 + ML-DSA-65 by default, or
+ * Ed25519 + SLH-DSA-SHA2-128s for long-lived keys that sign rarely.
+ */
+export function generateHybridKeyPair(scheme: PqScheme = 'ml-dsa-65'): HybridKeyPair {
+  const s = schemeSpec(scheme);
   const { privateKey: ed } = generateKeyPairSync('ed25519');
-  const privateKey = new HybridPrivateKey(ed, randomBytes(ML_SEED_BYTES));
+  const privateKey = new HybridPrivateKey(ed, randomBytes(s.seedBytes), s.scheme);
   return { publicKey: privateKey.publicKey, privateKey, keyId: keyIdOf(privateKey.publicKey) };
 }
 
@@ -178,7 +243,14 @@ function isEd25519(key: unknown, type: 'public' | 'private'): key is KeyObject {
 
 /** Algorithm a key signs with. */
 export function algOf(key: PublicKeyLike | PrivateKeyLike): SignatureAlg {
-  return isHybridPublicKey(key) || isHybridPrivateKey(key) ? HYBRID_ALG : ED25519_ALG;
+  if (isHybridPublicKey(key)) return SCHEMES[key.scheme].alg;
+  if (isHybridPrivateKey(key)) return SCHEMES[key.publicKey.scheme].alg;
+  return ED25519_ALG;
+}
+
+/** Whether `alg` is a hybrid (quantum-safe) algorithm. */
+export function isPostQuantumAlg(alg: unknown): alg is typeof HYBRID_ALG | typeof HYBRID_SLH_ALG {
+  return typeof alg === 'string' && SCHEME_BY_ALG.has(alg);
 }
 
 /** Public key of a private key (or the key itself if already public). */
@@ -190,16 +262,16 @@ export function publicKeyOf(key: PublicKeyLike | PrivateKeyLike): PublicKeyLike 
 
 /**
  * Stable key id (16 hex chars). Ed25519: SHA-256 of the SPKI DER (unchanged
- * from earlier releases). Hybrid: SHA-256 over a domain tag, the Ed25519 SPKI
- * DER, and the ML-DSA-65 public key.
+ * from earlier releases). Hybrid: SHA-256 over the scheme's domain tag, the
+ * Ed25519 SPKI DER, and the post-quantum public key.
  */
 export function keyIdOf(key: PublicKeyLike | PrivateKeyLike): string {
   const pub = publicKeyOf(key);
   if (isHybridPublicKey(pub)) {
     return createHash('sha256')
-      .update(ED_PREFIX)
+      .update(SCHEMES[pub.scheme].edPrefix)
       .update(pub.ed25519.export({ type: 'spki', format: 'der' }))
-      .update(pub.mlDsa65)
+      .update(pub.pq)
       .digest('hex')
       .slice(0, 16);
   }
@@ -216,46 +288,48 @@ export function ensureSigningKey(key: unknown, type: 'public' | 'private', label
     if (!legacyEd25519Allowed()) throw new LegacyKeyError(label);
     return;
   }
-  throw new TypeError(`${label} must be a hybrid Ed25519+ML-DSA-65 ${type} key`);
+  throw new TypeError(`${label} must be a hybrid post-quantum (Ed25519 + ML-DSA-65 or SLH-DSA) ${type} key`);
 }
 
 // ── Sign / verify ─────────────────────────────────────────────────────────────
 
 /** Signature byte length for `alg`. */
 export function signatureBytes(alg: SignatureAlg): number {
-  return alg === HYBRID_ALG ? HYBRID_SIGNATURE_BYTES : ED_SIG_BYTES;
+  const s = SCHEME_BY_ALG.get(alg);
+  return s ? ED_SIG_BYTES + s.sigBytes : ED_SIG_BYTES;
 }
 
 /** Whether `alg` is a known signature algorithm. */
 export function isSignatureAlg(alg: unknown): alg is SignatureAlg {
-  return alg === HYBRID_ALG || alg === ED25519_ALG;
+  return alg === ED25519_ALG || isPostQuantumAlg(alg);
 }
 
-/** Sign raw bytes. Hybrid output is `Ed25519 sig ‖ ML-DSA-65 sig`. */
+/** Sign raw bytes. Hybrid output is `Ed25519 sig ‖ post-quantum sig`. */
 export function signBytes(data: Buffer, key: PrivateKeyLike, label = 'privateKey'): Buffer {
   ensureSigningKey(key, 'private', label);
   if (isHybridPrivateKey(key)) {
-    const ed = sign(null, Buffer.concat([ED_PREFIX, data]), key.ed25519);
-    const secret = SEEDS.get(key)!.secretKey;
-    const ml = mlDsa65().sign(new Uint8Array(data), secret, { context: ML_CONTEXT });
-    return Buffer.concat([ed, Buffer.from(ml)]);
+    const s = SCHEMES[key.publicKey.scheme];
+    const ed = sign(null, Buffer.concat([s.edPrefix, data]), key.ed25519);
+    const pq = s.load().sign(new Uint8Array(data), SEEDS.get(key)!.secretKey, { context: s.context });
+    return Buffer.concat([ed, Buffer.from(pq)]);
   }
   return sign(null, data, key as KeyObject);
 }
 
 /**
- * Verify raw bytes. A hybrid key accepts only a hybrid signature with both
- * components valid; an Ed25519 key is accepted only while legacy is allowed.
- * Never throws on bad input — returns `false`.
+ * Verify raw bytes. A hybrid key accepts only a hybrid signature of its own
+ * scheme with both components valid; an Ed25519 key is accepted only while
+ * legacy is allowed. Never throws on bad input — returns `false`.
  */
 export function verifyBytes(data: Buffer, signature: Buffer, key: PublicKeyLike): boolean {
   try {
     if (!Buffer.isBuffer(signature)) return false;
     if (isHybridPublicKey(key)) {
-      if (signature.length !== HYBRID_SIGNATURE_BYTES) return false;
-      const edOk = verify(null, Buffer.concat([ED_PREFIX, data]), key.ed25519, signature.subarray(0, ED_SIG_BYTES));
-      const mlOk = mlDsa65().verify(new Uint8Array(signature.subarray(ED_SIG_BYTES)), new Uint8Array(data), key.mlDsa65, { context: ML_CONTEXT });
-      return edOk && mlOk;
+      const s = SCHEMES[key.scheme];
+      if (signature.length !== ED_SIG_BYTES + s.sigBytes) return false;
+      const edOk = verify(null, Buffer.concat([s.edPrefix, data]), key.ed25519, signature.subarray(0, ED_SIG_BYTES));
+      const pqOk = s.load().verify(new Uint8Array(signature.subarray(ED_SIG_BYTES)), new Uint8Array(data), key.pq, { context: s.context });
+      return edOk && pqOk;
     }
     if (!isEd25519(key, 'public') || !legacyEd25519Allowed()) return false;
     if (signature.length !== ED_SIG_BYTES) return false;
@@ -306,36 +380,48 @@ function pemBlocks(pem: string): Map<string, Buffer> {
   return out;
 }
 
-/** PEM for a public key. Hybrid keys emit an Ed25519 SPKI block plus an ML-DSA-65 block. */
+/** PEM for a public key. Hybrid keys emit an Ed25519 SPKI block plus a post-quantum public key block. */
 export function exportPublicKeyPem(key: PublicKeyLike | PrivateKeyLike): string {
   const pub = publicKeyOf(key);
   if (isHybridPublicKey(pub)) {
-    return pemBlock('PUBLIC KEY', pub.ed25519.export({ type: 'spki', format: 'der' })) + pemBlock(PEM_ML_PUBLIC, Buffer.from(pub.mlDsa65));
+    return pemBlock('PUBLIC KEY', pub.ed25519.export({ type: 'spki', format: 'der' })) + pemBlock(SCHEMES[pub.scheme].pemPublic, Buffer.from(pub.pq));
   }
   return pub.export({ type: 'spki', format: 'pem' }).toString();
 }
 
-/** PEM for a private key. Hybrid keys emit an Ed25519 PKCS#8 block plus the ML-DSA-65 seed. */
+/** PEM for a private key. Hybrid keys emit an Ed25519 PKCS#8 block plus the post-quantum seed. */
 export function exportPrivateKeyPem(key: PrivateKeyLike): string {
   if (isHybridPrivateKey(key)) {
-    return pemBlock('PRIVATE KEY', key.ed25519.export({ type: 'pkcs8', format: 'der' })) + pemBlock(PEM_ML_SEED, SEEDS.get(key)!.seed);
+    return pemBlock('PRIVATE KEY', key.ed25519.export({ type: 'pkcs8', format: 'der' })) + pemBlock(SCHEMES[key.publicKey.scheme].pemSeed, SEEDS.get(key)!.seed);
   }
   return (key as KeyObject).export({ type: 'pkcs8', format: 'pem' }).toString();
 }
 
+/** The single post-quantum block in `blocks` (by `field`), or null; anything other than `baseLabel` + one PQ block is rejected. */
+function pqBlock(blocks: Map<string, Buffer>, baseLabel: string, field: 'pemPublic' | 'pemSeed', label: string): { spec: SchemeSpec; bytes: Buffer } | null {
+  let found: { spec: SchemeSpec; bytes: Buffer } | null = null;
+  for (const [name, bytes] of blocks) {
+    if (name === baseLabel) continue;
+    const s = Object.values(SCHEMES).find((x) => x[field] === name);
+    if (!s || found) throw new TypeError(`${label} is not a recognised key PEM`);
+    found = { spec: s, bytes };
+  }
+  return found;
+}
+
 /**
- * Parse a public key PEM. Returns a hybrid key when the ML-DSA-65 block is
+ * Parse a public key PEM. Returns a hybrid key when a post-quantum block is
  * present; a bare Ed25519 key is returned only while legacy is allowed.
  */
 export function parsePublicKeyPem(pem: string, label = 'public key'): PublicKeyLike {
   if (typeof pem !== 'string' || pem.length > 16_384) throw new TypeError(`${label} is not a PEM string`);
   const blocks = pemBlocks(pem);
   const spki = blocks.get('PUBLIC KEY');
-  if (!spki || [...blocks.keys()].some((k) => k !== 'PUBLIC KEY' && k !== PEM_ML_PUBLIC)) throw new TypeError(`${label} is not a recognised public key PEM`);
+  if (!spki) throw new TypeError(`${label} is not a recognised public key PEM`);
+  const pq = pqBlock(blocks, 'PUBLIC KEY', 'pemPublic', label);
   const ed = createPublicKey({ key: spki, format: 'der', type: 'spki' });
   if (ed.asymmetricKeyType !== 'ed25519') throw new TypeError(`${label} is not an Ed25519 / hybrid public key`);
-  const ml = blocks.get(PEM_ML_PUBLIC);
-  const key: PublicKeyLike = ml ? new HybridPublicKey(ed, new Uint8Array(ml)) : ed;
+  const key: PublicKeyLike = pq ? new HybridPublicKey(ed, new Uint8Array(pq.bytes), pq.spec.scheme) : ed;
   ensureSigningKey(key, 'public', label);
   return key;
 }
@@ -345,22 +431,87 @@ export function parsePrivateKeyPem(pem: string, label = 'private key'): PrivateK
   if (typeof pem !== 'string' || pem.length > 16_384) throw new TypeError(`${label} is not a PEM string`);
   const blocks = pemBlocks(pem);
   const pkcs8 = blocks.get('PRIVATE KEY');
-  if (!pkcs8 || [...blocks.keys()].some((k) => k !== 'PRIVATE KEY' && k !== PEM_ML_SEED)) throw new TypeError(`${label} is not a recognised private key PEM`);
+  if (!pkcs8) throw new TypeError(`${label} is not a recognised private key PEM`);
+  const pq = pqBlock(blocks, 'PRIVATE KEY', 'pemSeed', label);
   const ed = createPrivateKey({ key: pkcs8, format: 'der', type: 'pkcs8' });
   if (ed.asymmetricKeyType !== 'ed25519') throw new TypeError(`${label} is not an Ed25519 / hybrid private key`);
-  const seed = blocks.get(PEM_ML_SEED);
-  const key: PrivateKeyLike = seed ? new HybridPrivateKey(ed, new Uint8Array(seed)) : ed;
+  const key: PrivateKeyLike = pq ? new HybridPrivateKey(ed, new Uint8Array(pq.bytes), pq.spec.scheme) : ed;
   ensureSigningKey(key, 'private', label);
   return key;
 }
 
+/** Whether a private key PEM text contains a post-quantum seed block (cheap check, no parsing). */
+export function pemHasPostQuantumSeed(pem: string): boolean {
+  return Object.values(SCHEMES).some((s) => pem.includes(`-----BEGIN ${s.pemSeed}-----`));
+}
+
+// ── Split signing (HSM / KMS) ─────────────────────────────────────────────────
+
+/**
+ * Wire-format parameters of a hybrid scheme, for external signers: the
+ * Ed25519 half signs `ed25519Prefix ‖ msg`; the post-quantum half signs `msg`
+ * with context `pqContext` (FIPS 204/205 "pure" signing). Output is
+ * `Ed25519 sig (64 bytes) ‖ post-quantum sig (pqSignatureBytes)`.
+ */
+export function hybridSchemeParams(scheme: PqScheme): {
+  alg: typeof HYBRID_ALG | typeof HYBRID_SLH_ALG;
+  ed25519Prefix: Buffer;
+  pqContext: Buffer;
+  pqSignatureBytes: number;
+  pqSeedBytes: number;
+  pemSeedLabel: string;
+} {
+  const s = schemeSpec(scheme);
+  return { alg: s.alg, ed25519Prefix: Buffer.from(s.edPrefix), pqContext: Buffer.from(s.context), pqSignatureBytes: s.sigBytes, pqSeedBytes: s.seedBytes, pemSeedLabel: s.pemSeed };
+}
+
+/** Sign only the post-quantum half of a hybrid signature from a raw seed. */
+export function signPostQuantumHalf(scheme: PqScheme, seed: Uint8Array, data: Buffer): Buffer {
+  const s = schemeSpec(scheme);
+  if (!(seed instanceof Uint8Array) || seed.length !== s.seedBytes) throw new TypeError(`${s.label} seed must be ${s.seedBytes} bytes`);
+  const { secretKey } = s.load().keygen(new Uint8Array(seed));
+  return Buffer.from(s.load().sign(new Uint8Array(data), secretKey, { context: s.context }));
+}
+
+/** Public key bytes derived from a post-quantum seed. */
+export function derivePostQuantumPublicKey(scheme: PqScheme, seed: Uint8Array): Uint8Array {
+  const s = schemeSpec(scheme);
+  if (!(seed instanceof Uint8Array) || seed.length !== s.seedBytes) throw new TypeError(`${s.label} seed must be ${s.seedBytes} bytes`);
+  return s.load().keygen(new Uint8Array(seed)).publicKey;
+}
+
+/** PEM holding only a post-quantum seed block (for split key storage). */
+export function postQuantumSeedPem(scheme: PqScheme, seed: Uint8Array): string {
+  const s = schemeSpec(scheme);
+  if (!(seed instanceof Uint8Array) || seed.length !== s.seedBytes) throw new TypeError(`${s.label} seed must be ${s.seedBytes} bytes`);
+  return pemBlock(s.pemSeed, Buffer.from(seed));
+}
+
+/** The post-quantum seed of a hybrid private key as a seed-only PEM. */
+export function exportPostQuantumSeedPem(key: HybridPrivateKey): string {
+  if (!isHybridPrivateKey(key)) throw new TypeError('not a hybrid private key');
+  return postQuantumSeedPem(key.publicKey.scheme, SEEDS.get(key)!.seed);
+}
+
+/** Parse a PEM holding exactly one post-quantum seed block (no Ed25519 key). */
+export function parsePostQuantumSeedPem(pem: string, label = 'post-quantum seed'): { scheme: PqScheme; seed: Uint8Array } {
+  if (typeof pem !== 'string' || pem.length > 16_384) throw new TypeError(`${label} is not a PEM string`);
+  const blocks = pemBlocks(pem);
+  const found = pqBlock(blocks, '', 'pemSeed', label);
+  if (!found || found.bytes.length !== found.spec.seedBytes) throw new TypeError(`${label} has no valid post-quantum seed block`);
+  return { scheme: found.spec.scheme, seed: new Uint8Array(found.bytes) };
+}
+
 /** Summary used by posture checks and `perpetual doctor`. */
-export function postQuantumStatus(): { alg: SignatureAlg; legacyEd25519Allowed: boolean; mlDsaAvailable: boolean } {
-  let mlDsaAvailable = true;
-  try {
-    mlDsa65();
-  } catch {
-    mlDsaAvailable = false;
+export function postQuantumStatus(): { alg: SignatureAlg; schemes: Record<PqScheme, boolean>; legacyEd25519Allowed: boolean; mlDsaAvailable: boolean } {
+  const schemes = {} as Record<PqScheme, boolean>;
+  for (const s of Object.values(SCHEMES)) {
+    try {
+      s.load();
+      schemes[s.scheme] = true;
+    } catch {
+      schemes[s.scheme] = false;
+    }
   }
-  return { alg: HYBRID_ALG, legacyEd25519Allowed: legacyEd25519Allowed(), mlDsaAvailable };
+  return { alg: HYBRID_ALG, schemes, legacyEd25519Allowed: legacyEd25519Allowed(), mlDsaAvailable: schemes['ml-dsa-65'] };
 }

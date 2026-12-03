@@ -44,7 +44,7 @@ All tests must pass before any commit. No test should be skipped or marked `.onl
 - `lib/auth-guardian.ts` — Weighted permission scoring (justification 40%, trust 30%, risk 30%)
 - `lib/a2a-server.ts` — A2AServer: expose the orchestrator as a Google A2A agent (agent card + tasks)
 - `lib/asi/` — ASI Strict Mode (opt-in): proof-gated actions, BFT consensus, auditor receipts, kill switch
-- `lib/pq-crypto.ts` ? post-quantum signatures: hybrid Ed25519 + ML-DSA-65 (FIPS 204) keys, sign/verify (both halves must verify), strict PEM, legacy Ed25519 refused unless `NETWORK_AI_PQ_LEGACY=allow`
+- `lib/pq-crypto.ts` — post-quantum signatures: hybrid Ed25519 + ML-DSA-65 (FIPS 204) or SLH-DSA (FIPS 205) keys, sign/verify (both halves must verify), strict PEM, split HSM signing, key rotation, PQ TLS check; legacy Ed25519 refused unless `NETWORK_AI_PQ_LEGACY=allow`
 - `lib/perpetual/` — Perpetual Runtime (opt-in): operator-signed leases + dead-man switch, egress proxy, guarded paths, sandbox runner, sentry swarm, self-improvement pipeline, verified snapshots, budget balancer
 - `adapters/` — 32 framework adapters, including `GeminiAdapter` (Gemini Developer API)
   and `VertexAIAdapter` (Vertex AI / Gemini on GCP)

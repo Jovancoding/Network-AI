@@ -21,6 +21,7 @@ import {
   signatureBytes,
   verifyBytes,
   verifyHex,
+  type PqScheme,
   type PrivateKeyLike,
   type PublicKeyLike,
   type SignatureAlg,
@@ -28,7 +29,7 @@ import {
 import { SELF_IMPROVE_TOOL } from './types';
 import type { AcceptedRisk, AttestationKind, LeaseClaims, LeaseScope, LeaseTier, RenewalPolicy, SignedLease, SignedPolicy } from './types';
 
-export type { PublicKeyLike, PrivateKeyLike, SignatureAlg } from '../pq-crypto';
+export type { PublicKeyLike, PrivateKeyLike, SignatureAlg, PqScheme } from '../pq-crypto';
 
 /** Thrown when a lease is missing, invalid, expired, revoked, or out of scope. */
 export class LeaseError extends Error {
@@ -48,9 +49,13 @@ export interface SigningKeyPair {
 /** @deprecated Use {@link SigningKeyPair}; key pairs are hybrid Ed25519 + ML-DSA-65 now. */
 export type Ed25519KeyPair = SigningKeyPair;
 
-/** Generate a hybrid Ed25519 + ML-DSA-65 key pair with its key id. */
-export function generateSigningKeyPair(): SigningKeyPair {
-  return generateHybridKeyPair();
+/**
+ * Generate a hybrid key pair with its key id: Ed25519 + ML-DSA-65 by default,
+ * or Ed25519 + SLH-DSA-SHA2-128s (`'slh-dsa-sha2-128s'`) for long-lived keys
+ * that sign rarely, such as the operator key.
+ */
+export function generateSigningKeyPair(scheme: PqScheme = 'ml-dsa-65'): SigningKeyPair {
+  return generateHybridKeyPair(scheme);
 }
 
 /**

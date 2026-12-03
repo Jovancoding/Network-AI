@@ -29,8 +29,16 @@ export {
   toSigner,
 } from './signing';
 export type { SigningKeyPair, Ed25519KeyPair, Signer, SigningKey, CommandSignerOptions } from './signing';
+export { SplitHybridSigner, runSignerProgram } from './hybrid-signer';
+export type { SplitHybridSignerOptions, SignerProgram } from './hybrid-signer';
+export { checkPostQuantumTls, postQuantumTlsSupported, parseTlsTarget, formatPqTls, PQ_TLS_GROUP } from './pq-tls';
+export type { PqTlsResult, PqTlsOptions } from './pq-tls';
+export { signKeyRotation, verifyKeyRotation, resolveRotatedKey, rotationSigningBytes, MAX_ROTATION_CHAIN } from './key-rotation';
+export type { KeyRotation, SignedKeyRotation, RotationRole } from './key-rotation';
 export {
   HYBRID_ALG,
+  HYBRID_SLH_ALG,
+  isPostQuantumAlg,
   ED25519_ALG,
   HYBRID_SIGNATURE_BYTES,
   HybridPublicKey,
@@ -47,11 +55,17 @@ export {
   exportPrivateKeyPem,
   parsePublicKeyPem,
   parsePrivateKeyPem,
+  parsePostQuantumSeedPem,
+  hybridSchemeParams,
+  signPostQuantumHalf,
+  derivePostQuantumPublicKey,
+  postQuantumSeedPem,
+  exportPostQuantumSeedPem,
   setPostQuantumPolicy,
   legacyEd25519Allowed,
   postQuantumStatus,
 } from '../pq-crypto';
-export type { SignatureAlg, PublicKeyLike, PrivateKeyLike, HybridKeyPair } from '../pq-crypto';
+export type { SignatureAlg, PqScheme, PublicKeyLike, PrivateKeyLike, HybridKeyPair } from '../pq-crypto';
 export { LeaseAuthority, TRIPWIRE_SOURCE } from './lease-authority';
 export type { CosignDecision } from './lease-authority';
 export { TripwireSet, tripwireDetector } from './tripwire';
@@ -65,8 +79,8 @@ export { LeaseGuard, HttpLeaseTransport, QuorumLeaseTransport, verifyLeaseWith }
 export type { LeaseTransport, CosignTransport, HaltTrigger, LeaseGuardOptions } from './lease-guard';
 export { EgressProxy, encodeLeaseHeader, LEASE_HEADER_MAX_BYTES } from './egress-proxy';
 export type { EgressRoute, EgressEvent, EgressProxyOptions } from './egress-proxy';
-export { writeKeyPair, readPublicKey, readKeyPair, readJsonFile, loadRoutes, readRoleSecrets, ROLE_SECRET_ENV, SENTRY_SECRET_ENV_PREFIX } from './files';
-export type { WrittenKeyPair } from './files';
+export { writeKeyPair, writeSplitKeyPair, readPublicKey, readKeyPair, readJsonFile, loadRoutes, readRoleSecrets, ROLE_SECRET_ENV, SENTRY_SECRET_ENV_PREFIX } from './files';
+export type { WrittenKeyPair, WrittenSplitKeyPair } from './files';
 
 // Phase 2 — containment, guarded paths, sentry swarm
 export {

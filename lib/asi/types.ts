@@ -98,7 +98,7 @@ export interface ActionBinding {
 export type FormalProof =
   | { kind: 'zkvm'; system: string; programId: string; receipt: string; binding: ActionBinding }
   | { kind: 'formal-verification'; tool: string; certificate: string; binding: ActionBinding }
-  | { kind: 'signed-attestation'; alg: 'hmac-sha256' | 'ed25519' | 'ed25519+ml-dsa-65'; signer: string; signature: string; binding: ActionBinding };
+  | { kind: 'signed-attestation'; alg: 'hmac-sha256' | 'ed25519' | 'ed25519+ml-dsa-65' | 'ed25519+slh-dsa-sha2-128s'; signer: string; signature: string; binding: ActionBinding };
 
 /** Outcome of a single {@link ProofVerifier.verify} call. */
 export interface ProofVerdict {

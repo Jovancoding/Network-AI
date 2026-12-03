@@ -289,6 +289,7 @@ Opt-in. These go to separate JSONL files written by the CLI processes (or to you
 | `checkpoint` | Operator-signed human checkpoint accepted (`runId`, or `reason: "all runs"`) — v6.0.0 |
 | `cosign` | This authority co-signed a lease issued by another authority (k-of-n) — v6.0.0 |
 | `capability-eval` | Signed capability evaluation installed (`reason`: `<suite> <evalId>`) — v6.0.0 |
+| `operator-key-rotated` | Operator trust moved to a new key by a signed rotation (`reason`: `<oldKeyId> -> <newKeyId>`) — v7.1.0 |
 | `accept-risk` | A failed posture check was accepted at startup with `--accept-risk` (`check`, `detail`) — v6.0.0 |
 
 Since v6.0.0, `refuse` and `stop` reasons also include `human checkpoint overdue`, `capability evaluation required…`, `authority halted: <tripwire or sentry quorum>` (latched until an operator resume), attestation failures (`attestation evidence missing`, `attestation nonce is stale or replayed`, `attested measurement is not on the policy list`, …), and `cosign: …` for co-sign refusals (for example `cosign: claims are not signed by their issuing authority`). A tripwire `revoke` carries `reason: "tripwire reported by sentry:proxy"`.
