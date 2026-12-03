@@ -127,7 +127,7 @@ console.log(`${'─'.repeat(50)}\n`);
 
 // ── Publish ───────────────────────────────────────────────────────────────────
 // Exact CLI version (never unpinned): the publisher must not change under us.
-const CLAWHUB_CLI = 'clawhub@0.7.0';
+const CLAWHUB_CLI = 'clawhub@0.27.0';
 cmd[0] = CLAWHUB_CLI;
 const result = process.platform === 'win32'
   ? spawnSync('npx', ['-y', ...cmd.map(quoteArg)], { cwd: ROOT, stdio: 'inherit', shell: true })

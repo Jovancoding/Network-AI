@@ -34,6 +34,9 @@ Post-quantum signatures. Responds to the December 2026 US government guidance, b
 - `test-pq-crypto.ts` (53 checks, CI): tamper and stripping attacks, the legacy gate, strict PEM parsing, known-answer key derivation cross-checked against an independent FIPS 204 implementation (`dilithium-py`), downgrade attempts on perpetual artifacts, and the posture check. All perpetual, ASI, and AuthGuardian suites now run on hybrid keys.
 - THREAT_MODEL §3.8 (cryptanalytic adversary).
 
+### Fixed
+- `scripts/clawhub-publish.js` pins `clawhub@0.27.0`; the 6.0.1 pin (`0.7.0`) predates the `skill publish` command and `--source-*` options the script uses.
+
 ## [6.0.1] - 2026-11-07
 
 ### Security
