@@ -17,7 +17,7 @@ jobs:
 
     strategy:
       matrix:
-        node-version: [18, 20, 22]
+        node-version: [20, 22, 24]
 
     steps:
       - name: Checkout
@@ -58,6 +58,9 @@ jobs:
 
       - name: Test - ClawHub skill scripts (Python, real symlinks on Linux)
         run: npx ts-node test-skill-scripts.ts
+
+      - name: Test - Post-quantum signatures (Ed25519 + ML-DSA-65)
+        run: npx ts-node test-pq-crypto.ts
 
       - name: Test - Release pins (launchers name the exact package version)
         run: npx ts-node test-plugin-pins.ts

@@ -21,7 +21,8 @@ import type { AttestationEvidence, Heartbeat, LeaseDecision } from './types';
 
 const OUTBOX = 'outbox.jsonl';
 const INBOX = 'inbox.jsonl';
-const MAX_LINE = 65_536;
+// Room for hybrid post-quantum leases with co-signatures (≈7 KB of hex per signature).
+const MAX_LINE = 256 * 1024;
 const NOFOLLOW = typeof fsConstants.O_NOFOLLOW === 'number' ? fsConstants.O_NOFOLLOW : 0;
 
 /**

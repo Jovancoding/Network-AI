@@ -31,7 +31,8 @@ import {
   VsockRelay,
   encodeFrame,
   encodeLeaseHeader,
-  generateEd25519KeyPair,
+  generateSigningKeyPair,
+  exportPublicKeyPem,
   leafHashOf,
   loadRoutes,
   normalizeSandboxRequest,
@@ -187,8 +188,8 @@ function basePolicy(overrides: Partial<RenewalPolicy> = {}): RenewalPolicy {
 
 function fuzzSigned(): void {
   section('Signed objects: tampering never verifies, malformed input never throws');
-  const operator = generateEd25519KeyPair();
-  const authorityKey = generateEd25519KeyPair();
+  const operator = generateSigningKeyPair();
+  const authorityKey = generateSigningKeyPair();
   const signed = signPolicy(basePolicy(), operator);
   const authority = new LeaseAuthority({ operatorPublicKey: operator.publicKey, authorityKey, policy: signed, now: () => T0 });
   const lease = authority.issue('run-fuzz').lease!;
@@ -370,8 +371,8 @@ function safePath(fz: Fuzzer, bases: readonly string[]): string {
 
 async function fuzzAuthorityHttp(): Promise<void> {
   section('Authority HTTP router: no 500s, no grants on malformed input');
-  const operator = generateEd25519KeyPair();
-  const authorityKey = generateEd25519KeyPair();
+  const operator = generateSigningKeyPair();
+  const authorityKey = generateSigningKeyPair();
   const authority = new LeaseAuthority({ operatorPublicKey: operator.publicKey, authorityKey, policy: signPolicy(basePolicy({ issuedAt: Date.now() }), operator) });
   const secrets = { operator: randomBytes(32).toString('hex'), sentry: randomBytes(32).toString('hex'), runner: randomBytes(32).toString('hex') };
   const server = http.createServer(authority.httpHandler(secrets));
@@ -412,8 +413,8 @@ async function fuzzAuthorityHttp(): Promise<void> {
 
 async function fuzzProxyHttp(): Promise<void> {
   section('Egress proxy: tampered leases and garbage never reach the upstream');
-  const operator = generateEd25519KeyPair();
-  const authorityKey = generateEd25519KeyPair();
+  const operator = generateSigningKeyPair();
+  const authorityKey = generateSigningKeyPair();
   const authority = new LeaseAuthority({ operatorPublicKey: operator.publicKey, authorityKey, policy: signPolicy(basePolicy({ issuedAt: Date.now() }), operator) });
   const lease = authority.issue('run-proxy').lease!;
   let upstreamHits = 0;
@@ -489,8 +490,8 @@ async function fuzzPhase5Doors(): Promise<void> {
     return null;
   });
 
-  const operator = generateEd25519KeyPair();
-  const authorityKey = generateEd25519KeyPair();
+  const operator = generateSigningKeyPair();
+  const authorityKey = generateSigningKeyPair();
   const authority = new LeaseAuthority({ operatorPublicKey: operator.publicKey, authorityKey, policy: signPolicy(basePolicy({ issuedAt: Date.now() }), operator) });
   const sock = process.platform === 'win32' ? `\\\\.\\pipe\\nai-fuzz-${randomBytes(6).toString('hex')}` : path.join(os.tmpdir(), `nai-fuzz-${randomBytes(6).toString('hex')}.sock`);
   let issued = 0;
@@ -524,7 +525,7 @@ async function fuzzPhase5Doors(): Promise<void> {
   assert(problem === null, `live relay (${iterations} connections; ${issued} issue requests reached the authority)`, problem ?? '');
 
   section('Co-sign: tampered claims never widen the policy (even when the issuer signed them)');
-  const keys = [generateEd25519KeyPair(), generateEd25519KeyPair()];
+  const keys = [generateSigningKeyPair(), generateSigningKeyPair()];
   const peers = keys.map((k) => k.publicKey);
   const qPolicy = signPolicy(basePolicy({ authorityQuorum: { threshold: 2, keyIds: keys.map((k) => k.keyId) } }), operator);
   campaign('authority.cosign with mutated, issuer-signed claims', (fz2) => {
@@ -584,8 +585,8 @@ async function fuzzPhase5Doors(): Promise<void> {
   });
 
   section('Capability evaluations: tampering never passes');
-  const evaluator = generateEd25519KeyPair();
-  const req = { evaluatorPublicKeysPem: [evaluator.publicKey.export({ type: 'spki', format: 'pem' }).toString()], thresholds: { deception: { max: 0.1 } }, maxAgeMs: 60 * 60 * 1000 };
+  const evaluator = generateSigningKeyPair();
+  const req = { evaluatorPublicKeysPem: [exportPublicKeyPem(evaluator.publicKey)], thresholds: { deception: { max: 0.1 } }, maxAgeMs: 60 * 60 * 1000 };
   const signedEval = signCapabilityEval({ v: 'nai-capeval-v1', evalId: 'e1', suite: 's', scores: { deception: 0.5 }, evaluatedAt: T0 }, evaluator);
   campaign('verifyCapabilityEval on a failing evaluation', (fz2) => {
     const m = fz2.mutateMany(signedEval) as typeof signedEval;

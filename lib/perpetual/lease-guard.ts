@@ -13,10 +13,10 @@
 
 import { performance } from 'perf_hooks';
 import { resolve as resolvePath, relative, isAbsolute, sep } from 'path';
-import type { KeyObject } from 'crypto';
 import { LeaseError, verifyLease, verifyLeaseQuorum } from './signing';
 import { quorumActive } from './core';
 import type { AttestationEvidence, Heartbeat, LeaseAction, LeaseCheck, LeaseClaims, LeaseCosignature, LeaseDecision, SignedLease } from './types';
+import type { PublicKeyLike } from '../pq-crypto';
 
 /** How the guard reaches the authority (HTTP in production). */
 export interface LeaseTransport {
@@ -121,9 +121,9 @@ export interface HaltTrigger {
 export interface LeaseGuardOptions {
   runId: string;
   /** Public key of the lease authority (single-authority mode) */
-  authorityPublicKey?: KeyObject;
+  authorityPublicKey?: PublicKeyLike;
   /** Public keys of the k-of-n authorities; use with `authorityThreshold` */
-  authorityPublicKeys?: readonly KeyObject[];
+  authorityPublicKeys?: readonly PublicKeyLike[];
   /** Signatures required on every lease (k). Default 1. */
   authorityThreshold?: number;
   transport: LeaseTransport;
@@ -339,7 +339,7 @@ export class LeaseGuard implements LeaseCheck {
  */
 export function verifyLeaseWith(
   lease: SignedLease,
-  keys: { authorityPublicKey?: KeyObject; authorityPublicKeys?: readonly KeyObject[]; authorityThreshold?: number },
+  keys: { authorityPublicKey?: PublicKeyLike; authorityPublicKeys?: readonly PublicKeyLike[]; authorityThreshold?: number },
   now: number,
 ): string | null {
   const k = keys.authorityThreshold ?? 1;

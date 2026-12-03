@@ -10,6 +10,7 @@
 export * from './types';
 export {
   LeaseError,
+  generateSigningKeyPair,
   generateEd25519KeyPair,
   keyIdOf,
   validatePolicy,
@@ -27,7 +28,30 @@ export {
   isSigner,
   toSigner,
 } from './signing';
-export type { Ed25519KeyPair, Signer, SigningKey, CommandSignerOptions } from './signing';
+export type { SigningKeyPair, Ed25519KeyPair, Signer, SigningKey, CommandSignerOptions } from './signing';
+export {
+  HYBRID_ALG,
+  ED25519_ALG,
+  HYBRID_SIGNATURE_BYTES,
+  HybridPublicKey,
+  HybridPrivateKey,
+  LegacyKeyError,
+  generateHybridKeyPair,
+  isHybridPublicKey,
+  isHybridPrivateKey,
+  algOf,
+  publicKeyOf,
+  signBytes,
+  verifyBytes,
+  exportPublicKeyPem,
+  exportPrivateKeyPem,
+  parsePublicKeyPem,
+  parsePrivateKeyPem,
+  setPostQuantumPolicy,
+  legacyEd25519Allowed,
+  postQuantumStatus,
+} from '../pq-crypto';
+export type { SignatureAlg, PublicKeyLike, PrivateKeyLike, HybridKeyPair } from '../pq-crypto';
 export { LeaseAuthority, TRIPWIRE_SOURCE } from './lease-authority';
 export type { CosignDecision } from './lease-authority';
 export { TripwireSet, tripwireDetector } from './tripwire';
@@ -39,7 +63,7 @@ export type { Checkpoint, CheckpointScope, SignedCheckpoint } from './checkpoint
 export type { AlertLevel, TightenDelta, AuthorityEvent, LeaseAuthorityOptions, AuthoritySecrets } from './lease-authority';
 export { LeaseGuard, HttpLeaseTransport, QuorumLeaseTransport, verifyLeaseWith } from './lease-guard';
 export type { LeaseTransport, CosignTransport, HaltTrigger, LeaseGuardOptions } from './lease-guard';
-export { EgressProxy, encodeLeaseHeader } from './egress-proxy';
+export { EgressProxy, encodeLeaseHeader, LEASE_HEADER_MAX_BYTES } from './egress-proxy';
 export type { EgressRoute, EgressEvent, EgressProxyOptions } from './egress-proxy';
 export { writeKeyPair, readPublicKey, readKeyPair, readJsonFile, loadRoutes, readRoleSecrets, ROLE_SECRET_ENV, SENTRY_SECRET_ENV_PREFIX } from './files';
 export type { WrittenKeyPair } from './files';

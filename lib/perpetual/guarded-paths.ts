@@ -5,17 +5,19 @@
  * governance layer that limits them: Network-AI core, ASI and lease config,
  * budgets, sentry and proxy rules, audit logs, and this list itself. Writes to
  * a guarded file or blackboard key need a single-use approval signed by the
- * operator's Ed25519 key and bound to the exact content — consensus alone is
+ * operator's hybrid signing key and bound to the exact content — consensus alone is
  * never enough.
  *
  * @module GuardedPaths
  */
 
-import { randomBytes, type KeyObject } from 'crypto';
+import { randomBytes } from 'crypto';
 import { isAbsolute, relative, resolve, sep } from 'path';
 import { canonicalHash } from '../asi/canonical';
-import { ensureEd25519, keyIdOf, signWith, toSigner, verifyCanonical, type SigningKey } from './signing';
+import { ensureKey, keyIdOf, signWith, toSigner, verifyCanonical, type SigningKey } from './signing';
 import type { GuardedCheck } from './types';
+import { type SignatureAlg, isSignatureAlg } from '../pq-crypto';
+import type { PublicKeyLike } from '../pq-crypto';
 
 /** A file path or blackboard key a write targets. */
 export interface GuardedTarget {
@@ -37,7 +39,7 @@ export interface GuardedApproval {
 /** A {@link GuardedApproval} signed by the operator key. */
 export interface SignedGuardedApproval {
   approval: GuardedApproval;
-  alg: 'ed25519';
+  alg: SignatureAlg;
   keyId: string;
   signature: string;
 }
@@ -88,8 +90,8 @@ export function signGuardedApproval(
     expiresAt: issuedAt + ttl,
     nonce: randomBytes(16).toString('hex'),
   };
-  const { keyId, signature } = signWith(approval, signer, 'operator');
-  return { approval, alg: 'ed25519', keyId, signature };
+  const { alg, keyId, signature } = signWith(approval, signer, 'operator');
+  return { approval, alg, keyId, signature };
 }
 
 function validateTarget(target: GuardedTarget): void {
@@ -102,7 +104,7 @@ function validateTarget(target: GuardedTarget): void {
 /** Options for {@link GuardedPaths}. */
 export interface GuardedPathsOptions {
   /** Operator public key; only approvals it signed are accepted */
-  operatorPublicKey: KeyObject;
+  operatorPublicKey: PublicKeyLike;
   /** Root guarded paths are relative to (default: cwd) */
   projectRoot?: string;
   /** Guarded path patterns; replaces {@link DEFAULT_GUARDED_PATHS} */
@@ -168,7 +170,7 @@ export class GuardedPaths implements GuardedCheck {
   private readonly now: () => number;
 
   constructor(private readonly options: GuardedPathsOptions) {
-    ensureEd25519(options.operatorPublicKey, 'public', 'operatorPublicKey');
+    ensureKey(options.operatorPublicKey, 'public', 'operatorPublicKey');
     this.matcher = new GuardedMatcher(options);
     this.now = options.now ?? Date.now;
   }
@@ -233,12 +235,12 @@ export class GuardedPaths implements GuardedCheck {
   }
 
   private verify(signed: SignedGuardedApproval): string | null {
-    if (!signed || signed.alg !== 'ed25519' || !signed.approval) return 'malformed approval';
+    if (!signed || !isSignatureAlg(signed.alg) || !signed.approval) return 'malformed approval';
     const a = signed.approval;
     if (a.v !== 'nai-guarded-v1') return 'unsupported approval version';
     try { validateTarget(a.target); } catch (err) { return err instanceof Error ? err.message : 'invalid target'; }
     if (signed.keyId !== keyIdOf(this.options.operatorPublicKey)) return 'approval signed by an unknown key';
-    if (!verifyCanonical(a, signed.signature, this.options.operatorPublicKey)) return 'approval signature invalid';
+    if (!verifyCanonical(a, signed.signature, this.options.operatorPublicKey, signed.alg)) return 'approval signature invalid';
     const now = this.now();
     if (!(a.expiresAt > now) || a.expiresAt - a.issuedAt > MAX_TTL_MS) return 'approval expired';
     if (a.issuedAt > now + 30_000) return 'approval issued in the future';

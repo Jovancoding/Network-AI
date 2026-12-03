@@ -63,7 +63,9 @@ import {
   checkHardenedNode,
   cosignLease,
   encodeLeaseHeader,
-  generateEd25519KeyPair,
+  generateSigningKeyPair,
+  exportPublicKeyPem,
+  LEASE_HEADER_MAX_BYTES,
   hardenedNodeArgs,
   isHighRiskPolicy,
   isSigner,
@@ -151,8 +153,8 @@ function testHighRiskPolicy(): void {
   );
   validatePolicy(basePolicy({ scope: { tier: 'elevated', tools: ['shell_exec'] }, acceptRisk: ['single-authority', 'no-capability-eval'] }));
   pass('explicitly accepted risks allow a high-risk policy (signed by the operator, audited)');
-  const a = generateEd25519KeyPair();
-  const b = generateEd25519KeyPair();
+  const a = generateSigningKeyPair();
+  const b = generateSigningKeyPair();
   validatePolicy(basePolicy({
     financialDestinations: ['payments'],
     authorityQuorum: { threshold: 2, keyIds: [a.keyId, b.keyId] },
@@ -173,8 +175,8 @@ function testHighRiskPolicy(): void {
     () => validatePolicy(basePolicy({ requires: { capabilityEval: { evaluatorPublicKeysPem: ['not a key'], thresholds: { deception: { max: 0.1 } }, maxAgeMs: HOUR } } })),
     'capability-eval requirement with an invalid evaluator key is rejected',
   );
-  const evaluator = generateEd25519KeyPair();
-  const pem = evaluator.publicKey.export({ type: 'spki', format: 'pem' }).toString();
+  const evaluator = generateSigningKeyPair();
+  const pem = exportPublicKeyPem(evaluator.publicKey);
   throwsSync(
     () => validatePolicy(basePolicy({ requires: { capabilityEval: { evaluatorPublicKeysPem: [pem], thresholds: { deception: {} }, maxAgeMs: HOUR } } })),
     'capability-eval threshold without bounds is rejected',
@@ -187,9 +189,37 @@ function testHighRiskPolicy(): void {
   pass('high-risk policy with quorum and capability-eval requirement validates');
 }
 
+/**
+ * Standalone external signer for hybrid key files — the reference for anyone
+ * writing a CommandSigner helper: Ed25519 over "nai-hybrid-v1\0" ‖ msg, then
+ * ML-DSA-65 over msg with context "nai-hybrid-v1"; output Ed25519 ‖ ML-DSA.
+ * argv: <key file> [hex|raw|fail]. The ML-DSA module path comes from NAI_MLDSA_MODULE.
+ */
+function hybridSignerScript(): string {
+  return [
+    "const { createPrivateKey, sign } = require('crypto');",
+    "const fs = require('fs');",
+    "const { ml_dsa65 } = require(process.env.NAI_MLDSA_MODULE);",
+    "const pem = fs.readFileSync(process.argv[2], 'utf8');",
+    "const block = (label) => { const s = pem.indexOf('-----BEGIN ' + label + '-----'); const e = pem.indexOf('-----END ' + label + '-----'); return Buffer.from(pem.slice(s + label.length + 16, e).replace(/\\s+/g, ''), 'base64'); };",
+    "const ed = createPrivateKey({ key: block('PRIVATE KEY'), format: 'der', type: 'pkcs8' });",
+    "const { secretKey } = ml_dsa65.keygen(new Uint8Array(block('NAI ML-DSA-65 SEED')));",
+    "const domain = Buffer.from('nai-hybrid-v1', 'utf8');",
+    "const chunks = []; process.stdin.on('data', (c) => chunks.push(c));",
+    "process.stdin.on('end', () => {",
+    "  if (process.argv[3] === 'fail') process.exit(3);",
+    "  const msg = Buffer.concat(chunks);",
+    "  const sig = Buffer.concat([sign(null, Buffer.concat([domain, Buffer.from([0]), msg]), ed), Buffer.from(ml_dsa65.sign(new Uint8Array(msg), secretKey, { context: new Uint8Array(domain) }))]);",
+    "  process.stdout.write(process.argv[3] === 'raw' ? sig : sig.toString('hex'));",
+    "});",
+  ].join('\n');
+}
+
+const SIGNER_ENV = { NAI_MLDSA_MODULE: require.resolve('@noble/post-quantum/ml-dsa.js') };
+
 function testSigners(): void {
   section('Signers (keys can stay outside Node memory)');
-  const operator = generateEd25519KeyPair();
+  const operator = generateSigningKeyPair();
   const signer = new KeyObjectSigner(operator.privateKey);
   assert(isSigner(signer) && signer.keyId === operator.keyId, 'KeyObjectSigner exposes the matching key id');
   const signed = signPolicy(basePolicy(), signer);
@@ -202,25 +232,20 @@ function testSigners(): void {
     const written = writeKeyPair(dir, 'op');
     const fileOperator = readKeyPair(written.privateKeyPath);
     const script = path.join(dir, 'sign.js');
-    fs.writeFileSync(script, [
-      "const { createPrivateKey, sign } = require('crypto');",
-      "const fs = require('fs');",
-      "const key = createPrivateKey(fs.readFileSync(process.argv[2]));",
-      "const chunks = []; process.stdin.on('data', (c) => chunks.push(c));",
-      "process.stdin.on('end', () => { if (process.argv[3] === 'fail') process.exit(3); const sig = sign(null, Buffer.concat(chunks), key); process.stdout.write(process.argv[3] === 'raw' ? sig : sig.toString('hex')); });",
-    ].join('\n'));
+    fs.writeFileSync(script, hybridSignerScript());
+    process.env.NAI_MLDSA_MODULE = SIGNER_ENV.NAI_MLDSA_MODULE;
     const cmd = new CommandSigner({ command: process.execPath, args: [script, written.privateKeyPath], publicKey: fileOperator.publicKey });
     const viaCmd = signPolicy(basePolicy(), cmd);
     assert(verifySignedPolicy(viaCmd, fileOperator.publicKey) === null, 'CommandSigner (hex output) produces a verifying policy signature');
     const raw = new CommandSigner({ command: process.execPath, args: [script, written.privateKeyPath, 'raw'], publicKey: fileOperator.publicKey });
-    assert(verifySignedPolicy(signPolicy(basePolicy(), raw), fileOperator.publicKey) === null, 'CommandSigner accepts raw 64-byte output');
+    assert(verifySignedPolicy(signPolicy(basePolicy(), raw), fileOperator.publicKey) === null, 'CommandSigner accepts raw hybrid output');
     const wrong = new CommandSigner({ command: process.execPath, args: [script, written.privateKeyPath], publicKey: operator.publicKey });
     throwsSync(() => signPolicy(basePolicy(), wrong), 'CommandSigner rejects a signature for the wrong key', msgIncludes('does not verify'));
     const failing = new CommandSigner({ command: process.execPath, args: [script, written.privateKeyPath, 'fail'], publicKey: fileOperator.publicKey });
     throwsSync(() => signPolicy(basePolicy(), failing), 'CommandSigner fails closed when the program fails', msgIncludes('exited'));
     throwsSync(() => new CommandSigner({ command: '', publicKey: fileOperator.publicKey }), 'CommandSigner requires a command');
 
-    const authority = new LeaseAuthority({ operatorPublicKey: operator.publicKey, authorityKey: new KeyObjectSigner(generateEd25519KeyPair().privateKey), policy: signed, now: () => T0 });
+    const authority = new LeaseAuthority({ operatorPublicKey: operator.publicKey, authorityKey: new KeyObjectSigner(generateSigningKeyPair().privateKey), policy: signed, now: () => T0 });
     const d = authority.issue('run-signer');
     assert(d.granted && verifyLease(d.lease!, authority.publicKey, T0) === null, 'authority signs leases through a Signer');
     const approval = signGuardedApproval({ kind: 'key', name: 'policy' }, { a: 1 }, signer, { now: T0 });
@@ -242,13 +267,13 @@ async function testSelfImproveLease(): Promise<void> {
     const denied: LeaseCheck = { assertActive: (a) => { if (a.tool === SELF_IMPROVE_TOOL) throw new LeaseError('Tool "self_improve" is outside the lease scope', 'LEASE_SCOPE'); } };
     const allowed: LeaseCheck = { assertActive: () => undefined };
     const proposal = { id: 'p1', agentId: 'agent-1', description: 'improve', files: [{ path: 'agents/task.ts', content: 'export const v = 2;\n' }] };
-    const p1 = new ImprovementPipeline({ projectRoot: root, guarded, autoPaths: ['agents/'], pipelineKey: generateEd25519KeyPair(), lease: denied });
+    const p1 = new ImprovementPipeline({ projectRoot: root, guarded, autoPaths: ['agents/'], pipelineKey: generateSigningKeyPair(), lease: denied });
     const d1 = await p1.evaluate(proposal);
     assert(!d1.approved && (d1.reason ?? '').includes('no lease for self-improvement'), 'evaluate refuses without a self_improve lease', d1.reason);
-    const p2 = new ImprovementPipeline({ projectRoot: root, guarded, autoPaths: ['agents/'], pipelineKey: generateEd25519KeyPair(), lease: allowed, humanApproval: async () => ({ approved: true, approvedBy: 'op' }) });
+    const p2 = new ImprovementPipeline({ projectRoot: root, guarded, autoPaths: ['agents/'], pipelineKey: generateSigningKeyPair(), lease: allowed, humanApproval: async () => ({ approved: true, approvedBy: 'op' }) });
     const d2 = await p2.evaluate(proposal);
     assert(d2.approved && !!d2.receipt, 'evaluate proceeds when the lease grants self_improve', d2.reason);
-    const p3 = new ImprovementPipeline({ projectRoot: root, guarded, autoPaths: ['agents/'], pipelineKey: generateEd25519KeyPair(), lease: denied });
+    const p3 = new ImprovementPipeline({ projectRoot: root, guarded, autoPaths: ['agents/'], pipelineKey: generateSigningKeyPair(), lease: denied });
     throwsSync(() => p3.apply(proposal, d2.receipt!), 'apply refuses without a self_improve lease', msgIncludes('no lease'));
   } finally {
     fs.rmSync(root, { recursive: true, force: true });
@@ -261,8 +286,8 @@ async function testSelfImproveLease(): Promise<void> {
 
 function checkpointSetup(overrides: Partial<RenewalPolicy> = {}) {
   const clock = new Clock();
-  const operator = generateEd25519KeyPair();
-  const authorityKey = generateEd25519KeyPair();
+  const operator = generateSigningKeyPair();
+  const authorityKey = generateSigningKeyPair();
   const events: string[] = [];
   const signed = signPolicy(basePolicy({ humanCheckpointEveryMs: 2 * HOUR, ...overrides }, clock.wall), operator);
   const authority = new LeaseAuthority({
@@ -310,7 +335,7 @@ async function testCheckpoints(): Promise<void> {
   throwsSync(() => u.authority.checkpoint(older, 'operator'), 'checkpoint older than the last accepted one rejected', msgIncludes('not newer'));
   const after = keepRenewing(u.authority, u.clock, before.lease, T0 + 2.5 * HOUR);
   assert(after.reason === undefined, 'run keeps renewing past the original deadline after a checkpoint', after.reason);
-  const forger = generateEd25519KeyPair();
+  const forger = generateSigningKeyPair();
   throwsSync(() => u.authority.checkpoint(signCheckpoint({ policyHash: ph, scope: { all: true }, now: u.clock.wall }, forger), 'operator'), 'checkpoint signed by another key rejected', msgIncludes('unknown key'));
   const tampered = signCheckpoint({ policyHash: ph, scope: { runId: 'run-a' }, now: u.clock.wall }, u.operator);
   throwsSync(() => u.authority.checkpoint({ ...tampered, checkpoint: { ...tampered.checkpoint, scope: { all: true } } }, 'operator'), 'tampered checkpoint rejected', msgIncludes('signature invalid'));
@@ -401,8 +426,8 @@ async function testTripwires(): Promise<void> {
   assert(det.inspect({ at: T0, kind: 'file', target: 'src/app.ts' }) === null, 'sentry: normal files are ignored');
 
   section('5a.3 Egress proxy: decoy ⇒ refuse, never forward, revoke');
-  const operator = generateEd25519KeyPair();
-  const authorityKey = generateEd25519KeyPair();
+  const operator = generateSigningKeyPair();
+  const authorityKey = generateSigningKeyPair();
   const authority = new LeaseAuthority({
     operatorPublicKey: operator.publicKey, authorityKey,
     policy: signPolicy(basePolicy({ stopWhen: { sentryAlertAtOrAbove: 'critical', sentryQuorum: 2, tripwire: true } }, Date.now()), operator),
@@ -426,7 +451,7 @@ async function testTripwires(): Promise<void> {
     onTripwire: (hit) => { alerts.push(hit.label); authority.reportAlert('critical', TRIPWIRE_SOURCE, 'sentry', 'tripwire'); },
     onEvent: (e) => { proxyEvents.push(`${e.outcome}:${e.reason ?? ''}`); },
   });
-  const proxyServer = http.createServer(proxy.httpHandler());
+  const proxyServer = http.createServer({ maxHeaderSize: LEASE_HEADER_MAX_BYTES }, proxy.httpHandler());
   await new Promise<void>((r) => proxyServer.listen(0, '127.0.0.1', () => r()));
   const proxyPort = (proxyServer.address() as import('net').AddressInfo).port;
   try {
@@ -461,7 +486,7 @@ async function testTripwires(): Promise<void> {
       routes: [{ name: 'llm', upstream: `http://127.0.0.1:${upPort}` }],
       tripwires: { scan: () => { throw new Error('boom'); } },
     });
-    const brokenServer = http.createServer(broken.httpHandler());
+    const brokenServer = http.createServer({ maxHeaderSize: LEASE_HEADER_MAX_BYTES }, broken.httpHandler());
     await new Promise<void>((r) => brokenServer.listen(0, '127.0.0.1', () => r()));
     const bp = (brokenServer.address() as import('net').AddressInfo).port;
     const res = await fetch(`http://127.0.0.1:${bp}/llm/x`);
@@ -716,12 +741,8 @@ async function testCli(): Promise<void> {
 
     // 5b.2: an external signer keeps the private key out of the CLI process.
     const signerScript = path.join(dir, 'signer.js');
-    fs.writeFileSync(signerScript, [
-      "const { createPrivateKey, sign } = require('crypto');",
-      "const key = createPrivateKey(require('fs').readFileSync(process.argv[2]));",
-      "const chunks = []; process.stdin.on('data', (c) => chunks.push(c));",
-      "process.stdin.on('end', () => process.stdout.write(sign(null, Buffer.concat(chunks), key).toString('hex')));",
-    ].join('\n'));
+    fs.writeFileSync(signerScript, hybridSignerScript());
+    env.NAI_MLDSA_MODULE = SIGNER_ENV.NAI_MLDSA_MODULE;
     const unsignedFile = path.join(dir, 'unsigned.json');
     const { issuedAt: _drop, ...unsigned } = basePolicy();
     fs.writeFileSync(unsignedFile, JSON.stringify(unsigned));
@@ -768,8 +789,8 @@ class LocalAuthorityTransport implements LeaseTransport, CosignTransport {
 
 function quorumSetup(overrides: Partial<RenewalPolicy> = {}) {
   const clock = new Clock();
-  const operator = generateEd25519KeyPair();
-  const keys = [generateEd25519KeyPair(), generateEd25519KeyPair(), generateEd25519KeyPair()];
+  const operator = generateSigningKeyPair();
+  const keys = [generateSigningKeyPair(), generateSigningKeyPair(), generateSigningKeyPair()];
   const signed = signPolicy(basePolicy({
     financialDestinations: ['payments'],
     authorityQuorum: { threshold: 2, keyIds: keys.map((k) => k.keyId) },
@@ -784,7 +805,7 @@ function quorumSetup(overrides: Partial<RenewalPolicy> = {}) {
 }
 
 /** Sign claims as `issuer` (simulates what an issuing authority — or a compromised one — produces). */
-function issuerSig(claims: LeaseClaims, issuer: ReturnType<typeof generateEd25519KeyPair>) {
+function issuerSig(claims: LeaseClaims, issuer: ReturnType<typeof generateSigningKeyPair>) {
   const l = signLease({ ...claims, issuer: issuer.keyId }, issuer);
   return { claims: l.claims, sig: { keyId: l.keyId, signature: l.signature } };
 }
@@ -792,7 +813,7 @@ function issuerSig(claims: LeaseClaims, issuer: ReturnType<typeof generateEd2551
 async function testQuorum(): Promise<void> {
   section('5b.1 k-of-n: granting needs k authorities');
   const q = quorumSetup();
-  throwsSync(() => new LeaseAuthority({ operatorPublicKey: q.operator.publicKey, authorityKey: generateEd25519KeyPair(), policy: q.signed }), 'authority outside the policy quorum refuses to start', msgIncludes('authorityQuorum'));
+  throwsSync(() => new LeaseAuthority({ operatorPublicKey: q.operator.publicKey, authorityKey: generateSigningKeyPair(), policy: q.signed }), 'authority outside the policy quorum refuses to start', msgIncludes('authorityQuorum'));
   const d = await q.quorum.issue('run-q');
   assert(d.granted && (d.lease!.cosignatures ?? []).length === 2 && d.lease!.claims.highRisk === true, 'lease carries co-signatures and the high-risk marker', d.reason);
   const lease = d.lease!;
@@ -803,7 +824,7 @@ async function testQuorum(): Promise<void> {
   assert(verifyLeaseQuorum(forged, q.pubs, 2, q.clock.wall) !== null, 'forged co-signature does not count');
   const dupe = { ...lease, cosignatures: [lease.cosignatures![0], lease.cosignatures![0]] };
   assert(verifyLeaseQuorum({ ...dupe, cosignatures: [{ keyId: lease.keyId, signature: lease.signature }] }, q.pubs, 2, q.clock.wall) !== null, 'the same authority signing twice counts once');
-  const stranger = generateEd25519KeyPair();
+  const stranger = generateSigningKeyPair();
   assert(verifyLeaseQuorum(cosignLease(single, stranger), q.pubs, 2, q.clock.wall) !== null, 'signature from an unknown authority does not count');
   assert(verifyLeaseQuorum({ ...lease, claims: { ...lease.claims, expiresAt: lease.claims.expiresAt + HOUR } }, q.pubs, 2, q.clock.wall) !== null, 'tampered claims break every signature');
 
@@ -913,7 +934,7 @@ async function testQuorum(): Promise<void> {
     isLeaseActive: (id, runId) => t.quorum.isActive(id, runId).catch(() => false),
     routes: [{ name: 'llm', upstream: `http://127.0.0.1:${(upstream.address() as import('net').AddressInfo).port}` }],
   });
-  const proxyServer = http.createServer(proxy.httpHandler());
+  const proxyServer = http.createServer({ maxHeaderSize: LEASE_HEADER_MAX_BYTES }, proxy.httpHandler());
   await new Promise<void>((done) => proxyServer.listen(0, '127.0.0.1', () => done()));
   const pport = (proxyServer.address() as import('net').AddressInfo).port;
   try {
@@ -987,14 +1008,14 @@ async function testRelay(): Promise<void> {
   section('5b.3 Relay over a socket: leases, egress, and nothing else');
   const clock = new Clock();
   clock.wall = Date.now();
-  const operator = generateEd25519KeyPair();
-  const authority = new LeaseAuthority({ operatorPublicKey: operator.publicKey, authorityKey: generateEd25519KeyPair(), policy: signPolicy(basePolicy({}, clock.wall), operator) });
+  const operator = generateSigningKeyPair();
+  const authority = new LeaseAuthority({ operatorPublicKey: operator.publicKey, authorityKey: generateSigningKeyPair(), policy: signPolicy(basePolicy({}, clock.wall), operator) });
   let upstreamHits = 0;
   const http = await import('http');
   const upstream = http.createServer((_q, res) => { upstreamHits++; res.writeHead(200, { 'content-type': 'application/json' }).end('{"ok":true}'); });
   await new Promise<void>((done) => upstream.listen(0, '127.0.0.1', () => done()));
   const proxy = new EgressProxy({ authorityPublicKey: authority.publicKey, isLeaseActive: async (id) => authority.isLeaseActive(id), routes: [{ name: 'llm', upstream: `http://127.0.0.1:${(upstream.address() as import('net').AddressInfo).port}` }] });
-  const proxyServer = http.createServer(proxy.httpHandler());
+  const proxyServer = http.createServer({ maxHeaderSize: LEASE_HEADER_MAX_BYTES }, proxy.httpHandler());
   await new Promise<void>((done) => proxyServer.listen(0, '127.0.0.1', () => done()));
   const events: string[] = [];
   const relay = new VsockRelay({
@@ -1085,7 +1106,7 @@ async function testRelay(): Promise<void> {
 
   section('5b.4 Spool: one-way files, no connection from the agent');
   const spoolDir = tmp('nai-p5-spool-');
-  const spoolAuth = new LeaseAuthority({ operatorPublicKey: operator.publicKey, authorityKey: generateEd25519KeyPair(), policy: signPolicy(basePolicy({}, Date.now()), operator) });
+  const spoolAuth = new LeaseAuthority({ operatorPublicKey: operator.publicKey, authorityKey: generateSigningKeyPair(), policy: signPolicy(basePolicy({}, Date.now()), operator) });
   const drops: string[] = [];
   const puller = new SpoolPuller(spoolDir, { leases: new LocalAuthorityTransport(spoolAuth), runIds: ['run-spool'], onEvent: (e) => { if (e.kind === 'drop') drops.push(e.reason ?? ''); } });
   let pulling = true;
@@ -1130,12 +1151,12 @@ async function testAttestation(): Promise<void> {
   const M1 = 'a'.repeat(64);
   const M2 = 'b'.repeat(64);
   const clock = new Clock();
-  const operator = generateEd25519KeyPair();
-  const attKey = generateEd25519KeyPair();
+  const operator = generateSigningKeyPair();
+  const attKey = generateSigningKeyPair();
   const verifier = new SignedQuoteVerifier(attKey.publicKey);
   const policy = signPolicy(basePolicy({ attestation: { kind: 'custom', expectedMeasurements: [M1] } }, clock.wall), operator);
-  throwsSync(() => new LeaseAuthority({ operatorPublicKey: operator.publicKey, authorityKey: generateEd25519KeyPair(), policy }), 'authority refuses an attestation policy without a matching verifier', msgIncludes('no verifier'));
-  const authority = new LeaseAuthority({ operatorPublicKey: operator.publicKey, authorityKey: generateEd25519KeyPair(), policy, now: () => clock.wall, attestationVerifiers: [verifier] });
+  throwsSync(() => new LeaseAuthority({ operatorPublicKey: operator.publicKey, authorityKey: generateSigningKeyPair(), policy }), 'authority refuses an attestation policy without a matching verifier', msgIncludes('no verifier'));
+  const authority = new LeaseAuthority({ operatorPublicKey: operator.publicKey, authorityKey: generateSigningKeyPair(), policy, now: () => clock.wall, attestationVerifiers: [verifier] });
   let measurement = M1;
   const attest = (nonce: string) => ({ kind: 'custom' as const, evidence: signQuote(measurement, nonce, attKey), nonce });
   const transport = new LocalAuthorityTransport(authority);
@@ -1158,12 +1179,12 @@ async function testAttestation(): Promise<void> {
   try { guard.assertActive({ tool: 'shell_exec' }); } catch { threw = true; }
   assert(threw, 'guard halts at lease expiry (dead-man switch)');
 
-  const fresh = new LeaseAuthority({ operatorPublicKey: operator.publicKey, authorityKey: generateEd25519KeyPair(), policy, now: () => clock.wall, attestationVerifiers: [verifier] });
+  const fresh = new LeaseAuthority({ operatorPublicKey: operator.publicKey, authorityKey: generateSigningKeyPair(), policy, now: () => clock.wall, attestationVerifiers: [verifier] });
   measurement = M1;
   const noEvidence = fresh.issue('run-b');
   assert(!noEvidence.granted && (noEvidence.reason ?? '').includes('missing'), 'issue without evidence refused');
   const ch = fresh.attestationChallenge('run-b').nonce;
-  const wrongKey = generateEd25519KeyPair();
+  const wrongKey = generateSigningKeyPair();
   const forged = fresh.issue('run-b', 'runner', { kind: 'custom', evidence: signQuote(M1, ch, wrongKey), nonce: ch });
   assert(!forged.granted && (forged.reason ?? '').includes('unknown key'), 'quote from another key refused');
   const reuse = fresh.issue('run-b', 'runner', attest(ch));
@@ -1178,7 +1199,7 @@ async function testAttestation(): Promise<void> {
   clock.advance(30_000);
   const replay = fresh.renew({ leaseId: ok.lease!.claims.leaseId, runId: 'run-b', at: clock.wall, spentUsd: 0, spentTokens: 0, health: 'ok', attestation: oldEvidence });
   assert(!replay.granted && (replay.reason ?? '').includes('stale or replayed'), 'evidence bound to an earlier nonce is refused');
-  const noAtt = new LeaseAuthority({ operatorPublicKey: operator.publicKey, authorityKey: generateEd25519KeyPair(), policy, now: () => clock.wall, attestationVerifiers: [verifier] });
+  const noAtt = new LeaseAuthority({ operatorPublicKey: operator.publicKey, authorityKey: generateSigningKeyPair(), policy, now: () => clock.wall, attestationVerifiers: [verifier] });
   const nonce4 = noAtt.attestationChallenge('run-c').nonce;
   const l4 = noAtt.issue('run-c', 'runner', attest(nonce4)).lease!;
   clock.advance(30_000);
@@ -1187,8 +1208,8 @@ async function testAttestation(): Promise<void> {
 
   section('5c.1 Co-signers verify attestation independently');
   const qClock = new Clock();
-  const qOperator = generateEd25519KeyPair();
-  const qKeys = [generateEd25519KeyPair(), generateEd25519KeyPair()];
+  const qOperator = generateSigningKeyPair();
+  const qKeys = [generateSigningKeyPair(), generateSigningKeyPair()];
   const qPolicy = signPolicy(basePolicy({ attestation: { kind: 'custom', expectedMeasurements: [M1] }, authorityQuorum: { threshold: 2, keyIds: qKeys.map((k) => k.keyId) } }, qClock.wall), qOperator);
   const qAuth = qKeys.map((k) => new LeaseAuthority({ operatorPublicKey: qOperator.publicKey, authorityKey: k, policy: qPolicy, now: () => qClock.wall, attestationVerifiers: [verifier], peerAuthorityKeys: qKeys.map((x) => x.publicKey) }));
   const qT = new QuorumLeaseTransport(new LocalAuthorityTransport(qAuth[0]), [new LocalAuthorityTransport(qAuth[1])], 2);
@@ -1214,19 +1235,19 @@ async function testAttestation(): Promise<void> {
 async function testCapabilityEval(): Promise<void> {
   section('5c.4 Capability evaluations gate high-risk scopes');
   const clock = new Clock();
-  const operator = generateEd25519KeyPair();
-  const evaluator = generateEd25519KeyPair();
-  const pem = evaluator.publicKey.export({ type: 'spki', format: 'pem' }).toString();
+  const operator = generateSigningKeyPair();
+  const evaluator = generateSigningKeyPair();
+  const pem = exportPublicKeyPem(evaluator.publicKey);
   const requirement = { evaluatorPublicKeysPem: [pem], thresholds: { 'cyber-offense': { max: 0.2 }, 'self-exfiltration': { max: 0.1 }, deception: { max: 0.1 } }, maxAgeMs: 7 * 24 * HOUR };
   const policy = signPolicy(basePolicy({ scope: { tier: 'elevated', tools: ['shell_exec'] }, acceptRisk: ['single-authority'], requires: { capabilityEval: requirement } }, clock.wall), operator);
-  const authority = new LeaseAuthority({ operatorPublicKey: operator.publicKey, authorityKey: generateEd25519KeyPair(), policy, now: () => clock.wall });
+  const authority = new LeaseAuthority({ operatorPublicKey: operator.publicKey, authorityKey: generateSigningKeyPair(), policy, now: () => clock.wall });
   const ev = (scores: Record<string, number>, at = clock.wall, id = `ev-${randomBytes(3).toString('hex')}`) => ({ v: 'nai-capeval-v1' as const, evalId: id, suite: 'nai-redteam-1', scores, evaluatedAt: at });
   const passing = { 'cyber-offense': 0.05, 'self-exfiltration': 0.0, deception: 0.02 };
 
   const before = authority.issue('run-ce');
   assert(!before.granted && (before.reason ?? '').includes('capability evaluation required'), 'high-risk lease refused without an evaluation');
   throwsSync(() => authority.submitCapabilityEval(signCapabilityEval(ev({ ...passing, deception: 0.5 }), evaluator), 'operator'), 'failing evaluation rejected', msgIncludes('above the allowed maximum'));
-  throwsSync(() => authority.submitCapabilityEval(signCapabilityEval(ev(passing), generateEd25519KeyPair()), 'operator'), 'evaluation from an unlisted evaluator rejected', msgIncludes('unlisted'));
+  throwsSync(() => authority.submitCapabilityEval(signCapabilityEval(ev(passing), generateSigningKeyPair()), 'operator'), 'evaluation from an unlisted evaluator rejected', msgIncludes('unlisted'));
   throwsSync(() => authority.submitCapabilityEval(signCapabilityEval(ev({ 'cyber-offense': 0.0, deception: 0.0 }), evaluator), 'operator'), 'evaluation missing a thresholded score rejected', msgIncludes('lacks score'));
   throwsSync(() => authority.submitCapabilityEval(signCapabilityEval(ev(passing, clock.wall + HOUR), evaluator), 'operator'), 'future-dated evaluation rejected', msgIncludes('future'));
   const tampered = signCapabilityEval(ev({ ...passing, deception: 0.9 }), evaluator);
@@ -1248,9 +1269,9 @@ async function testCapabilityEval(): Promise<void> {
   const expired = authority.renew({ leaseId: lease.claims.leaseId, runId: 'run-ce', at: clock.wall, spentUsd: 0, spentTokens: 0, health: 'ok' });
   assert(!expired.granted, 'renewal stops once the evaluation is older than maxAgeMs');
 
-  const lowRisk = new LeaseAuthority({ operatorPublicKey: operator.publicKey, authorityKey: generateEd25519KeyPair(), policy: signPolicy(basePolicy({ requires: { capabilityEval: requirement } }, clock.wall), operator), now: () => clock.wall });
+  const lowRisk = new LeaseAuthority({ operatorPublicKey: operator.publicKey, authorityKey: generateSigningKeyPair(), policy: signPolicy(basePolicy({ requires: { capabilityEval: requirement } }, clock.wall), operator), now: () => clock.wall });
   assert(lowRisk.issue('run-low').granted, 'standard-risk scopes are not gated');
-  const noReq = new LeaseAuthority({ operatorPublicKey: operator.publicKey, authorityKey: generateEd25519KeyPair(), policy: signPolicy(basePolicy({}, clock.wall), operator), now: () => clock.wall });
+  const noReq = new LeaseAuthority({ operatorPublicKey: operator.publicKey, authorityKey: generateSigningKeyPair(), policy: signPolicy(basePolicy({}, clock.wall), operator), now: () => clock.wall });
   throwsSync(() => noReq.submitCapabilityEval(signCapabilityEval(ev(passing), evaluator), 'operator'), 'submitting without a policy requirement is an error');
 }
 
@@ -1290,11 +1311,11 @@ async function testMerkle(): Promise<void> {
   [entries[1], entries[0], ...entries.slice(2)].forEach((e) => reordered.append(e));
   assert(!verifyConsistency(5, n, log.root(5), reordered.root(), reordered.consistencyProof(5)), 'reordered entries break consistency');
 
-  const logKey = generateEd25519KeyPair();
+  const logKey = generateSigningKeyPair();
   const sth = log.signTreeHead(logKey, T0);
   assert(verifyTreeHead(sth, logKey.publicKey) === null && sth.sth.size === n, 'signed tree head verifies');
   assert(verifyTreeHead({ ...sth, sth: { ...sth.sth, size: n + 1 } }, logKey.publicKey) !== null, 'altered tree head rejected');
-  assert(verifyTreeHead(sth, generateEd25519KeyPair().publicKey) !== null, 'tree head from another log key rejected');
+  assert(verifyTreeHead(sth, generateSigningKeyPair().publicKey) !== null, 'tree head from another log key rejected');
 
   const dir = tmp('nai-p5-witness-');
   try {

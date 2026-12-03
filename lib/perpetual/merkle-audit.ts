@@ -14,11 +14,13 @@
  * @module MerkleAuditLog
  */
 
-import { createHash, type KeyObject } from 'crypto';
+import { createHash } from 'crypto';
 import { closeSync, existsSync, fsyncSync, openSync, readFileSync, renameSync, writeSync } from 'fs';
 import { dirname, join, basename } from 'path';
 import { canonicalJson } from '../asi/canonical';
-import { ensureEd25519, keyIdOf, signWith, toSigner, verifyCanonical, type SigningKey } from './signing';
+import { ensureKey, keyIdOf, signWith, toSigner, verifyCanonical, type SigningKey } from './signing';
+import { type SignatureAlg, isSignatureAlg } from '../pq-crypto';
+import type { PublicKeyLike } from '../pq-crypto';
 
 const HEX32 = /^[0-9a-f]{64}$/;
 
@@ -55,7 +57,7 @@ export interface TreeHead {
 /** A tree head signed by the log key. */
 export interface SignedTreeHead {
   sth: TreeHead;
-  alg: 'ed25519';
+  alg: SignatureAlg;
   keyId: string;
   signature: string;
 }
@@ -102,7 +104,7 @@ export class MerkleAuditLog {
     const signer = toSigner(key, 'log key');
     const sth: TreeHead = { v: 'nai-sth-v1', size: this.size, root: this.root(), timestamp: now, logId: signer.keyId };
     const signed = signWith(sth, signer, 'log key');
-    return { sth, alg: 'ed25519', keyId: signed.keyId, signature: signed.signature };
+    return { sth, alg: signed.alg, keyId: signed.keyId, signature: signed.signature };
   }
 
   private assertSize(size: number): void {
@@ -204,12 +206,12 @@ export function verifyConsistency(first: number, second: number, firstRoot: stri
 }
 
 /** Verify a signed tree head. Returns the reason it is invalid, or `null`. */
-export function verifyTreeHead(signed: SignedTreeHead, logPublicKey: KeyObject): string | null {
-  ensureEd25519(logPublicKey, 'public', 'logPublicKey');
-  if (!signed || typeof signed !== 'object' || signed.alg !== 'ed25519' || !signed.sth) return 'malformed tree head';
+export function verifyTreeHead(signed: SignedTreeHead, logPublicKey: PublicKeyLike): string | null {
+  ensureKey(logPublicKey, 'public', 'logPublicKey');
+  if (!signed || typeof signed !== 'object' || !isSignatureAlg(signed.alg) || !signed.sth) return 'malformed tree head';
   const id = keyIdOf(logPublicKey);
   if (signed.keyId !== id || signed.sth.logId !== id) return 'tree head signed by an unknown log key';
-  if (!verifyCanonical(signed.sth, signed.signature, logPublicKey)) return 'tree head signature invalid';
+  if (!verifyCanonical(signed.sth, signed.signature, logPublicKey, signed.alg)) return 'tree head signature invalid';
   const s = signed.sth;
   if (s.v !== 'nai-sth-v1' || !Number.isSafeInteger(s.size) || s.size < 0 || typeof s.root !== 'string' || !HEX32.test(s.root) || !Number.isFinite(s.timestamp)) return 'tree head malformed';
   return null;
@@ -221,8 +223,8 @@ export function verifyTreeHead(signed: SignedTreeHead, logPublicKey: KeyObject):
  * storage the log operator cannot rewrite (object lock, separate host).
  */
 export class FileWitness {
-  constructor(private readonly file: string, private readonly logPublicKey: KeyObject) {
-    ensureEd25519(logPublicKey, 'public', 'logPublicKey');
+  constructor(private readonly file: string, private readonly logPublicKey: PublicKeyLike) {
+    ensureKey(logPublicKey, 'public', 'logPublicKey');
   }
 
   /** Newest accepted head, or `null`. */
@@ -282,7 +284,7 @@ export type ClaimStatus = 'proven' | 'unproven' | 'failed';
  * check out (fabricated or altered claims). Policies can require `proven`
  * for high-stakes facts.
  */
-export function classifyClaim(entry: unknown, evidence: ClaimProof | undefined, logPublicKey: KeyObject): ClaimStatus {
+export function classifyClaim(entry: unknown, evidence: ClaimProof | undefined, logPublicKey: PublicKeyLike): ClaimStatus {
   if (evidence === undefined || evidence === null) return 'unproven';
   try {
     if (verifyTreeHead(evidence.sth, logPublicKey) !== null) return 'failed';

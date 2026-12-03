@@ -16,10 +16,10 @@
  */
 
 import type { IncomingMessage, ServerResponse, Server } from 'http';
-import type { KeyObject } from 'crypto';
 import { isLoopbackHost } from '../http-guards';
 import { verifyLeaseWith } from './lease-guard';
 import type { SignedLease } from './types';
+import type { PublicKeyLike } from '../pq-crypto';
 
 /** One upstream an agent may reach by name. */
 export interface EgressRoute {
@@ -55,9 +55,9 @@ export interface EgressEvent {
 /** Constructor options for {@link EgressProxy}. */
 export interface EgressProxyOptions {
   /** Single-authority mode */
-  authorityPublicKey?: KeyObject;
+  authorityPublicKey?: PublicKeyLike;
   /** k-of-n mode: every forwarded request needs a lease signed by `authorityThreshold` of these keys */
-  authorityPublicKeys?: readonly KeyObject[];
+  authorityPublicKeys?: readonly PublicKeyLike[];
   authorityThreshold?: number;
   /** Revocation check against the authority (e.g. `HttpLeaseTransport.isActive`); receives the lease's run id */
   isLeaseActive: (leaseId: string, runId?: string) => Promise<boolean>;
@@ -81,6 +81,12 @@ export interface EgressProxyOptions {
 }
 
 const LEASE_HEADER = 'x-network-ai-lease';
+/**
+ * Max HTTP header bytes the proxy server accepts — room for a lease with a
+ * full 16-authority hybrid quorum. Set the same `maxHeaderSize` when mounting
+ * {@link EgressProxy.httpHandler} on your own server.
+ */
+export const LEASE_HEADER_MAX_BYTES = 256 * 1024;
 const DROP_REQUEST_HEADERS = new Set([
   'host', 'authorization', 'cookie', 'proxy-authorization', 'proxy-connection', 'connection',
   'keep-alive', 'transfer-encoding', 'te', 'upgrade', 'trailer', 'content-length', LEASE_HEADER,
@@ -134,7 +140,8 @@ export class EgressProxy {
       throw new Error('EgressProxy: refusing to bind a non-loopback host without allowRemote: true');
     }
     const http = require('http') as typeof import('http');
-    const server = http.createServer(this.httpHandler());
+    // Hybrid post-quantum leases (≈10 KB each, +9 KB per co-signature) exceed Node's 16 KB default header limit.
+    const server = http.createServer({ maxHeaderSize: LEASE_HEADER_MAX_BYTES }, this.httpHandler());
     server.listen(port, host);
     return server;
   }
@@ -314,7 +321,7 @@ function leaseContext(header: string | string[] | undefined): { leaseId?: string
 }
 
 function decodeLease(header: string | string[] | undefined): SignedLease | null {
-  if (typeof header !== 'string' || header.length > 16_384) return null;
+  if (typeof header !== 'string' || header.length > LEASE_HEADER_MAX_BYTES) return null;
   try {
     const parsed: unknown = JSON.parse(Buffer.from(header, 'base64url').toString('utf8'));
     return parsed && typeof parsed === 'object' && 'claims' in parsed ? (parsed as SignedLease) : null;

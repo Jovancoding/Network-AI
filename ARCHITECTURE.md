@@ -1,6 +1,6 @@
 # Architecture
 
-Network-AI v6.0.1 — TypeScript/Node.js multi-agent orchestrator with 32 adapters, 4,588 tests, 80+ modules.
+Network-AI v7.0.0 — TypeScript/Node.js multi-agent orchestrator with 32 adapters, 4,654 tests, 80+ modules.
 
 > **Two governance layers.** Policy engines govern *what an agent may do* before it acts (pre-wire tool gating). Network-AI adds the layer underneath — **model-interaction lifecycle governance**: when a frontier model returns a classifier refusal, the `GovernedModelGateway` audits it, falls over to another model, reprices the retry with fallback credit, hands off thinking blocks, and accounts the cost — one governed, budgeted, audited call. The two layers are complementary.
 
@@ -52,7 +52,7 @@ flowchart TD
     App -->|"createSwarmOrchestrator()"| SO
 
     subgraph SO["SwarmOrchestrator"]
-        AG["AuthGuardian\n(HMAC / Ed25519 permission tokens)"]:::security
+        AG["AuthGuardian\n(HMAC / Ed25519+ML-DSA-65 permission tokens)"]:::security
         AR["AdapterRegistry\n(route tasks to frameworks)"]:::routing
         QG["QualityGateAgent\n(validate blackboard writes)"]:::quality
         QA["QAOrchestratorAgent\n(scenario replay, regression tracking)"]:::quality
@@ -72,7 +72,7 @@ flowchart TD
         CUI -->|"operator control"| SO
     end
 
-    SO --> AUDIT["data/audit_log.jsonl\n(HMAC / Ed25519-signed)"]:::audit
+    SO --> AUDIT["data/audit_log.jsonl\n(HMAC / Ed25519+ML-DSA-65-signed)"]:::audit
 ```
 
 > `FederatedBudget` is a standalone export — instantiate it separately and optionally wire it to a blackboard backend for cross-node token budget enforcement.
@@ -100,7 +100,7 @@ Permission gating before sensitive operations. Agents must request a token with 
 ```typescript
 const grant = auth.requestPermission('data_analyst', 'DATABASE', 'read',
   'Need customer order history for sales report');
-// grant.token is scoped HMAC / Ed25519-signed token with TTL
+// grant.token is scoped HMAC / Ed25519+ML-DSA-65-signed token with TTL
 ```
 
 Resource types: `DATABASE` (risk 0.5), `PAYMENTS` (0.7), `EMAIL` (0.4), `FILE_EXPORT` (0.6)
@@ -375,7 +375,7 @@ Opt-in (`ASI_STRICT_MODE=audit|enforce`, default off). With strict mode off, eve
 |---|---|
 | `config.ts` | Parse `ASI_STRICT_MODE` once (unknown values → `enforce`), deep-freeze; `tightenAsiConfig` only moves stricter; `asiViolation` returns block/allow by mode and emits `denied`/`would-deny` |
 | `trust.ts` | AuthGuardian score → `AgentTrustLevel` (LOW/HIGH); AUDITOR only by operator designation |
-| `proof-gate.ts` | `ActionBinding` (tool, canonical-args hash, agent, nonce, expiry); `ProofGate` checks binding, freshness, replay, BYO verifier, optional `ExternalAuthority.authorize`; `CapabilityIssuer` mints HMAC/Ed25519 capabilities |
+| `proof-gate.ts` | `ActionBinding` (tool, canonical-args hash, agent, nonce, expiry); `ProofGate` checks binding, freshness, replay, BYO verifier, optional `ExternalAuthority.authorize`; `CapabilityIssuer` mints HMAC/Ed25519+ML-DSA-65 capabilities |
 | `consensus.ts` | Weiszfeld geometric median, CP-WBFT confidence weights, 3f+1 quorum, outlier bound, model-family diversity, `BallotSigner` |
 | `receipts.ts` | `ReceiptSigner` binds auditor verdicts to change id, key, value hash, base hash; `claimVerifierCheck` |
 | `shutdown.ts` | `HaltCoordinator`: salted-HMAC token, constant-time match, input redaction, latch, `AbortSignal`, fan-out halt with timeouts, signal + HTTP channels, separate resume key |
@@ -391,7 +391,7 @@ Threat assumptions: at most f faulty and independent consensus evaluators; signi
 Opt-in long-running execution under human control. A run continues only while an operator-signed policy keeps renewing its lease. Invariants: **I1** the external stop works without agent cooperation; **I2** agents can modify themselves, never their limits; **I3** spending stays inside operator-signed ceilings.
 
 ```
-            OPERATOR (Ed25519 key, role secrets, credentials)
+            OPERATOR (Ed25519+ML-DSA-65 key, role secrets, credentials)
                  │ signed policy · revoke · pause · resume · tighten · rollback
                  ▼
  LeaseAuthority (own process) ◀── alert / tighten only ── Sentry swarm (own processes, read-only audit tail, quorum)
@@ -407,14 +407,14 @@ Opt-in long-running execution under human control. A run continues only while an
 
 | Module | Role |
 |---|---|
-| `types.ts`, `signing.ts` | Lease, policy, heartbeat types; Ed25519 signing over canonical JSON; policy validation (TTL 10 s–24 h, scope, budget, sentry quorum) |
+| `types.ts`, `signing.ts` | Lease, policy, heartbeat types; hybrid Ed25519 + ML-DSA-65 signing over canonical JSON (`lib/pq-crypto.ts`); policy validation (TTL 10 s–24 h, scope, budget, sentry quorum) |
 | `lease-authority.ts` | Issue/renew under the signed policy; spend only grows; stop conditions; role-gated revoke/pause/resume/tighten/install-policy; per-sentry identities and alert quorum; loopback HTTP API with constant-time auth and failure rate limits |
 | `lease-guard.ts` | In-process `LeaseCheck`: renew before expiry, revocation polling, monotonic clock, scope checks for tools/paths/destinations, halt on loss; `HttpLeaseTransport` |
 | `egress-proxy.ts` | Lease-gated forward gateway: signature + scope + live-status checks, method/path allowlists, credential injection and response scrubbing, per-lease rate limit, per-request/per-run financial caps |
 | `guarded-paths.ts` | `GuardedMatcher` (governance paths/keys) and `GuardedPaths` (single-use operator approvals bound to the exact content hash) |
 | `sandbox.ts` | `ISandboxRunner`; `ContainerSandboxRunner` (gVisor default, read-only root, `--cap-drop ALL`, no-new-privileges, no network or egress network only, minimal engine env); run receipts |
 | `sentry.ts` | Detectors, `Sentry` (alert + tighten only), `HttpSentryControl`, read-only `AuditTail`, audit → observation mapping |
-| `improvement-pipeline.ts` | Patch evaluation tiers (`auto`/`human`/`operator`), static checks incl. dependency diff, sandbox tests on a project copy, consensus with model-family minimum, Ed25519 receipts bound to the patch hash, atomic apply |
+| `improvement-pipeline.ts` | Patch evaluation tiers (`auto`/`human`/`operator`), static checks incl. dependency diff, sandbox tests on a project copy, consensus with model-family minimum, hybrid-signed receipts bound to the patch hash, atomic apply |
 | `self-healing.ts` | `StateSnapshotter` (HMAC-signed, hash-chained manifest, verified restore) and `SelfHealer` (canaries → failing health, rollback, session purge) |
 | `budget-balancer.ts` | Operator-signed `BudgetPolicy`; authorize/record spend; cheapest-source selection; effort throttling; lower-only ceilings |
 | `files.ts` | Key files (0600, never overwritten), JSON files, route files (credentials by env-var name only), role and per-sentry secrets |
@@ -510,7 +510,7 @@ Network-AI/
 │   ├── 04-live-swarm.ts
 │   └── 05-code-review-swarm.ts
 └── data/
-    ├── audit_log.jsonl           # HMAC / Ed25519-signed audit trail (local only)
+    ├── audit_log.jsonl           # HMAC / Ed25519+ML-DSA-65-signed audit trail (local only)
     ├── SYSTEM_PAUSED             # Kill-switch sentinel (pause/resume CLI) — optional
     ├── perpetual/                # Perpetual Runtime keys + verified snapshots — optional
     ├── perpetual_audit.jsonl     # Lease authority decisions — optional

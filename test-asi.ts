@@ -56,6 +56,7 @@ import type {
   ProofGatePolicy,
 } from './lib/asi';
 import { LockedBlackboard } from './lib/locked-blackboard';
+import { exportPublicKeyPem, generateHybridKeyPair, setPostQuantumPolicy } from './lib/pq-crypto';
 import { ContextComposer } from './lib/context-composer';
 import type { ContextSource } from './lib/context-composer';
 import { EffortPolicy } from './lib/effort-policy';
@@ -188,15 +189,40 @@ async function testProofGate(): Promise<void> {
   assert(d.allowed && !d.gated, 'ungated tool passes without proof');
   assert(events.some((e) => e.kind === 'proof' && e.outcome === 'denied'), 'denials emitted to the event sink');
 
-  // Ed25519
-  const { publicKey, privateKey } = generateKeyPairSync('ed25519');
-  const edIssuer = new CapabilityIssuer('hsm', { alg: 'ed25519', privateKey });
-  const edGate = new ProofGate({ gatedTools: ['shell_exec'], verifiers: [new SignedAttestationVerifier([{ name: 'hsm', alg: 'ed25519', key: publicKey }])] }, config);
+  // Hybrid post-quantum (Ed25519 + ML-DSA-65)
+  const hsmKeys = generateHybridKeyPair();
+  const edIssuer = new CapabilityIssuer('hsm', { alg: 'ed25519+ml-dsa-65', privateKey: hsmKeys.privateKey });
+  const edGate = new ProofGate({ gatedTools: ['shell_exec'], verifiers: [new SignedAttestationVerifier([{ name: 'hsm', alg: 'ed25519+ml-dsa-65', key: hsmKeys.publicKey }])] }, config);
   d = await edGate.check({ tool: 'shell_exec', args, agentId: 'a', proof: edIssuer.issue('shell_exec', args, 'a') });
-  assert(d.allowed, 'valid Ed25519 capability allowed');
-  const otherKey = generateKeyPairSync('ed25519').privateKey;
-  d = await edGate.check({ tool: 'shell_exec', args, agentId: 'a', proof: new CapabilityIssuer('hsm', { alg: 'ed25519', privateKey: otherKey }).issue('shell_exec', args, 'a') });
-  assert(!d.allowed, 'Ed25519 capability from the wrong key rejected');
+  assert(d.allowed, 'valid hybrid post-quantum capability allowed');
+  const pemGate = new ProofGate({ gatedTools: ['shell_exec'], verifiers: [new SignedAttestationVerifier([{ name: 'hsm', alg: 'ed25519+ml-dsa-65', key: exportPublicKeyPem(hsmKeys.publicKey) }])] }, config);
+  d = await pemGate.check({ tool: 'shell_exec', args, agentId: 'a', proof: edIssuer.issue('shell_exec', args, 'a') });
+  assert(d.allowed, 'hybrid trusted signer accepts a PEM public key');
+  d = await edGate.check({ tool: 'shell_exec', args, agentId: 'a', proof: new CapabilityIssuer('hsm', { alg: 'ed25519+ml-dsa-65', privateKey: generateHybridKeyPair().privateKey }).issue('shell_exec', args, 'a') });
+  assert(!d.allowed, 'hybrid capability from the wrong key rejected');
+  const hybridProof = edIssuer.issue('shell_exec', args, 'a');
+  const stripped = hybridProof.kind === 'signed-attestation' ? { ...hybridProof, signature: hybridProof.signature.slice(0, 128) } : hybridProof;
+  d = await edGate.check({ tool: 'shell_exec', args, agentId: 'a', proof: stripped });
+  assert(!d.allowed, 'hybrid capability stripped to its Ed25519 half rejected');
+
+  // Legacy Ed25519-only: refused by default, works only with the explicit migration opt-in
+  const { publicKey, privateKey } = generateKeyPairSync('ed25519');
+  let legacyRefused = false;
+  try { new CapabilityIssuer('hsm', { alg: 'ed25519', privateKey }); } catch (e) { legacyRefused = (e as Error).name === 'LegacyKeyError'; }
+  assert(legacyRefused, 'Ed25519-only capability issuer refused by default');
+  setPostQuantumPolicy({ allowLegacyEd25519: true });
+  try {
+    const legacyIssuer = new CapabilityIssuer('hsm', { alg: 'ed25519', privateKey });
+    const legacyGate = new ProofGate({ gatedTools: ['shell_exec'], verifiers: [new SignedAttestationVerifier([{ name: 'hsm', alg: 'ed25519', key: publicKey }])] }, config);
+    const legacyProof = legacyIssuer.issue('shell_exec', args, 'a');
+    d = await legacyGate.check({ tool: 'shell_exec', args, agentId: 'a', proof: legacyProof });
+    assert(d.allowed, 'Ed25519 capability allowed while legacy keys are explicitly allowed');
+    setPostQuantumPolicy({ allowLegacyEd25519: false });
+    d = await legacyGate.check({ tool: 'shell_exec', args, agentId: 'a', proof: legacyProof });
+    assert(!d.allowed, 'Ed25519 capability rejected once legacy keys are refused again');
+  } finally {
+    setPostQuantumPolicy({ allowLegacyEd25519: null });
+  }
 
   // External authority co-sign
   const authGate = new ProofGate({ ...policy, authority: { authorize: async () => ({ approved: false, reason: 'quorum said no' }) } }, config);

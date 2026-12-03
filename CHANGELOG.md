@@ -7,6 +7,33 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [7.0.0] - 2026-12-03
+
+Post-quantum signatures. Responds to the December 2026 US government guidance, backed by Amazon, Anthropic, Apple, Cloudflare, Google, Microsoft, OpenAI, and Oracle, to migrate to the NIST post-quantum standards as fast as possible.
+
+### Security
+- **Hybrid Ed25519 + ML-DSA-65 signatures everywhere a public key verifies** (`lib/pq-crypto.ts`). Ed25519 is broken by Shor's algorithm; ML-DSA-65 (NIST FIPS 204) is lattice-based. A hybrid signature is `Ed25519 ‖ ML-DSA-65` (3373 bytes) and verifies only if both halves verify, so a forger has to break both. Covers perpetual leases, policies, co-signatures, checkpoints, capability evaluations, attestation quotes, guarded-path approvals, improvement receipts, budget policies, Merkle signed tree heads, ProofGate capabilities (`alg: 'ed25519+ml-dsa-65'`), and AuthGuardian grant tokens (`algorithm: 'ed25519+ml-dsa-65'`).
+- **No downgrade path.** The Ed25519 half signs `"nai-hybrid-v1" ‖ 0x00 ‖ msg` and the ML-DSA half uses context `"nai-hybrid-v1"`, so a stripped half is never a valid legacy signature; a hybrid key never accepts an Ed25519-only signature; an artifact's declared `alg` must match the key.
+- **Legacy Ed25519-only keys are refused** for signing and verifying (`LegacyKeyError`). Set `NETWORK_AI_PQ_LEGACY=allow` (or `setPostQuantumPolicy({ allowLegacyEd25519: true })`) only for a migration window; the new `post-quantum-keys` posture check fails while it is set or while any configured key is Ed25519-only.
+- Symmetric primitives (AES-256-GCM, HMAC-SHA256, SHA-256) are unchanged: they keep ≥ 128-bit security against Grover's algorithm. HMAC-based tokens, the audit-log HMAC chain, and the Python skill are not affected.
+
+### Breaking
+- **Keys must be regenerated.** `perpetual keygen` now writes hybrid keys: `.key` = PKCS#8 Ed25519 block + `NAI ML-DSA-65 SEED` block; `.pub` = SPKI Ed25519 block + `NAI ML-DSA-65 PUBLIC KEY` block. Re-sign policies, budget policies, and capability evaluations with the new keys, and redistribute public keys (`--operator-pub`, `--authority-pub`, `--peer-pub`, `evaluatorPublicKeysPem`, `--attestation-pub`). Key ids of hybrid keys differ from the Ed25519 ids.
+- Signed artifacts carry `alg: 'ed25519+ml-dsa-65'`; public-key parameters accept `PublicKeyLike` (`HybridPublicKey` or, while legacy is allowed, an Ed25519 `KeyObject`) instead of `KeyObject`. `generateSigningKeyPair()` replaces `generateEd25519KeyPair()` (kept, deprecated, legacy only); `SigningKeyPair` replaces `Ed25519KeyPair` (alias kept). AuthGuardian `algorithm: 'ed25519'` and ProofGate `alg: 'ed25519'` throw unless legacy keys are allowed.
+- k-of-n: every counted signature must be in the lease's declared algorithm; a lease without a valid `alg` is malformed, and an authority refuses to co-sign for an issuer that uses a different algorithm.
+- `--signer-cmd` programs must return the hybrid format (3373 bytes raw or 6746 hex characters); see [docs/hardened-deployment.md](docs/hardened-deployment.md).
+- **Node.js ≥ 20.19** (was 18). Node 18 is end-of-life, and the ML-DSA implementation is ESM loaded with `require()`. CI now tests Node 20, 22, and 24.
+- New runtime dependency **`@noble/post-quantum` 0.7.1** (pinned exactly; MIT, pure JS, npm provenance; brings `@noble/hashes`, `@noble/curves`, `@noble/ciphers`). Loaded only when something signs or verifies.
+
+### Changed
+- Larger signatures: `EgressProxy.startServer` sets `maxHeaderSize` to `LEASE_HEADER_MAX_BYTES` (256 KiB) and the lease header limit follows it — set the same on your own server if you mount `httpHandler()`; `VsockRelay` frames may be up to 256 KiB (default 256 KiB, was 16 KiB ? room for a 16-authority hybrid lease); spool lines up to 256 KiB. `GET /v1/public-key` returns `alg` and a hybrid PEM.
+- `AuthGuardian.exportPublicKey()` returns the hybrid PEM; `SignedQuoteVerifier.fromPem`, `readPublicKey`, `readKeyPair` parse hybrid PEM strictly (unknown, duplicate, or malformed blocks are rejected).
+
+### Added
+- `lib/pq-crypto.ts`: `generateHybridKeyPair`, `HybridPublicKey`, `HybridPrivateKey` (seed held off-object; serializes to its key id only), `signBytes` / `verifyBytes`, `exportPublicKeyPem` / `exportPrivateKeyPem`, `parsePublicKeyPem` / `parsePrivateKeyPem`, `setPostQuantumPolicy`, `legacyEd25519Allowed`, `postQuantumStatus`; re-exported from the package root.
+- `test-pq-crypto.ts` (53 checks, CI): tamper and stripping attacks, the legacy gate, strict PEM parsing, known-answer key derivation cross-checked against an independent FIPS 204 implementation (`dilithium-py`), downgrade attempts on perpetual artifacts, and the posture check. All perpetual, ASI, and AuthGuardian suites now run on hybrid keys.
+- THREAT_MODEL §3.8 (cryptanalytic adversary).
+
 ## [6.0.1] - 2026-11-07
 
 ### Security

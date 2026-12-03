@@ -15,7 +15,7 @@ import * as fs from 'fs';
 import * as os from 'os';
 import * as path from 'path';
 import * as http from 'http';
-import { createPublicKey, randomBytes } from 'crypto';
+import { randomBytes } from 'crypto';
 import { spawn, type ChildProcess } from 'child_process';
 import type { AddressInfo } from 'net';
 import {
@@ -28,7 +28,8 @@ import {
   LeaseGuard,
   ROLE_SECRET_ENV,
   encodeLeaseHeader,
-  generateEd25519KeyPair,
+  generateSigningKeyPair,
+  parsePublicKeyPem,
   keyIdOf,
   loadRoutes,
   readKeyPair,
@@ -90,8 +91,8 @@ function basePolicy(overrides: Partial<RenewalPolicy> = {}, issuedAt = 1_800_000
 function setup(overrides: Partial<RenewalPolicy> = {}, realTime = false) {
   const clock = new Clock();
   if (realTime) clock.wall = Date.now();
-  const operator = generateEd25519KeyPair();
-  const authorityKey = generateEd25519KeyPair();
+  const operator = generateSigningKeyPair();
+  const authorityKey = generateSigningKeyPair();
   const events: string[] = [];
   const authority = new LeaseAuthority({
     operatorPublicKey: operator.publicKey,
@@ -122,8 +123,8 @@ class LocalTransport implements LeaseTransport {
 
 function testSigning(): void {
   section('Signing & policy');
-  const operator = generateEd25519KeyPair();
-  const other = generateEd25519KeyPair();
+  const operator = generateSigningKeyPair();
+  const other = generateSigningKeyPair();
   const signed = signPolicy(basePolicy(), operator);
   assert(verifySignedPolicy(signed, operator.publicKey) === null, 'operator-signed policy verifies');
   assert(verifySignedPolicy(signed, other.publicKey) !== null, 'policy rejected under a different operator key');
@@ -145,7 +146,7 @@ function testAuthority(): void {
   const { clock, operator, authorityKey, authority, events } = setup();
 
   throwsSync(() => new LeaseAuthority({ operatorPublicKey: operator.publicKey, authorityKey: operator, policy: signPolicy(basePolicy(), operator) }), 'authority key must differ from operator key');
-  const forgedPolicy = signPolicy(basePolicy(), generateEd25519KeyPair());
+  const forgedPolicy = signPolicy(basePolicy(), generateSigningKeyPair());
   throwsSync(() => new LeaseAuthority({ operatorPublicKey: operator.publicKey, authorityKey, policy: forgedPolicy }), 'policy not signed by the operator rejected');
 
   const first = authority.issue('run-1');
@@ -155,7 +156,7 @@ function testAuthority(): void {
   assert(verifyLease(lease1, operator.publicKey, clock.wall) !== null, 'lease does not verify with the operator key');
   const forgedClaims = { ...lease1.claims, expiresAt: lease1.claims.expiresAt + 3_600_000 };
   assert(verifyLease({ ...lease1, claims: forgedClaims }, authority.publicKey, clock.wall) !== null, 'extended (tampered) lease rejected');
-  assert(verifyLease(signLease(forgedClaims, generateEd25519KeyPair()), authority.publicKey, clock.wall) !== null, 'self-signed lease rejected');
+  assert(verifyLease(signLease(forgedClaims, generateSigningKeyPair()), authority.publicKey, clock.wall) !== null, 'self-signed lease rejected');
   assert(!authority.issue('run-1').granted, 'second issue while a lease is active refused');
   assert(!authority.issue('../bad').granted, 'invalid runId refused');
 
@@ -233,7 +234,7 @@ function testAuthority(): void {
   assert(a.authority.status('run-a')[0].state === 'stopped', 'critical alert stops renewal for every run');
   throwsSync(() => a.authority.installPolicy(signPolicy(basePolicy({}, a.clock.wall + 10), a.operator), 'sentry'), 'sentry cannot install a policy');
   throwsSync(() => a.authority.installPolicy(signPolicy(basePolicy({}, a.clock.wall - 10_000), a.operator), 'operator'), 'older policy cannot be replayed');
-  throwsSync(() => a.authority.installPolicy(signPolicy(basePolicy({}, a.clock.wall + 10), generateEd25519KeyPair()), 'operator'), 'policy from another key rejected');
+  throwsSync(() => a.authority.installPolicy(signPolicy(basePolicy({}, a.clock.wall + 10), generateSigningKeyPair()), 'operator'), 'policy from another key rejected');
   a.authority.installPolicy(signPolicy(basePolicy({ leaseTtlMs: 30_000 }, a.clock.wall + 10), a.operator), 'operator');
   assert(a.authority.effectivePolicy().leaseTtlMs === 30_000, 'operator can install a newer signed policy');
   assert(events.includes('issue:runner') && events.includes('renew:runner') && events.includes('stop:runner'), 'decisions are emitted for the audit trail');
@@ -313,7 +314,7 @@ async function testGuard(): Promise<void> {
     const g4 = new LeaseGuard({ runId: 'run-f', authorityPublicKey: s4.authority.publicKey, transport: evil, halt: { trigger: (s: string) => { h4.push(s); } }, now: () => s4.clock.wall, monotonic: () => s4.clock.mono });
     await g4.start();
     g4.stop();
-    forged = signLease({ ...g4.currentLease!.claims, sequence: 2, expiresAt: s4.clock.wall + 3_600_000 }, generateEd25519KeyPair());
+    forged = signLease({ ...g4.currentLease!.claims, sequence: 2, expiresAt: s4.clock.wall + 3_600_000 }, generateSigningKeyPair());
     s4.clock.advance(45_000);
     await g4.tick();
     assert(h4.length === 1, 'self-signed renewal rejected and the run halts');
@@ -469,7 +470,7 @@ async function testProxy(): Promise<void> {
     assert((await req('/nowhere/x', lease)).status === 404, 'unknown route refused');
     assert((await req('/llm/other', lease)).status === 403, 'upstream path outside the allowed prefixes refused');
     assert((await req('/llm/v1/%2e%2e/admin', lease)).status === 400 || (await req('/llm/v1/..%2Fadmin', lease)).status === 400, 'encoded traversal refused');
-    const forged = signLease({ ...lease.claims, scope: { ...lease.claims.scope, destinations: ['llm', 'payments'] } }, generateEd25519KeyPair());
+    const forged = signLease({ ...lease.claims, scope: { ...lease.claims.scope, destinations: ['llm', 'payments'] } }, generateSigningKeyPair());
     assert((await req('/payments/charge', forged)).status === 403, 'self-widened lease refused');
     assert((await req('/llm/v1/chat', lease, { method: 'DELETE' })).status === 405, 'disallowed method refused');
     assert((await req('/llm/v1/chat', lease)).status === 429, 'per-lease rate limit enforced');
@@ -590,7 +591,7 @@ async function testCli(): Promise<void> {
     pass('authority runs as a separate process on loopback');
 
     const authorityPub = (await (await fetch(`${url}/v1/public-key`)).json()) as { publicKeyPem: string };
-    const guard = new LeaseGuard({ runId: 'run-cli', authorityPublicKey: createPublicKey(authorityPub.publicKeyPem), transport: new HttpLeaseTransport(url, roles.runner) });
+    const guard = new LeaseGuard({ runId: 'run-cli', authorityPublicKey: parsePublicKeyPem(authorityPub.publicKeyPem), transport: new HttpLeaseTransport(url, roles.runner) });
     await guard.start();
     guard.stop();
     assert(guard.currentLease !== null, 'runner obtains a lease from the CLI authority');

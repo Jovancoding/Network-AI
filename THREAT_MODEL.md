@@ -21,8 +21,8 @@ Network-AI is an in-process multi-agent orchestrator. There is no SaaS or cloud-
 | Agent trust registry | Medium | Trust levels that gate permission scoring |
 | Environment configs | Medium | Per-env data directories and promotion chain |
 | Budget state | Low | Token/cost accounting; denial-of-service vector |
-| Perpetual operator key (Ed25519) | Critical | Signs renewal policies, guarded-path approvals, and budget policies; compromise = agents can be given any limits |
-| Lease authority key (Ed25519) | Critical | Signs leases; compromise = leases can be minted outside the policy |
+| Perpetual operator key (hybrid Ed25519 + ML-DSA-65) | Critical | Signs renewal policies, guarded-path approvals, and budget policies; compromise = agents can be given any limits |
+| Lease authority key (hybrid Ed25519 + ML-DSA-65) | Critical | Signs leases; compromise = leases can be minted outside the policy |
 | Lease role secrets (operator / sentry / runner) | High | Authenticate control-API callers; the operator secret can resume and install policies |
 | Egress credentials | High | Upstream API and payment credentials held only by the egress proxy |
 | Snapshot secret, pipeline key | High | Sign blackboard snapshots and self-improvement receipts |
@@ -133,6 +133,19 @@ or hijack another agent's goal.
 - **Verifiable evidence**: an RFC 9162 Merkle audit log with signed tree heads and a witness that refuses rollback and forks; claims carry inclusion proofs and are classified `proven | unproven | failed`.
 
 **Residual risk**: containment raises the cost of an attack and bounds its time; it does not make compromise impossible. Hypervisor, kernel, and hardware zero-days exist, and an attacker who controls k authority hosts can issue leases within the signed policy. The formal model in `references/formal/` proves properties of the decision core's model only. Do not grant these modes to systems suspected of exceeding the containment's assurance.
+
+### 3.8 Cryptanalytic Adversary (quantum or AI-accelerated, v7.0.0+)
+
+**Who**: An attacker able to break elliptic-curve signatures — a cryptographically relevant quantum computer (Shor's algorithm), or new mathematics from frontier models (see the December 2026 US government and industry statements urging migration to the NIST post-quantum standards).
+
+**Goal**: Forge operator policies, leases, checkpoints, approvals, capability tokens, or signed audit tree heads without holding the private keys.
+
+**Mitigations**:
+- **Hybrid signatures everywhere a public key verifies.** Every asymmetric signature is Ed25519 **and** ML-DSA-65 (NIST FIPS 204, lattice-based); both must verify, so a forger must break both (`lib/pq-crypto.ts`).
+- **No downgrade.** The two halves sign domain-separated messages, so the Ed25519 half of a hybrid signature is never a valid legacy signature; a hybrid key never accepts an Ed25519-only signature; declared algorithms must match the key; Ed25519-only keys are refused for signing and verifying unless an operator sets `NETWORK_AI_PQ_LEGACY=allow`, which the `post-quantum-keys` posture check reports as a failure.
+- **Symmetric primitives are already quantum-safe.** AES-256-GCM, HMAC-SHA256, and SHA-256 keep ≥ 128-bit security against Grover's algorithm.
+
+**Residual risk**: ML-DSA is young compared with Ed25519 (hence the hybrid); the implementation is pure JavaScript and not constant-time-audited, so keep signing keys off shared hosts (the posture gate already requires this). TLS key exchange is provided by Node/OpenSSL or the operator's proxy — configure hybrid `X25519MLKEM768` there. Signatures already made with 6.x Ed25519-only keys should be treated as forgeable once such an attacker exists: re-sign policies and rotate keys.
 
 ---
 

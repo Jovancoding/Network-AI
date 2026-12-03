@@ -26,7 +26,7 @@ Created only when the operator uses the opt-in Perpetual Runtime (`network-ai pe
 
 | File / Directory | Created by | Purpose | Data class | Contains secrets? |
 |---|---|---|---|---|
-| `perpetual/keys/<name>.key` | `perpetual keygen` | Ed25519 private key (PKCS#8 PEM, mode 0600, never overwritten) — operator or authority key | **Critical** | **Yes** |
+| `perpetual/keys/<name>.key` | `perpetual keygen` | hybrid Ed25519 + ML-DSA-65 private key (PKCS#8 PEM + ML-DSA-65 seed block, mode 0600, never overwritten) — operator or authority key | **Critical** | **Yes** |
 | `perpetual/keys/<name>.pub` | `perpetual keygen` | Matching public key (SPKI PEM) | Public | No |
 | `perpetual/snapshots/snap_<id>.json` | `StateSnapshotter` / `perpetual snapshot` | Verified blackboard snapshot | Sensitive | Mirrors blackboard |
 | `perpetual/snapshots/manifest.jsonl` | `StateSnapshotter` | HMAC-signed, hash-chained snapshot manifest | Sensitive | No |

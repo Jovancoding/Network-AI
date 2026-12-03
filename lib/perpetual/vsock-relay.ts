@@ -20,6 +20,9 @@ import { randomBytes } from 'crypto';
 import type { LeaseTransport } from './lease-guard';
 import type { AttestationEvidence, Heartbeat, LeaseDecision } from './types';
 
+/** Largest frame accepted anywhere (room for hybrid post-quantum leases with a full co-signing quorum). */
+export const MAX_FRAME_BYTES = 256 * 1024;
+
 /** Thrown for malformed, oversize, or unexpected frames. */
 export class FrameError extends Error {
   constructor(message: string) {
@@ -29,7 +32,7 @@ export class FrameError extends Error {
 }
 
 /** Encode one frame. */
-export function encodeFrame(message: unknown, maxBytes = 65_536): Buffer {
+export function encodeFrame(message: unknown, maxBytes = MAX_FRAME_BYTES): Buffer {
   const body = Buffer.from(JSON.stringify(message), 'utf8');
   if (body.length > maxBytes) throw new FrameError(`frame of ${body.length} bytes exceeds ${maxBytes}`);
   const head = Buffer.alloc(4);
@@ -41,8 +44,8 @@ export function encodeFrame(message: unknown, maxBytes = 65_536): Buffer {
 export class FrameDecoder {
   private buf: Buffer = Buffer.alloc(0);
 
-  constructor(private readonly maxBytes = 65_536) {
-    if (!Number.isInteger(maxBytes) || maxBytes < 64 || maxBytes > 65_536) throw new TypeError('maxBytes must be between 64 and 65536');
+  constructor(private readonly maxBytes = MAX_FRAME_BYTES) {
+    if (!Number.isInteger(maxBytes) || maxBytes < 64 || maxBytes > MAX_FRAME_BYTES) throw new TypeError(`maxBytes must be between 64 and ${MAX_FRAME_BYTES}`);
   }
 
   /** Feed bytes; returns every complete frame parsed as JSON. */
@@ -94,7 +97,7 @@ export interface VsockRelayOptions {
   egressProxyUrl?: string;
   /** Run ids this relay serves (one VM ⇒ usually one run). Requests for other runs are refused. */
   runIds: readonly string[];
-  /** Max frame size in bytes (4 KiB – 64 KiB, default 16 KiB) */
+  /** Max frame size in bytes (4 KiB – 256 KiB, default 256 KiB — room for a hybrid lease from a 16-authority quorum) */
   maxFrameBytes?: number;
   /** Max messages per connection per second (default 20, burst 2×) */
   ratePerSecond?: number;
@@ -160,7 +163,7 @@ export function parseRelayRequest(msg: unknown): RelayRequest | string {
       if (typeof m['route'] !== 'string' || !ROUTE.test(m['route'])) return 'invalid route';
       if (m['method'] !== 'GET' && m['method'] !== 'POST') return 'invalid method';
       if (typeof m['path'] !== 'string' || !PATH.test(m['path']) || (m['path'] as string).split(/[/?]/).includes('..') || /%2e|%2f|%5c/i.test(m['path'] as string)) return 'invalid path';
-      if (typeof m['lease'] !== 'string' || !/^[A-Za-z0-9_-]{1,16384}$/.test(m['lease'])) return 'invalid lease';
+      if (typeof m['lease'] !== 'string' || m['lease'].length === 0 || m['lease'].length > MAX_FRAME_BYTES || !/^[A-Za-z0-9_-]+$/.test(m['lease'])) return 'invalid lease';
       if (m['body'] !== undefined && (typeof m['body'] !== 'string' || !/^[A-Za-z0-9+/=]*$/.test(m['body']))) return 'invalid body';
       if (m['contentType'] !== undefined && (typeof m['contentType'] !== 'string' || !/^[A-Za-z0-9!#$&^_.+-]{1,64}\/[A-Za-z0-9!#$&^_.+-]{1,64}(;[ A-Za-z0-9=._-]{0,64})?$/.test(m['contentType']))) return 'invalid contentType';
       return m as RelayRequest;
@@ -177,8 +180,8 @@ export class VsockRelay {
   constructor(private readonly options: VsockRelayOptions) {
     if (!options?.leases) throw new TypeError('VsockRelay: leases transport is required');
     if (!Array.isArray(options.runIds) || options.runIds.length === 0 || options.runIds.some((r) => !RUN_ID.test(r))) throw new TypeError('VsockRelay: runIds must list the runs this relay serves');
-    this.maxFrame = options.maxFrameBytes ?? 16_384;
-    if (!Number.isInteger(this.maxFrame) || this.maxFrame < 4_096 || this.maxFrame > 65_536) throw new TypeError('VsockRelay: maxFrameBytes must be between 4096 and 65536');
+    this.maxFrame = options.maxFrameBytes ?? MAX_FRAME_BYTES;
+    if (!Number.isInteger(this.maxFrame) || this.maxFrame < 4_096 || this.maxFrame > MAX_FRAME_BYTES) throw new TypeError(`VsockRelay: maxFrameBytes must be between 4096 and ${MAX_FRAME_BYTES}`);
     if (options.egressProxyUrl !== undefined && !/^http:\/\/(127\.0\.0\.1|\[::1\]|localhost)(:\d+)?\/?$/.test(options.egressProxyUrl)) {
       throw new TypeError('VsockRelay: egressProxyUrl must be a loopback http URL');
     }
@@ -312,7 +315,7 @@ export class VsockRelay {
 
 /** Guest-side lease transport over the relay socket (one connection per call). */
 export class FramedLeaseTransport implements LeaseTransport {
-  constructor(private readonly socketPath: string, private readonly timeoutMs = 10_000, private readonly maxFrameBytes = 65_536) {
+  constructor(private readonly socketPath: string, private readonly timeoutMs = 10_000, private readonly maxFrameBytes = MAX_FRAME_BYTES) {
     if (typeof socketPath !== 'string' || socketPath.length === 0) throw new TypeError('FramedLeaseTransport: socketPath is required');
   }
 

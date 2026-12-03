@@ -11,7 +11,20 @@
 
 import { existsSync, readFileSync, writeFile, appendFile, mkdirSync } from 'fs';
 import { join, resolve } from 'path';
-import { randomUUID, generateKeyPairSync, sign as ed25519Sign, verify as ed25519Verify, createHmac, KeyObject } from 'crypto';
+import { randomUUID, generateKeyPairSync, createHmac } from 'crypto';
+import {
+  ED25519_ALG,
+  HYBRID_ALG,
+  LegacyKeyError,
+  exportPublicKeyPem,
+  generateHybridKeyPair,
+  legacyEd25519Allowed,
+  signBytes,
+  verifyBytes,
+  type PrivateKeyLike,
+  type PublicKeyLike,
+  type SignatureAlg,
+} from './pq-crypto';
 import { InputSanitizer } from '../security';
 import { ValidationError } from './errors';
 import {
@@ -64,10 +77,10 @@ export class AuthGuardian {
   private auditLog: Array<{ timestamp: string; action: string; details: unknown }> = [];
   private auditLogPath: string;
   private trustConfigPath: string;
-  private readonly signingAlgorithm: 'hmac-sha256' | 'ed25519';
+  private readonly signingAlgorithm: 'hmac-sha256' | SignatureAlg;
   private readonly hmacSecret: string;
-  private readonly ed25519PrivateKey: KeyObject | null;
-  private readonly ed25519PublicKey: KeyObject | null;
+  private readonly signingKey: PrivateKeyLike | null;
+  private readonly verifyKey: PublicKeyLike | null;
   /** Per-agent consecutive unsupported-claim counters (ClaimVerifier integration) */
   private _consecutiveClaims: Map<string, number> = new Map();
 
@@ -76,23 +89,36 @@ export class AuthGuardian {
     resourceProfiles?: Record<string, ResourceProfile>;
     auditLogPath?: string;
     trustConfigPath?: string;
-    /** Signing algorithm for grant tokens. Default: 'hmac-sha256'. */
-    algorithm?: 'hmac-sha256' | 'ed25519';
+    /**
+     * Signing algorithm for grant tokens. Default: 'hmac-sha256'. Use
+     * 'ed25519+ml-dsa-65' (hybrid post-quantum) for publicly verifiable
+     * tokens; 'ed25519' alone is refused unless `NETWORK_AI_PQ_LEGACY=allow`.
+     */
+    algorithm?: 'hmac-sha256' | SignatureAlg;
     /** HMAC secret (only used when algorithm is 'hmac-sha256'). Auto-generated if omitted. */
     hmacSecret?: string;
   }) {
     this.auditLogPath = options?.auditLogPath ?? CONFIG.auditLogPath;
     this.trustConfigPath = resolve(options?.trustConfigPath ?? CONFIG.trustConfigPath);
     this.signingAlgorithm = options?.algorithm ?? 'hmac-sha256';
+    if (!['hmac-sha256', ED25519_ALG, HYBRID_ALG].includes(this.signingAlgorithm)) {
+      throw new TypeError(`AuthGuardian: unsupported algorithm "${String(this.signingAlgorithm)}"`);
+    }
 
-    if (this.signingAlgorithm === 'ed25519') {
+    if (this.signingAlgorithm === HYBRID_ALG) {
+      const pair = generateHybridKeyPair();
+      this.signingKey = pair.privateKey;
+      this.verifyKey = pair.publicKey;
+      this.hmacSecret = '';
+    } else if (this.signingAlgorithm === ED25519_ALG) {
+      if (!legacyEd25519Allowed()) throw new LegacyKeyError('AuthGuardian algorithm "ed25519"');
       const { publicKey, privateKey } = generateKeyPairSync('ed25519');
-      this.ed25519PrivateKey = privateKey;
-      this.ed25519PublicKey = publicKey;
+      this.signingKey = privateKey;
+      this.verifyKey = publicKey;
       this.hmacSecret = '';
     } else {
-      this.ed25519PrivateKey = null;
-      this.ed25519PublicKey = null;
+      this.signingKey = null;
+      this.verifyKey = null;
       this.hmacSecret = options?.hmacSecret ?? randomUUID();
     }
 
@@ -536,8 +562,8 @@ export class AuthGuardian {
   private generateGrantToken(): string {
     const id = randomUUID().replace(/-/g, '');
     const payload = `grant_${id}`;
-    if (this.signingAlgorithm === 'ed25519' && this.ed25519PrivateKey) {
-      const sig = ed25519Sign(null, Buffer.from(payload), this.ed25519PrivateKey).toString('base64url');
+    if (this.signingKey) {
+      const sig = signBytes(Buffer.from(payload), this.signingKey).toString('base64url');
       return `${payload}.${sig}`;
     }
     // HMAC: append signature so tokens are tamper-evident
@@ -598,7 +624,7 @@ export class AuthGuardian {
 
   /**
    * Verify a grant token's cryptographic signature.
-   * For Ed25519 tokens, this can be done by any party holding the public key.
+   * For asymmetric (hybrid / Ed25519) tokens, this can be done by any party holding the public key.
    * For HMAC tokens, only the issuing AuthGuardian can verify.
    *
    * @param token - The grant token to verify
@@ -609,12 +635,9 @@ export class AuthGuardian {
     if (dotIndex === -1) return false;
     const payload = token.slice(0, dotIndex);
     const sig = token.slice(dotIndex + 1);
-    if (this.signingAlgorithm === 'ed25519' && this.ed25519PublicKey) {
-      try {
-        return ed25519Verify(null, Buffer.from(payload), this.ed25519PublicKey, Buffer.from(sig, 'base64url'));
-      } catch {
-        return false;
-      }
+    if (this.verifyKey) {
+      if (!/^[A-Za-z0-9_-]+$/.test(sig)) return false;
+      return verifyBytes(Buffer.from(payload), Buffer.from(sig, 'base64url'), this.verifyKey);
     }
     const expected = createHmac('sha256', this.hmacSecret).update(payload).digest('base64url');
     // Constant-time comparison
@@ -629,17 +652,18 @@ export class AuthGuardian {
   /**
    * Get the signing algorithm used by this AuthGuardian instance.
    */
-  getSigningAlgorithm(): 'hmac-sha256' | 'ed25519' {
+  getSigningAlgorithm(): 'hmac-sha256' | SignatureAlg {
     return this.signingAlgorithm;
   }
 
   /**
-   * Export the Ed25519 public key in PEM format for third-party verification.
+   * Export the public key in PEM format for third-party verification (hybrid
+   * keys include the ML-DSA-65 block; parse with `parsePublicKeyPem`).
    * Returns `null` if the instance uses HMAC signing.
    */
   exportPublicKey(): string | null {
-    if (!this.ed25519PublicKey) return null;
-    return this.ed25519PublicKey.export({ type: 'spki', format: 'pem' }) as string;
+    if (!this.verifyKey) return null;
+    return exportPublicKeyPem(this.verifyKey);
   }
 
   private log(action: string, details: unknown): void {

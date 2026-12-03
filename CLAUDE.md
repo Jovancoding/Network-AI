@@ -4,14 +4,14 @@ This file is read automatically by Claude Code when working in this repository.
 
 ## Project Overview
 
-Network-AI is a TypeScript/Node.js multi-agent orchestrator — shared state, guardrails, budgets, and cross-framework coordination. Version 6.0.1.
+Network-AI is a TypeScript/Node.js multi-agent orchestrator — shared state, guardrails, budgets, and cross-framework coordination. Version 7.0.0.
 
 ## Build & Test Commands
 
 ```bash
 npm install                   # Install dependencies
 npm run typecheck              # Type-check (zero errors expected)
-npm run test:all              # Run all 4,588 tests across 47 suites
+npm run test:all              # Run all 4,654 tests across 48 suites
 npm test                      # Core orchestrator tests only
 npm run test:security         # Security module tests
 npm run test:adapters         # All 32 adapter tests
@@ -47,11 +47,12 @@ All tests must pass before any commit. No test should be skipped or marked `.onl
 - `lib/context-composer.ts` — ContextComposer: token-budgeted, relevance-ranked context assembly (semantic/lexical × recency half-life × scope affinity, position-aware layout); estimateTokens()
 - `lib/mcp-tools-context.ts` — ContextMcpTools: `context_pack` + `blackboard_search` MCP tools (signal-over-noise retrieval)
 - `lib/asi/` — ASI Strict Mode (opt-in `ASI_STRICT_MODE=audit|enforce`): ProofGate, ConsensusEngine, auditor receipts, HaltCoordinator kill switch, trust-tiered context, cognitive caps, canaries, HashChainSink
+- `lib/pq-crypto.ts` ? post-quantum signatures: hybrid Ed25519 + ML-DSA-65 (FIPS 204) keys, sign/verify (both halves must verify), strict PEM, legacy Ed25519 refused unless `NETWORK_AI_PQ_LEGACY=allow`
 - `lib/perpetual/` — Perpetual Runtime (opt-in): LeaseAuthority + LeaseGuard (operator-signed leases, dead-man switch), EgressProxy (credentials, financial limits), GuardedPaths, ContainerSandboxRunner, Sentry swarm (authenticated identities, quorum), ImprovementPipeline, StateSnapshotter/SelfHealer, BudgetBalancer; CLI `network-ai perpetual`. Invariants I1–I3: external stop works without agent cooperation; agents never modify their limits; spend stays inside signed ceilings
 - `adapters/` — 32 framework adapters (LangChain, AutoGen, CrewAI, MCP, Codex, Gemini, OpenAI Responses, Claude Agent SDK, MiniMax, NemoClaw, APS, Hermes, Orchestrator, etc.)
-- `bin/cli.ts` — CLI entry point (`npx -y network-ai@6.0.1`)
+- `bin/cli.ts` — CLI entry point (`npx -y network-ai@7.0.0`)
 - `bin/mcp-server.ts` — MCP server (SSE + stdio transport)
-- `bin/console.ts` — Interactive console with pipe mode (`npx -y -p network-ai@6.0.1 network-ai-console`)
+- `bin/console.ts` — Interactive console with pipe mode (`npx -y -p network-ai@7.0.0 network-ai-console`)
 - `scripts/` — Python helper scripts (blackboard, permissions, token management)
 - `types/` — TypeScript declaration files
 - `data/` — Runtime data (gitignored): audit log, pending changes
@@ -78,10 +79,10 @@ Network-AI exposes 24 tools over MCP (stdio and SSE transports):
 
 ```bash
 # Stdio (for Claude Code / Cursor / Glama):
-echo '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2024-11-05","capabilities":{},"clientInfo":{"name":"test","version":"1.0.0"}}}' | npx -y network-ai@6.0.1
+echo '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2024-11-05","capabilities":{},"clientInfo":{"name":"test","version":"1.0.0"}}}' | npx -y network-ai@7.0.0
 
 # SSE:
-npx -y -p network-ai@6.0.1 network-ai-server --port 3001
+npx -y -p network-ai@7.0.0 network-ai-server --port 3001
 ```
 
 Tools: `blackboard_read`, `blackboard_write`, `blackboard_list`, `blackboard_delete`, `blackboard_exists`, `budget_status`, `budget_spend`, `budget_reset`, `token_create`, `token_validate`, `token_revoke`, `audit_query`, `config_get`, `config_set`, `agent_list`, `agent_spawn`, `agent_stop`, `fsm_transition`, and more.
@@ -89,7 +90,7 @@ Tools: `blackboard_read`, `blackboard_write`, `blackboard_list`, `blackboard_del
 ## Security Requirements
 
 - AES-256-GCM encryption for data at rest
-- HMAC-SHA256 / Ed25519 signed tokens with TTL
+- HMAC-SHA256 / hybrid post-quantum (Ed25519 + ML-DSA-65) signed tokens with TTL
 - No hardcoded secrets, keys, or credentials anywhere
 - Path traversal and injection protections on all file operations
 - Rate limiting on all public-facing endpoints

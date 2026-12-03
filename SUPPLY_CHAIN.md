@@ -7,13 +7,20 @@ over the network — so operators can make informed trust decisions.
 
 ## 1. Runtime Dependencies
 
-Network-AI has **one production runtime dependency**:
+Network-AI has **two production runtime dependencies**:
 
 | Package | Version | Purpose | Network access | Writes to disk |
 |---------|---------|---------|---------------|---------------|
-| `commander` | ^14.0.3 | CLI argument parsing | None | None |
+| `commander` | ^13.1.0 | CLI argument parsing | None | None |
+| `@noble/post-quantum` | 0.7.1 (exact) | ML-DSA-65 (NIST FIPS 204) half of the hybrid post-quantum signatures (`lib/pq-crypto.ts`); loaded only when something signs or verifies | None | None |
 
-That's it. The core library, all 32 adapters, the MCP server, and the blackboard are
+`@noble/post-quantum` is pure JavaScript (MIT, no install scripts, npm provenance) and pulls in
+`@noble/hashes`, `@noble/curves`, and `@noble/ciphers` 2.4.0 from the same author. It is pinned
+exactly because it is security-critical; key derivation is guarded by known-answer tests in
+`test-pq-crypto.ts`, cross-checked against an independent FIPS 204 implementation. It is ESM, loaded
+with `require()`, which is why the minimum Node.js version is 20.19.
+
+Everything else — the core library, all 32 adapters, the MCP server, and the blackboard — is
 implemented with Node.js built-ins only.
 
 **BYOC design principle**: Adapters are "Bring Your Own Client". They declare interfaces
@@ -62,7 +69,7 @@ maintainer publishes a new version. It is not executed on the operator's machine
 | `LockedBlackboard` | Filesystem mutex | `data/.lock` |
 | `PhasePipeline` | DAG checkpoint JSON (when `checkpointPath` is set) | operator-configured path |
 | `SemanticMemory` | Persisted vector index JSON (when `persistPath` is set) | operator-configured path |
-| Perpetual Runtime CLI (opt-in) | Ed25519 key files (0600), lease/egress/sentry audit JSONL, signed snapshots | `data/perpetual/`, `data/*_audit.jsonl`, `data/sentry_<id>.jsonl` |
+| Perpetual Runtime CLI (opt-in) | hybrid Ed25519 + ML-DSA-65 key files (0600), lease/egress/sentry audit JSONL, signed snapshots | `data/perpetual/`, `data/*_audit.jsonl`, `data/sentry_<id>.jsonl` |
 | `ImprovementPipeline` (opt-in) | Approved patch files, written atomically after receipt verification; scratch copies for sandbox tests | project root; OS temp dir (removed after each run) |
 
 All writes are confined to the configured data directory. Path traversal is blocked: all
@@ -242,6 +249,6 @@ Notably **excluded** from the published package:
 ## 10. Dependency Update Policy
 
 - Dependabot is enabled for npm (weekly PRs for patch/minor updates).
-- All dependency update PRs run the full test suite (4,588 tests) before merge.
+- All dependency update PRs run the full test suite (4,654 tests) before merge.
 - Major version bumps require manual review and a CHANGELOG entry.
 - New **runtime** dependencies require explicit approval and an update to this file.

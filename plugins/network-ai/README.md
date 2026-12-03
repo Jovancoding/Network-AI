@@ -3,7 +3,7 @@
 Gives Claude Code a multi-agent coordination layer over MCP:
 
 - **Shared blackboard** — atomic propose → validate → commit, so concurrent agents cannot overwrite each other's state.
-- **Permission gating** — agents request short-lived, HMAC/Ed25519-signed tokens before touching sensitive resources; tokens can be validated or revoked.
+- **Permission gating** — agents request short-lived, HMAC/Ed25519+ML-DSA-65-signed tokens before touching sensitive resources; tokens can be validated or revoked.
 - **Federated token budgets** — every agent records its spend against a shared ceiling.
 - **Audit log** — an append-only record of every write, grant, and state change.
 
@@ -23,10 +23,10 @@ The MCP server runs **locally** over stdio and keeps its state and audit log on 
 The plugin starts the Network-AI MCP server with an exact, pinned version:
 
 ```
-npx -y -p network-ai@6.0.1 network-ai-server --stdio
+npx -y -p network-ai@7.0.0 network-ai-server --stdio
 ```
 
-Requirements: Node.js 18 or later.
+Requirements: Node.js 20.19 or later.
 
 ## Example uses
 

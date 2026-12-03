@@ -245,28 +245,33 @@ async function testAuthGuardian() {
 }
 
 // ============================================================================
-// TEST 2b: AuthGuardian Ed25519 Signing
+// TEST 2b: AuthGuardian hybrid post-quantum (Ed25519 + ML-DSA-65) signing
 // ============================================================================
 
-async function testAuthGuardianEd25519() {
-  header('TEST 2b: AuthGuardian Ed25519 Signing');
+async function testAuthGuardianHybrid() {
+  header('TEST 2b: AuthGuardian Hybrid PQ Signing');
 
-  const guardian = new AuthGuardian({ algorithm: 'ed25519' });
+  // Ed25519-only is refused by default (not quantum-safe)
+  let legacyRefused = false;
+  try { new AuthGuardian({ algorithm: 'ed25519' }); } catch (e) { legacyRefused = (e as Error).name === 'LegacyKeyError'; }
+  if (legacyRefused) pass('Ed25519-only AuthGuardian refused by default'); else fail('Ed25519-only AuthGuardian refused by default');
+
+  const guardian = new AuthGuardian({ algorithm: 'ed25519+ml-dsa-65' });
 
   // Algorithm should be ed25519
-  if (guardian.getSigningAlgorithm() === 'ed25519') {
-    pass('Ed25519 signing algorithm configured');
+  if (guardian.getSigningAlgorithm() === 'ed25519+ml-dsa-65') {
+    pass('Hybrid PQ signing algorithm configured');
   } else {
-    fail('Ed25519 signing algorithm configured');
+    fail('Hybrid PQ signing algorithm configured');
   }
 
   // Public key should be exportable
   const pubKey = guardian.exportPublicKey();
-  if (pubKey && pubKey.includes('BEGIN PUBLIC KEY')) {
-    pass('Ed25519 public key exported in PEM format');
+  if (pubKey && pubKey.includes('BEGIN PUBLIC KEY') && pubKey.includes('BEGIN NAI ML-DSA-65 PUBLIC KEY')) {
+    pass('Hybrid PQ public key exported in PEM format');
     log(`     Public key: ${pubKey.split('\n')[1].substring(0, 30)}...`, 'cyan');
   } else {
-    fail('Ed25519 public key exported in PEM format');
+    fail('Hybrid PQ public key exported in PEM format');
   }
 
   // Grant a permission and verify the token is signed
@@ -278,51 +283,51 @@ async function testAuthGuardianEd25519() {
   );
 
   if (grant.granted && grant.grantToken) {
-    pass('Ed25519 permission granted');
+    pass('Hybrid PQ permission granted');
     log(`     Token: ${grant.grantToken.substring(0, 40)}...`, 'cyan');
 
     // Token should contain a dot separator (payload.signature)
     if (grant.grantToken.includes('.')) {
-      pass('Ed25519 token contains signature');
+      pass('Hybrid PQ token contains signature');
     } else {
-      fail('Ed25519 token contains signature');
+      fail('Hybrid PQ token contains signature');
     }
 
     // Signature should verify
     if (guardian.verifyTokenSignature(grant.grantToken)) {
-      pass('Ed25519 token signature verifies');
+      pass('Hybrid PQ token signature verifies');
     } else {
-      fail('Ed25519 token signature verifies');
+      fail('Hybrid PQ token signature verifies');
     }
 
     // Tampered token should not verify
     const tampered = grant.grantToken.slice(0, -3) + 'xxx';
     if (!guardian.verifyTokenSignature(tampered)) {
-      pass('Tampered Ed25519 token rejected');
+      pass('Tampered Hybrid PQ token rejected');
     } else {
-      fail('Tampered Ed25519 token rejected');
+      fail('Tampered Hybrid PQ token rejected');
     }
 
     // Token should still validate (active, not expired)
     if (guardian.validateToken(grant.grantToken)) {
-      pass('Ed25519 token validates as active');
+      pass('Hybrid PQ token validates as active');
     } else {
-      fail('Ed25519 token validates as active');
+      fail('Hybrid PQ token validates as active');
     }
 
     // Revocation should work
     guardian.revokeToken(grant.grantToken);
     if (!guardian.validateToken(grant.grantToken)) {
-      pass('Ed25519 token revocation works');
+      pass('Hybrid PQ token revocation works');
     } else {
-      fail('Ed25519 token revocation works');
+      fail('Hybrid PQ token revocation works');
     }
   } else {
-    fail('Ed25519 permission granted', grant.reason);
+    fail('Hybrid PQ permission granted', grant.reason);
   }
 
-  // A different Ed25519 guardian should not verify tokens from the first
-  const guardian2 = new AuthGuardian({ algorithm: 'ed25519' });
+  // A different Hybrid PQ guardian should not verify tokens from the first
+  const guardian2 = new AuthGuardian({ algorithm: 'ed25519+ml-dsa-65' });
   const grant3 = await guardian2.requestPermission(
     'orchestrator', 'FILE_SYSTEM',
     'Need to read build output files for quality check task-404',
@@ -331,9 +336,9 @@ async function testAuthGuardianEd25519() {
   if (grant3.granted && grant3.grantToken) {
     // guardian (different keypair) should not verify guardian2's token
     if (!guardian.verifyTokenSignature(grant3.grantToken)) {
-      pass('Cross-guardian Ed25519 verification correctly fails');
+      pass('Cross-guardian Hybrid PQ verification correctly fails');
     } else {
-      fail('Cross-guardian Ed25519 verification correctly fails');
+      fail('Cross-guardian Hybrid PQ verification correctly fails');
     }
   }
 }
@@ -547,7 +552,7 @@ async function runAllTests() {
   try {
     await testBlackboard();
     await testAuthGuardian();
-    await testAuthGuardianEd25519();
+    await testAuthGuardianHybrid();
     await testSwarmOrchestrator();
     await testTaskDelegation();
     await testFilePersistence();
@@ -560,7 +565,7 @@ async function runAllTests() {
     log('  Core components verified:', 'cyan');
     log('    * SharedBlackboard: Read/Write/TTL/Persistence [PASS]', 'cyan');
     log('    * AuthGuardian: Permission Wall enforcement [PASS]', 'cyan');
-    log('    * AuthGuardian: Ed25519 signing & verification [PASS]', 'cyan');
+    log('    * AuthGuardian: hybrid post-quantum (Ed25519 + ML-DSA-65) signing & verification [PASS]', 'cyan');
     log('    * SwarmOrchestrator: All capabilities [PASS]', 'cyan');
     log('    * File persistence: Markdown blackboard [PASS]', 'cyan');
     log('', 'reset');

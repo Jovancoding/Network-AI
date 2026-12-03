@@ -4,7 +4,7 @@
  * Imports core classes directly (Option B: no server required).
  *
  * Usage:
- *   npx -y network-ai@6.0.1 <command> [options]
+ *   npx -y network-ai@7.0.0 <command> [options]
  *   network-ai <command> [options]      (after npm install -g network-ai)
  */
 
@@ -1005,7 +1005,7 @@ function loadTripwires(file: string): TripwireSet {
 }
 
 perpetualCmd.command('keygen <name>')
-  .description('Generate an Ed25519 key pair: <name>.key (0600) and <name>.pub. Never overwrites.')
+  .description('Generate a hybrid post-quantum key pair (Ed25519 + ML-DSA-65): <name>.key (0600) and <name>.pub. Never overwrites.')
   .option('--out <dir>', 'output directory (default: <data>/perpetual/keys)')
   .action((name: string, opts: { out?: string }, cmd: Command) => {
     const g = cmd.optsWithGlobals<{ data: string; json: boolean }>();

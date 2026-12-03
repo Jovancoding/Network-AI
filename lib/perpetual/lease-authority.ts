@@ -14,11 +14,11 @@
  * @module LeaseAuthority
  */
 
-import { createHash, randomBytes, timingSafeEqual, type KeyObject } from 'crypto';
+import { createHash, randomBytes, timingSafeEqual } from 'crypto';
 import type { IncomingMessage, ServerResponse, Server } from 'http';
 import { isLoopbackHost } from '../http-guards';
 import {
-  ensureEd25519,
+  ensureKey,
   isHighRiskPolicy,
   keyIdOf,
   policyHash,
@@ -27,13 +27,14 @@ import {
   signWith,
   verifyCanonical,
   verifySignedPolicy,
-  type Ed25519KeyPair,
+  type SigningKeyPair,
   type Signer,
 } from './signing';
 import { verifyCheckpoint, type SignedCheckpoint } from './checkpoint';
 import { checkAttestation, type AttestationVerifier } from './attestation';
 import { verifyCapabilityEval, type SignedCapabilityEval } from './capability-eval';
 import { nextRunState, recordSpend, tightenError } from './core';
+import { algOf, exportPublicKeyPem, type PublicKeyLike } from '../pq-crypto';
 import type {
   AttestationEvidence,
   ControlRole,
@@ -82,9 +83,9 @@ export interface CosignDecision {
 /** Constructor options for {@link LeaseAuthority}. */
 export interface LeaseAuthorityOptions {
   /** Operator public key; only policies it signed are accepted */
-  operatorPublicKey: KeyObject;
+  operatorPublicKey: PublicKeyLike;
   /** Authority signing key pair, or a `Signer` (HSM/KMS/external program) so the private key stays out of this process */
-  authorityKey: Ed25519KeyPair | Signer;
+  authorityKey: SigningKeyPair | Signer;
   /** Initial operator-signed policy */
   policy: SignedPolicy;
   /** Clock override (tests) */
@@ -98,7 +99,7 @@ export interface LeaseAuthorityOptions {
    * co-signature is only given for claims signed by their issuing peer, so
    * every lease starts at some authority's full issue/renew checks.
    */
-  peerAuthorityKeys?: readonly KeyObject[];
+  peerAuthorityKeys?: readonly PublicKeyLike[];
 }
 
 /** What one authority knows about a lease. `unknown`: it never granted or co-signed it. */
@@ -156,14 +157,14 @@ export class LeaseAuthority {
   /** Outstanding issue challenges: runId → nonce and when it was issued */
   private readonly challenges = new Map<string, { nonce: string; at: number }>();
   private capabilityEval: SignedCapabilityEval | null = null;
-  private readonly peers = new Map<string, KeyObject>();
+  private readonly peers = new Map<string, PublicKeyLike>();
   /** Set by a trusted tripwire or a sentry stop that reached quorum; only an operator resume clears it */
   private alertLatch: string | null = null;
   /** Set by `revoke --all`; runs this authority never saw then read as inactive until an operator resume */
   private revokedAll = false;
   private readonly now: () => number;
-  private readonly operatorPublicKey: KeyObject;
-  private readonly authorityKey: Ed25519KeyPair | Signer;
+  private readonly operatorPublicKey: PublicKeyLike;
+  private readonly authorityKey: SigningKeyPair | Signer;
   private readonly onEvent?: (event: AuthorityEvent) => void;
 
   constructor(options: LeaseAuthorityOptions) {
@@ -180,7 +181,7 @@ export class LeaseAuthority {
     this.attestationVerifiers = options.attestationVerifiers ?? [];
     this.assertAttestationReady(options.policy);
     for (const k of options.peerAuthorityKeys ?? []) {
-      ensureEd25519(k, 'public', 'peerAuthorityKeys[]');
+      ensureKey(k, 'public', 'peerAuthorityKeys[]');
       const id = keyIdOf(k);
       if (id !== keyIdOf(this.authorityKey.publicKey)) this.peers.set(id, k);
     }
@@ -188,7 +189,7 @@ export class LeaseAuthority {
   }
 
   /** Public key agents and the egress proxy use to verify leases. */
-  get publicKey(): KeyObject {
+  get publicKey(): PublicKeyLike {
     return this.authorityKey.publicKey;
   }
 
@@ -522,11 +523,14 @@ export class LeaseAuthority {
     const quorum = this.signed.policy.authorityQuorum;
     if (!quorum) return this.refuseCosign(role, runId, 'policy has no authority quorum');
     const ownId = keyIdOf(this.authorityKey.publicKey);
+    const ownAlg = algOf(this.authorityKey.publicKey);
     const issuerKey = typeof claims.issuer === 'string' ? this.peers.get(claims.issuer) : undefined;
     if (!issuerKey || claims.issuer === ownId || !quorum.keyIds.includes(claims.issuer as string)
-      || !issuerSignature || issuerSignature.keyId !== claims.issuer || !verifyCanonical(claims, issuerSignature.signature, issuerKey)) {
+      || !issuerSignature || issuerSignature.keyId !== claims.issuer || !verifyCanonical(claims, issuerSignature.signature, issuerKey, algOf(issuerKey))) {
       return this.refuseCosign(role, runId, 'claims are not signed by their issuing authority');
     }
+    // A co-signature in another algorithm could never count toward the quorum; refuse before touching run state.
+    if (algOf(issuerKey) !== ownAlg) return this.refuseCosign(role, runId, 'issuing authority uses a different signature algorithm');
     const blocked = this.blockedReason();
     if (blocked) return this.refuseCosign(role, runId, blocked);
     if (this.checkpointOverdue(runId)) return this.refuseCosign(role, runId, 'human checkpoint overdue');
@@ -682,7 +686,7 @@ export class LeaseAuthority {
   ): Promise<void> {
     const url = new URL(req.url ?? '/', 'http://authority.local');
     if (req.method === 'GET' && url.pathname === '/v1/public-key') {
-      send(res, 200, { keyId: this.authorityKey.keyId, publicKeyPem: this.publicKey.export({ type: 'spki', format: 'pem' }) });
+      send(res, 200, { keyId: this.authorityKey.keyId, alg: algOf(this.publicKey), publicKeyPem: exportPublicKeyPem(this.publicKey) });
       return;
     }
     const addr = req.socket?.remoteAddress ?? 'unknown';

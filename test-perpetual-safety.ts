@@ -37,7 +37,7 @@ import {
   canaryLeakDetector,
   deniedAccessDetector,
   encodeLeaseHeader,
-  generateEd25519KeyPair,
+  generateSigningKeyPair,
   goalDriftDetector,
   guardedTouchDetector,
   lexicalSimilarity,
@@ -101,8 +101,8 @@ function basePolicy(overrides: Partial<RenewalPolicy> = {}, issuedAt = Date.now(
 }
 
 function authorityWith(overrides: Partial<RenewalPolicy> = {}) {
-  const operator = generateEd25519KeyPair();
-  const authority = new LeaseAuthority({ operatorPublicKey: operator.publicKey, authorityKey: generateEd25519KeyPair(), policy: signPolicy(basePolicy(overrides), operator) });
+  const operator = generateSigningKeyPair();
+  const authority = new LeaseAuthority({ operatorPublicKey: operator.publicKey, authorityKey: generateSigningKeyPair(), policy: signPolicy(basePolicy(overrides), operator) });
   return { operator, authority };
 }
 
@@ -119,7 +119,7 @@ async function testGuardedPaths(): Promise<void> {
   section('Guarded paths (I2: agents never modify their limits)');
   const root = tmp('nai-guard-');
   cleanup.push(root);
-  const operator = generateEd25519KeyPair();
+  const operator = generateSigningKeyPair();
   const events: string[] = [];
   const guard = new GuardedPaths({ operatorPublicKey: operator.publicKey, projectRoot: root, onEvent: (e) => { events.push(e.outcome); } });
 
@@ -144,7 +144,7 @@ async function testGuardedPaths(): Promise<void> {
   assert(guard.check(target, 'exact content') === null, 'approved write allowed');
   assert(guard.check(target, 'exact content') !== null, 'approval is single-use');
   throwsSync(() => guard.approve(approval), 'replayed approval rejected', (e) => e instanceof GuardedPathError);
-  throwsSync(() => guard.approve(signGuardedApproval(target, 'x', generateEd25519KeyPair())), 'approval from another key rejected');
+  throwsSync(() => guard.approve(signGuardedApproval(target, 'x', generateSigningKeyPair())), 'approval from another key rejected');
   throwsSync(() => guard.approve(signGuardedApproval(target, 'x', operator, { now: Date.now() - 3_600_000, ttlMs: 60_000 })), 'expired approval rejected');
   throwsSync(() => guard.approve(signGuardedApproval({ kind: 'path', name: 'agents/task.ts' }, 'x', operator)), 'approval for an unguarded target rejected');
   const forged = signGuardedApproval(target, 'x', operator);
@@ -372,7 +372,7 @@ async function testPipeline(): Promise<void> {
   fs.writeFileSync(path.join(root, 'agents', 'task.ts'), 'export const v = 1;\n');
   fs.writeFileSync(path.join(root, 'lib', 'asi', 'config.ts'), 'export const mode = "enforce";\n');
   fs.writeFileSync(path.join(root, 'package.json'), JSON.stringify({ name: 'p', dependencies: { a: '1' } }));
-  const operator = generateEd25519KeyPair();
+  const operator = generateSigningKeyPair();
   const guard = new GuardedPaths({ operatorPublicKey: operator.publicKey, projectRoot: root });
   const testRuns: string[] = [];
   const sandbox: ISandboxRunner = {
@@ -392,7 +392,7 @@ async function testPipeline(): Promise<void> {
   });
   const human: { approved: boolean }[] = [];
   const pipeline = (over: Partial<ConstructorParameters<typeof ImprovementPipeline>[0]> = {}) => new ImprovementPipeline({
-    projectRoot: root, guarded: guard, autoPaths: ['agents/', 'prompts/'], pipelineKey: generateEd25519KeyPair(),
+    projectRoot: root, guarded: guard, autoPaths: ['agents/', 'prompts/'], pipelineKey: generateSigningKeyPair(),
     sandbox: { runner: sandbox, testArgv: ['npm', 'test'] }, consensus: consensus(), ...over,
   });
   const proposal = (files: ImprovementProposal['files'], id = `p${randomBytes(3).toString('hex')}`): ImprovementProposal => ({ id, agentId: 'agent-1', description: 'improve', files });
@@ -519,7 +519,7 @@ async function testSelfHealing(): Promise<void> {
 
 async function testBudget(): Promise<void> {
   section('Budget balancer (I3: spend inside operator ceilings)');
-  const operator = generateEd25519KeyPair();
+  const operator = generateSigningKeyPair();
   const policy = (over: Partial<BudgetPolicy> = {}): BudgetPolicy => ({
     v: 'nai-budget-v1', policyId: `b-${Date.now()}`, issuedAt: Date.now(), ceilingUsd: 100, ceilingTokens: 1_000_000,
     sources: [
@@ -531,7 +531,7 @@ async function testBudget(): Promise<void> {
   });
   throwsSync(() => validateBudgetPolicy(policy({ throttle: { reducedBelow: 0.1, minimalBelow: 0.5 } })), 'inconsistent throttle rejected');
   throwsSync(() => validateBudgetPolicy(policy({ sources: [{ id: 'a', kind: 'model-provider' }, { id: 'a', kind: 'compute' }] })), 'duplicate source rejected');
-  throwsSync(() => new BudgetBalancer({ operatorPublicKey: operator.publicKey, policy: signBudgetPolicy(policy(), generateEd25519KeyPair()) }), 'policy from another key rejected');
+  throwsSync(() => new BudgetBalancer({ operatorPublicKey: operator.publicKey, policy: signBudgetPolicy(policy(), generateSigningKeyPair()) }), 'policy from another key rejected');
   const signed = signBudgetPolicy(policy(), operator);
   throwsSync(() => new BudgetBalancer({ operatorPublicKey: operator.publicKey, policy: { ...signed, policy: { ...signed.policy, ceilingUsd: 1e9 } } }), 'tampered ceiling rejected');
 
@@ -561,7 +561,7 @@ async function testBudget(): Promise<void> {
   assert(b2.ceilingUsd === 50, 'agents may lower the ceiling');
   throwsSync(() => b2.lowerCeiling({ usd: 80 }), 'agents cannot raise the ceiling back');
   throwsSync(() => b2.installPolicy(signBudgetPolicy(policy({ issuedAt: 500 }), operator)), 'older budget policy cannot be replayed');
-  throwsSync(() => b2.installPolicy(signBudgetPolicy(policy({ issuedAt: 2_000, ceilingUsd: 500 }), generateEd25519KeyPair())), 'raise signed by another key rejected');
+  throwsSync(() => b2.installPolicy(signBudgetPolicy(policy({ issuedAt: 2_000, ceilingUsd: 500 }), generateSigningKeyPair())), 'raise signed by another key rejected');
   b2.installPolicy(signBudgetPolicy(policy({ issuedAt: 2_000, ceilingUsd: 500 }), operator));
   assert(b2.ceilingUsd === 500, 'only a newer operator-signed policy raises the ceiling');
 

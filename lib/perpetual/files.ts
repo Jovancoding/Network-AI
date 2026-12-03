@@ -10,8 +10,8 @@
 
 import * as fs from 'fs';
 import * as path from 'path';
-import { createPrivateKey, createPublicKey, type KeyObject } from 'crypto';
-import { generateEd25519KeyPair, keyIdOf, type Ed25519KeyPair } from './signing';
+import { exportPrivateKeyPem, exportPublicKeyPem, parsePrivateKeyPem, parsePublicKeyPem, publicKeyOf, type PublicKeyLike } from '../pq-crypto';
+import { generateSigningKeyPair, keyIdOf, type SigningKeyPair } from './signing';
 import type { ControlRole } from './types';
 import type { EgressRoute } from './egress-proxy';
 import type { AuthoritySecrets } from './lease-authority';
@@ -28,8 +28,9 @@ export interface WrittenKeyPair {
 }
 
 /**
- * Generate an Ed25519 key pair and write `<name>.key` (PKCS#8 PEM, 0600) and
- * `<name>.pub` (SPKI PEM). Fails if either file already exists.
+ * Generate a hybrid Ed25519 + ML-DSA-65 key pair and write `<name>.key`
+ * (PKCS#8 PEM + ML-DSA-65 seed block, 0600) and `<name>.pub` (SPKI PEM +
+ * ML-DSA-65 public key block). Fails if either file already exists.
  */
 export function writeKeyPair(dir: string, name: string): WrittenKeyPair {
   if (!KEY_NAME.test(name)) throw new TypeError('key name must be 1-64 characters of A-Z, a-z, 0-9, _ or -');
@@ -54,10 +55,10 @@ export function writeKeyPair(dir: string, name: string): WrittenKeyPair {
     if ((err as NodeJS.ErrnoException).code === 'EEXIST') throw new Error(`refusing to overwrite existing key files for "${name}" in ${root}`);
     throw err;
   }
-  const pair = generateEd25519KeyPair();
+  const pair = generateSigningKeyPair();
   try {
-    fs.writeFileSync(privFd, pair.privateKey.export({ type: 'pkcs8', format: 'pem' }));
-    fs.writeFileSync(pubFd, pair.publicKey.export({ type: 'spki', format: 'pem' }));
+    fs.writeFileSync(privFd, exportPrivateKeyPem(pair.privateKey));
+    fs.writeFileSync(pubFd, exportPublicKeyPem(pair.publicKey));
   } finally {
     fs.closeSync(privFd);
     fs.closeSync(pubFd);
@@ -76,18 +77,15 @@ function readBounded(file: string): string {
   }
 }
 
-/** Read an Ed25519 public key (SPKI PEM). */
-export function readPublicKey(file: string): KeyObject {
-  const key = createPublicKey(readBounded(file));
-  if (key.asymmetricKeyType !== 'ed25519') throw new TypeError(`${file} is not an Ed25519 public key`);
-  return key;
+/** Read a public key file (hybrid PEM, or Ed25519 SPKI PEM while legacy keys are allowed). */
+export function readPublicKey(file: string): PublicKeyLike {
+  return parsePublicKeyPem(readBounded(file), file);
 }
 
-/** Read an Ed25519 private key (PKCS#8 PEM) and derive its public half. */
-export function readKeyPair(file: string): Ed25519KeyPair {
-  const privateKey = createPrivateKey(readBounded(file));
-  if (privateKey.asymmetricKeyType !== 'ed25519') throw new TypeError(`${file} is not an Ed25519 private key`);
-  const publicKey = createPublicKey(privateKey);
+/** Read a private key file (hybrid, or Ed25519 while legacy keys are allowed) and derive its public half. */
+export function readKeyPair(file: string): SigningKeyPair {
+  const privateKey = parsePrivateKeyPem(readBounded(file), file);
+  const publicKey = publicKeyOf(privateKey);
   return { privateKey, publicKey, keyId: keyIdOf(publicKey) };
 }
 

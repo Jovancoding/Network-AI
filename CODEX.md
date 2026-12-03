@@ -4,14 +4,14 @@ This file is read automatically by OpenAI Codex CLI when working in this reposit
 
 ## Project Overview
 
-Network-AI is a TypeScript/Node.js multi-agent orchestrator — shared state, guardrails, budgets, and cross-framework coordination. Version 6.0.1.
+Network-AI is a TypeScript/Node.js multi-agent orchestrator — shared state, guardrails, budgets, and cross-framework coordination. Version 7.0.0.
 
 ## Build & Test Commands
 
 ```bash
 npm install                   # Install dependencies
 npm run typecheck              # Type-check (zero errors expected)
-npm run test:all              # Run all 4,588 tests across 47 suites
+npm run test:all              # Run all 4,654 tests across 48 suites
 npm test                      # Core orchestrator tests only
 npm run test:security         # Security module tests
 npm run test:adapters         # All 32 adapter tests
@@ -39,11 +39,12 @@ All tests must pass before any commit. No test should be skipped or marked `.onl
 - `lib/strategy-agent.ts` — StrategyAgent: meta-orchestrator with AgentPool, WorkloadPartitioner, adaptive scaling
 - `lib/goal-decomposer.ts` — GoalDecomposer, TeamRunner, runTeam: LLM-powered goal → task DAG → parallel execution
 - `lib/env-manager.ts` — EnvironmentManager: promotion chain dev→st→sit→qa→preprod→prod, backup/restore, env diff, NETWORK_AI_ENV routing
+- `lib/pq-crypto.ts` ? post-quantum signatures: hybrid Ed25519 + ML-DSA-65 (FIPS 204) keys, sign/verify (both halves must verify), strict PEM, legacy Ed25519 refused unless `NETWORK_AI_PQ_LEGACY=allow`
 - `lib/perpetual/` — Perpetual Runtime (opt-in): operator-signed leases + dead-man switch, egress proxy, guarded paths, sandbox runner, sentry swarm, self-improvement pipeline, verified snapshots, budget balancer (`network-ai perpetual` CLI)
 - `adapters/` — 32 framework adapters (LangChain, AutoGen, CrewAI, MCP, Codex, Gemini, OpenAI Responses, Claude Agent SDK, MiniMax, NemoClaw, APS, Hermes, Orchestrator, etc.)
-- `bin/cli.ts` — CLI entry point (`npx -y network-ai@6.0.1`)
+- `bin/cli.ts` — CLI entry point (`npx -y network-ai@7.0.0`)
 - `bin/mcp-server.ts` — MCP server (SSE + stdio transport)
-- `bin/console.ts` — Interactive console with pipe mode (`npx -y -p network-ai@6.0.1 network-ai-console`)
+- `bin/console.ts` — Interactive console with pipe mode (`npx -y -p network-ai@7.0.0 network-ai-console`)
 - `scripts/` — Python helper scripts (blackboard, permissions, token management)
 - `types/` — TypeScript declaration files
 - `data/` — Runtime data (gitignored): audit log, pending changes
@@ -67,7 +68,7 @@ All tests must pass before any commit. No test should be skipped or marked `.onl
 ## Security Requirements
 
 - AES-256-GCM encryption for data at rest
-- HMAC-SHA256 / Ed25519 signed tokens with TTL
+- HMAC-SHA256 / hybrid post-quantum (Ed25519 + ML-DSA-65) signed tokens with TTL
 - No hardcoded secrets, keys, or credentials anywhere
 - Path traversal and injection protections on all file operations
 - Rate limiting on all public-facing endpoints

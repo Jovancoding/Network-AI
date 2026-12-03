@@ -2,7 +2,7 @@
 
 ## Project Overview
 
-Network-AI is a TypeScript/Node.js multi-agent orchestrator — shared state, guardrails, budgets, and cross-framework coordination (v6.0.1). 4,588 tests across 47 suites.
+Network-AI is a TypeScript/Node.js multi-agent orchestrator — shared state, guardrails, budgets, and cross-framework coordination (v7.0.0). 4,654 tests across 48 suites.
 
 ## Architecture
 
@@ -47,6 +47,7 @@ Network-AI is a TypeScript/Node.js multi-agent orchestrator — shared state, gu
 - `lib/context-composer.ts` — ContextComposer: token-budgeted, relevance-ranked context assembly; estimateTokens()
 - `lib/mcp-tools-context.ts` — ContextMcpTools: `context_pack` + `blackboard_search` MCP tools
 - `lib/asi/` — ASI Strict Mode (opt-in `ASI_STRICT_MODE=audit|enforce`): ProofGate, ConsensusEngine, auditor receipts, HaltCoordinator kill switch, trust-tiered context, cognitive caps, canaries
+- `lib/pq-crypto.ts` ? post-quantum signatures: hybrid Ed25519 + ML-DSA-65 (FIPS 204) keys, sign/verify (both halves must verify), strict PEM, legacy Ed25519 refused unless `NETWORK_AI_PQ_LEGACY=allow`
 - `lib/perpetual/` — Perpetual Runtime (opt-in): LeaseAuthority + LeaseGuard (operator-signed leases, dead-man switch), EgressProxy, GuardedPaths, ContainerSandboxRunner, Sentry swarm (quorum), ImprovementPipeline, StateSnapshotter/SelfHealer, BudgetBalancer; CLI `network-ai perpetual`. Invariants: external stop works without agent cooperation; agents never modify their limits; spend stays inside signed ceilings
 - `adapters/` — 32 framework adapters (LangChain, AutoGen, CrewAI, MCP, Codex, Gemini, OpenAI Responses, Claude Agent SDK, MiniMax, NemoClaw, APS, Hermes, Orchestrator, etc.)
 
@@ -54,7 +55,7 @@ Network-AI is a TypeScript/Node.js multi-agent orchestrator — shared state, gu
 
 ```bash
 npm run typecheck              # Type-check (zero errors expected)
-npm run test:all              # All 4,588 tests across 47 suites
+npm run test:all              # All 4,654 tests across 48 suites
 npm test                      # Core orchestrator tests
 npm run test:adapters         # All 32 adapters
 ```
@@ -64,7 +65,7 @@ All tests must pass before any commit. No test should be skipped or marked `.onl
 ## Security
 
 - AES-256-GCM encryption at rest
-- HMAC-SHA256 / Ed25519 signed tokens with TTL
+- HMAC-SHA256 / hybrid post-quantum (Ed25519 + ML-DSA-65) signed tokens with TTL
 - No hardcoded secrets, keys, or credentials
 - Path traversal and injection protections on all file operations
 - Rate limiting on public-facing endpoints

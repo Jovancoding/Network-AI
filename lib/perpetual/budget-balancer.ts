@@ -12,8 +12,9 @@
  * @module BudgetBalancer
  */
 
-import type { KeyObject } from 'crypto';
-import { ensureEd25519, keyIdOf, signWith, verifyCanonical, type SigningKey } from './signing';
+import { ensureKey, keyIdOf, signWith, verifyCanonical, type SigningKey } from './signing';
+import { type SignatureAlg, isSignatureAlg } from '../pq-crypto';
+import type { PublicKeyLike } from '../pq-crypto';
 
 /** An operator-approved place to spend. */
 export interface FundingSource {
@@ -40,7 +41,7 @@ export interface BudgetPolicy {
 /** A {@link BudgetPolicy} signed by the operator key. */
 export interface SignedBudgetPolicy {
   policy: BudgetPolicy;
-  alg: 'ed25519';
+  alg: SignatureAlg;
   keyId: string;
   signature: string;
 }
@@ -84,21 +85,21 @@ export function validateBudgetPolicy(p: BudgetPolicy): void {
 /** Sign a budget policy with the operator key (or an operator `Signer`). */
 export function signBudgetPolicy(policy: BudgetPolicy, operator: SigningKey): SignedBudgetPolicy {
   validateBudgetPolicy(policy);
-  const { keyId, signature } = signWith(policy, operator, 'operator');
-  return { policy, alg: 'ed25519', keyId, signature };
+  const { alg, keyId, signature } = signWith(policy, operator, 'operator');
+  return { policy, alg, keyId, signature };
 }
 
-function verifyBudgetPolicy(signed: SignedBudgetPolicy, operatorPublicKey: KeyObject): string | null {
-  if (!signed || signed.alg !== 'ed25519') return 'budget policy is not Ed25519-signed';
+function verifyBudgetPolicy(signed: SignedBudgetPolicy, operatorPublicKey: PublicKeyLike): string | null {
+  if (!signed || !isSignatureAlg(signed.alg)) return 'budget policy is not signed with a supported algorithm';
   if (signed.keyId !== keyIdOf(operatorPublicKey)) return 'budget policy signed by an unknown key';
-  if (!verifyCanonical(signed.policy, signed.signature, operatorPublicKey)) return 'budget policy signature invalid';
+  if (!verifyCanonical(signed.policy, signed.signature, operatorPublicKey, signed.alg)) return 'budget policy signature invalid';
   try { validateBudgetPolicy(signed.policy); } catch (err) { return err instanceof Error ? err.message : 'budget policy invalid'; }
   return null;
 }
 
 /** Options for {@link BudgetBalancer}. */
 export interface BudgetBalancerOptions {
-  operatorPublicKey: KeyObject;
+  operatorPublicKey: PublicKeyLike;
   policy: SignedBudgetPolicy;
   /** External meters (e.g. `ModelBudget.getTotalUsd`, `FederatedBudget.getTotalSpent`); the higher reading wins */
   track?: { usd?: () => number; tokens?: () => number };
@@ -116,7 +117,7 @@ export class BudgetBalancer {
   private readonly now: () => number;
 
   constructor(private readonly options: BudgetBalancerOptions) {
-    ensureEd25519(options.operatorPublicKey, 'public', 'operatorPublicKey');
+    ensureKey(options.operatorPublicKey, 'public', 'operatorPublicKey');
     const reason = verifyBudgetPolicy(options.policy, options.operatorPublicKey);
     if (reason) throw new TypeError(`BudgetBalancer: ${reason}`);
     this.signed = options.policy;

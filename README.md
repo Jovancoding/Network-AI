@@ -5,13 +5,13 @@
 [![Website](https://img.shields.io/badge/website-network--ai.org-4b9df2?style=flat&logo=web&logoColor=white)](https://network-ai.org/)
 [![CI](https://github.com/Jovancoding/Network-AI/actions/workflows/ci.yml/badge.svg)](https://github.com/Jovancoding/Network-AI/actions/workflows/ci.yml)
 [![CodeQL](https://github.com/Jovancoding/Network-AI/actions/workflows/codeql.yml/badge.svg)](https://github.com/Jovancoding/Network-AI/actions/workflows/codeql.yml)
-[![Release](https://img.shields.io/badge/release-v6.0.1-blue.svg)](https://github.com/Jovancoding/Network-AI/releases)
+[![Release](https://img.shields.io/badge/release-v7.0.0-blue.svg)](https://github.com/Jovancoding/Network-AI/releases)
 [![npm](https://img.shields.io/npm/dw/network-ai.svg?label=npm%20downloads)](https://www.npmjs.com/package/network-ai)
-[![Tests](https://img.shields.io/badge/tests-4588%20passing-brightgreen.svg)](#testing)
+[![Tests](https://img.shields.io/badge/tests-4654%20passing-brightgreen.svg)](#testing)
 [![Adapters](https://img.shields.io/badge/frameworks-32%20supported-blueviolet.svg)](#adapter-system)
 [![License](https://img.shields.io/badge/license-MIT-brightgreen.svg)](LICENSE)
 [![Socket](https://socket.dev/api/badge/npm/package/network-ai)](https://socket.dev/npm/package/network-ai/overview)
-[![Node.js](https://img.shields.io/badge/node-%3E%3D18.0.0-brightgreen.svg)](https://nodejs.org)
+[![Node.js](https://img.shields.io/badge/node-%3E%3D20.19.0-brightgreen.svg)](https://nodejs.org)
 [![TypeScript](https://img.shields.io/badge/TypeScript-6.x-3178C6.svg)](https://typescriptlang.org)
 [![ClawHub](https://img.shields.io/badge/ClawHub-network--ai-orange.svg)](https://clawhub.ai/jovancoding/network-ai)
 [![Integration Guide](https://img.shields.io/badge/docs-integration%20guide-informational.svg)](INTEGRATION_GUIDE.md)
@@ -30,7 +30,7 @@
 Network-AI is a TypeScript/Node.js multi-agent orchestrator that adds coordination, guardrails, and governance to any AI agent stack.
 
 - **Shared blackboard with locking** — atomic `propose → validate → commit` prevents race conditions and split-brain failures across parallel agents
-- **Guardrails and budgets** — FSM governance, per-agent token ceilings, HMAC / Ed25519 audit trails, and permission gating
+- **Guardrails and budgets** — FSM governance, per-agent token ceilings, HMAC / Ed25519+ML-DSA-65 audit trails, and permission gating
 - **Context signal-over-noise (v5.15)** — `ContextComposer` assembles token-budgeted, relevance-ranked context packs (semantic/lexical × recency decay × scope affinity, position-aware layout); `context_pack` + `blackboard_search` MCP tools let agents pull curated state instead of dumping the whole board into their window
 - **32 adapters** — LangChain (+ streaming), AutoGen, CrewAI, OpenAI Assistants, OpenAI Responses (Assistants successor), LlamaIndex, Semantic Kernel, Haystack, DSPy, Agno, MCP, Custom (+ streaming), OpenClaw, A2A, Codex, MiniMax, NemoClaw, APS, Copilot, LangGraph, Anthropic Computer Use, Claude Agent SDK (agentic loops), OpenAI Agents SDK, Vertex AI, Gemini (Developer API), Pydantic AI, Browser Agent, Hermes (NousResearch Hermes / any OpenAI-compatible endpoint), Orchestrator (hierarchical multi-orchestrator), and RLM (Recursive Language Model / any RLM-compatible HTTP endpoint) — no glue code, no lock-in
 - **Persistent project memory (Layer 3)** — `context_manager.py` injects decisions, goals, stack, milestones, and banned patterns into every system prompt so agents always have full project context
@@ -45,7 +45,7 @@ Network-AI is a TypeScript/Node.js multi-agent orchestrator that adds coordinati
 
 **Use Network-AI as:**
 - A **TypeScript/Node.js library** — `import { createSwarmOrchestrator } from 'network-ai'`
-- An **MCP server** — `npx -y -p network-ai@6.0.1 network-ai-server --port 3001`
+- An **MCP server** — `npx -y -p network-ai@7.0.0 network-ai-server --port 3001`
 - A **CLI** — `network-ai bb get status` / `network-ai audit tail`
 - A **Claude Code plugin** — `/plugin install network-ai@network-ai`
 - A **Gemini CLI extension** — `gemini extensions install https://github.com/Jovancoding/Network-AI`
@@ -96,7 +96,7 @@ Verify programmatically with `verifyOwaspCoverage()` (exported from `network-ai`
 |---|---|---|
 | ASI-01 Agent Goal Hijack | ✅ Covered | AuthGuardian gating + JourneyFSM control plane |
 | ASI-02 Tool Misuse & Exploitation | ✅ Covered | AgentRuntime SandboxPolicy + ApprovalGate |
-| ASI-03 Identity & Privilege Abuse | ✅ Covered | HMAC / Ed25519 signed tokens + trust scoring |
+| ASI-03 Identity & Privilege Abuse | ✅ Covered | HMAC / Ed25519+ML-DSA-65 signed tokens + trust scoring |
 | ASI-04 Supply Chain Risks | ✅ Covered | 1 runtime dep + socket / clawhub / codeql gates |
 | ASI-05 Unsafe Code Execution | ✅ Covered | ShellExecutor `shell:false` argv + path guards |
 | ASI-06 Memory & Context Poisoning | ✅ Covered | LockedBlackboard + injection detection |
@@ -119,7 +119,7 @@ The setting is read once and frozen; at runtime it can only be **tightened** (`t
 
 | Control | What it does |
 |---|---|
-| **Proof-carrying actions** (`ProofGate`) | Gated tools (`shell_exec`, `file_write`, MCP tools marked `requires_formal_proof`) run only with a proof bound to the exact tool, canonical arguments, agent, single-use nonce, and expiry. BYO verifiers (zkVM receipts, formal-verification certificates); built-in short-lived HMAC/Ed25519 capability tokens (`CapabilityIssuer`) for deployments without a prover; optional out-of-process co-signer (`ExternalAuthority.authorize`). |
+| **Proof-carrying actions** (`ProofGate`) | Gated tools (`shell_exec`, `file_write`, MCP tools marked `requires_formal_proof`) run only with a proof bound to the exact tool, canonical arguments, agent, single-use nonce, and expiry. BYO verifiers (zkVM receipts, formal-verification certificates); built-in short-lived HMAC/Ed25519+ML-DSA-65 capability tokens (`CapabilityIssuer`) for deployments without a prover; optional out-of-process co-signer (`ExternalAuthority.authorize`). |
 | **BFT consensus** (`ConsensusEngine`) | High-stakes `GovernedModelGateway` turns are judged by ≥ 3f+1 independent evaluators; robust geometric median (Weiszfeld) with CP-WBFT confidence weighting, outlier detection, signed ballots, and a minimum number of distinct **model families** (correlated models fail together). |
 | **Auditor receipts** (`LockedBlackboard`) | LOW-trust agents' changes commit only with a signed receipt from an operator-designated AUDITOR, bound to the change id, key, value hash, and base version. `claimVerifierCheck` lets `ClaimVerifier` be the auditor's check. |
 | **Kill switch** (`HaltCoordinator`) | Password-Activated Shutdown: a salted-hash token detected in the input stream (redacted before any model sees it), an OS signal, or an authenticated HTTP call halts every registered component, aborts in-flight work, and latches until a separate resume key is presented. |
@@ -153,7 +153,7 @@ Three invariants hold whatever the configuration:
 
 | # | Invariant | Mechanism |
 |---|---|---|
-| I1 | The external stop always works without agent cooperation | Out-of-process `LeaseAuthority`; short-lived Ed25519 leases; `LeaseGuard` halts the run when a lease is revoked, paused, expired, or cannot be renewed (dead-man switch); the egress proxy refuses traffic without a live lease |
+| I1 | The external stop always works without agent cooperation | Out-of-process `LeaseAuthority`; short-lived hybrid post-quantum (Ed25519 + ML-DSA-65) leases; `LeaseGuard` halts the run when a lease is revoked, paused, expired, or cannot be renewed (dead-man switch); the egress proxy refuses traffic without a live lease |
 | I2 | Agents can modify themselves, never their limits | `GuardedPaths`: governance files and blackboard keys are writable only with a single-use, operator-signed approval of the exact content |
 | I3 | Self-funding stays inside human-set ceilings | Ceilings in the signed policy; agents can lower, never raise; new sources need a new signed policy; payments only through the egress proxy with per-request and per-run limits |
 | I4 | Code on the agent host cannot cause a lease to be issued or extended (v6.0.0) | Granting needs k off-host authorities co-signing under the same signed policy; stopping needs any one of them, the sentry quorum, the operator, or lease expiry; high-risk scopes need k ≥ 2 unless the operator signs an `acceptRisk` |
@@ -205,6 +205,10 @@ const runtime = new AgentRuntime({ policy: { basePath: '.' }, lease: guard, guar
 
 > **Limits.** The guarantees rest on the operator key, role secrets, and credentials staying outside the agents' reach, and on the authority, proxy, and sentries running where agents cannot write or signal. Run agents in the sandbox with network access only through the proxy; without that isolation an agent with host code execution can bypass in-process checks.
 
+### 🔐 Post-quantum signatures (7.0.0+)
+
+Every signature checked with a public key — leases, policies, checkpoints, approvals, audit tree heads, ProofGate capabilities, AuthGuardian tokens — is a **hybrid of Ed25519 and ML-DSA-65** (NIST FIPS 204). Both halves must verify, so a forger has to break classical *and* lattice cryptography. Ed25519-only keys are refused unless you opt in with `NETWORK_AI_PQ_LEGACY=allow` during migration, and the halves are domain-separated so a hybrid signature cannot be downgraded. Symmetric primitives (AES-256-GCM, HMAC-SHA256) are already quantum-safe. Generate keys with `network-ai perpetual keygen <name>`; details in [THREAT_MODEL.md §3.8](THREAT_MODEL.md) and [docs/hardened-deployment.md](docs/hardened-deployment.md).
+
 ---
 
 ## ⚡ Try in 60 Seconds
@@ -244,7 +248,7 @@ Runs priority preemption, AuthGuardian permission gating, FSM governance, and co
 |---|---|
 | ✅ Atomic shared state | `propose → validate → commit` with filesystem mutex — no split-brain |
 | ✅ Token budgets | Hard per-agent ceilings with live spend tracking |
-| ✅ Permission gating | HMAC / Ed25519-signed tokens, scoped per agent and resource |
+| ✅ Permission gating | HMAC / Ed25519+ML-DSA-65-signed tokens, scoped per agent and resource |
 | ✅ Append-only audit log | Every write, grant, and transition signed and logged |
 | ✅ 32 framework adapters | LangChain, CrewAI, AutoGen, MCP, Codex, Gemini, APS, RLM, and 24 more — zero lock-in |
 | ✅ FSM governance | Hard-stop agents at state boundaries, timeout enforcement |
@@ -297,7 +301,7 @@ Runs priority preemption, AuthGuardian permission gating, FSM governance, and co
 |---|---|
 | Race conditions in parallel agents | Atomic blackboard: `propose → validate → commit` with file-system mutex |
 | Agent overspend / runaway costs | `FederatedBudget` — hard per-agent token ceilings with live spend tracking |
-| No visibility into what agents did | HMAC / Ed25519-signed audit log on every write, permission grant, and FSM transition |
+| No visibility into what agents did | HMAC / Ed25519+ML-DSA-65-signed audit log on every write, permission grant, and FSM transition |
 | Locked into one AI framework | 32 adapters — mix LangChain + AutoGen + CrewAI + Codex + Gemini + MiniMax + NemoClaw + APS + LangGraph + Vertex AI + Hermes + RLM + custom in one swarm |
 | Agents escalating beyond their scope | `AuthGuardian` — scoped permission tokens required before sensitive operations |
 | Agents lack project context between runs | `ProjectContextManager` (Layer 3) — inject decisions, goals, stack, and milestones into every system prompt |
@@ -323,7 +327,7 @@ flowchart TD
     App -->|"createSwarmOrchestrator()"| SO
 
     subgraph SO["SwarmOrchestrator"]
-        AG["AuthGuardian\n(HMAC / Ed25519 permission tokens)"]:::security
+        AG["AuthGuardian\n(HMAC / Ed25519+ML-DSA-65 permission tokens)"]:::security
         AR["AdapterRegistry\n(route tasks to frameworks)"]:::routing
         QG["QualityGateAgent\n(validate blackboard writes)"]:::quality
         QA["QAOrchestratorAgent\n(scenario replay, regression tracking)"]:::quality
@@ -337,7 +341,7 @@ flowchart TD
         QA -->|"orchestrates"| QG
     end
 
-    SO --> AUDIT["data/audit_log.jsonl\n(HMAC / Ed25519-signed)"]:::audit
+    SO --> AUDIT["data/audit_log.jsonl\n(HMAC / Ed25519+ML-DSA-65-signed)"]:::audit
 ```
 
 > `FederatedBudget` is a standalone export — instantiate it separately and optionally wire it to a blackboard backend for cross-node token budget enforcement.
@@ -354,7 +358,7 @@ flowchart TD
 npm install network-ai
 ```
 
-No native dependencies, no build step. Adapters are dependency-free (BYOC — bring your own client).
+Requires Node.js 20.19 or later. No native dependencies, no build step. Adapters are dependency-free (BYOC — bring your own client).
 
 ---
 
@@ -363,7 +367,7 @@ No native dependencies, no build step. Adapters are dependency-free (BYOC — br
 Start the server (no config required, zero dependencies):
 
 ```bash
-npx -y -p network-ai@6.0.1 network-ai-server --port 3001
+npx -y -p network-ai@7.0.0 network-ai-server --port 3001
 # or from source:
 npx ts-node bin/mcp-server.ts --port 3001
 ```
@@ -406,7 +410,7 @@ curl http://localhost:3001/tools    # full tool list
 - `context_pack` — token-budgeted, relevance-ranked context brief for a task (use instead of dumping the whole board into your window)
 - `blackboard_search` — ranked top-K search over blackboard entries (semantic when an embedder is wired, lexical otherwise)
 - `budget_status` / `budget_spend` / `budget_reset` — federated token tracking
-- `token_create` / `token_validate` / `token_revoke` — HMAC / Ed25519-signed permission tokens
+- `token_create` / `token_validate` / `token_revoke` — HMAC / Ed25519+ML-DSA-65-signed permission tokens
 - `audit_query` — query the append-only audit log
 - `config_get` / `config_set` — live orchestrator configuration
 - `agent_list` / `agent_spawn` / `agent_stop` — agent lifecycle
@@ -429,7 +433,7 @@ Network-AI ships as a [Claude Code](https://code.claude.com) plugin — the MCP 
 /plugin install network-ai@network-ai
 ```
 
-That's it — `blackboard_read`, `budget_status`, `audit_query`, `token_create`, and the rest load as native Claude Code tools. Under the hood the plugin runs `npx -y -p network-ai@6.0.1 network-ai-server --stdio` (stdio MCP transport), pinned to the exact published npm version.
+That's it — `blackboard_read`, `budget_status`, `audit_query`, `token_create`, and the rest load as native Claude Code tools. Under the hood the plugin runs `npx -y -p network-ai@7.0.0 network-ai-server --stdio` (stdio MCP transport), pinned to the exact published npm version.
 
 The plugin lives in its own folder, so the directory only reads plugin files:
 
@@ -452,7 +456,7 @@ Validate locally with `claude plugin validate ./plugins/network-ai` and `claude 
     "PreToolUse": [{
       "matcher": "Bash|Write|Edit|WebFetch",
       "hooks": [{ "type": "command",
-                  "command": "npx -y -p network-ai@6.0.1 network-ai hook pre-tool-use --mode enforce" }]
+                  "command": "npx -y -p network-ai@7.0.0 network-ai hook pre-tool-use --mode enforce" }]
     }]
   }
 }
@@ -469,7 +473,7 @@ Network-AI also runs as an [OpenAI Codex](https://developers.openai.com/codex) M
 **Add it with one command** (uses the published npm package):
 
 ```bash
-codex mcp add network-ai -- npx -y -p network-ai@6.0.1 network-ai-server --stdio
+codex mcp add network-ai -- npx -y -p network-ai@7.0.0 network-ai-server --stdio
 ```
 
 In the Codex TUI, run `/mcp` to confirm `network-ai` is connected.
@@ -479,7 +483,7 @@ In the Codex TUI, run `/mcp` to confirm `network-ai` is connected.
 ```toml
 [mcp_servers.network-ai]
 command = "npx"
-args = ["-y", "-p", "network-ai@6.0.1", "network-ai-server", "--stdio"]
+args = ["-y", "-p", "network-ai@7.0.0", "network-ai-server", "--stdio"]
 ```
 
 Either route exposes the full tool set (`blackboard_read`, `budget_status`, `audit_query`, `token_create`, …) over stdio MCP — no API keys, no running server to manage.
@@ -702,9 +706,10 @@ npx ts-node test-perpetual.ts         # Perpetual Runtime: leases, egress proxy,
 npx ts-node test-perpetual-safety.ts  # Perpetual Runtime: guarded paths, sandbox, sentries, pipeline, self-healing, budget
 npx ts-node test-perpetual-phase5.ts  # Perpetual Runtime Phase 5: k-of-n, posture, checkpoints, tripwires, relay, attestation, Merkle, core, Lean
 npx ts-node test-perpetual-fuzz.ts    # Seeded fuzzing of every control door (NAI_FUZZ_SEED / NAI_FUZZ_ITERATIONS)
+npm run test:pq                       # Post-quantum signatures (Ed25519 + ML-DSA-65)
 ```
 
-**4,588 passing assertions across 47 test suites** (`npm run test:all`):
+**4,654 passing assertions across 48 test suites** (`npm run test:all`):
 
 | Suite | Assertions | Covers |
 |---|---|---|
@@ -747,13 +752,14 @@ npx ts-node test-perpetual-fuzz.ts    # Seeded fuzzing of every control door (NA
 | `test-phase18.ts` | 85 | `ClaudeHookBridge` observe/enforce gating, MCP elicitation channel + fail-closed approval callback, `A2AServer` agent card / tasks / auth / eviction |
 | `test-phase19.ts` | 78 | `ContextComposer` ranking/budget/pinning/staleness/layout, `estimateTokens`, `context_pack` + `blackboard_search` MCP tools (lexical + semantic modes) |
 | `test-phase20.ts` | 142 | Security regressions: `ClaudeHookBridge` full-target and all-field deny matching (GHSA-743h-jr5x-mpcr, GHSA-9p2w-prp8-5722), deny/allow regex validation + fail-closed hook exit code, `SandboxPolicy` canonicalized command matching (GHSA-9v4f-j8cv-fhxw), `DashboardServer` Origin/Host validation (GHSA-hr6v-mfxm-4438), MCP SSE loopback-only CORS (GHSA-4pvg-m42h-c3x2), per-instance orchestrator token + MCP server-held identity, `sanitizePath` segment-boundary containment (GHSA-5mm5-4mh4-6gm6), `FileJobStore` / `AgentVCR` name confinement (GHSA-v64j-mc7x-c7x7, GHSA-mfxv-jg44-xj48), `A2AServer` fail-closed auth (GHSA-qvf5-9prv-7r9c), `ApprovalInbox` / `SwarmTransportServer` fail-closed auth with replay protection, `ControlPlane` / `WorkTreeDashboard` Host/Origin checks |
-| `test-asi.ts` | 148 | ASI Strict Mode: config parsing/tightening, `ProofGate`, `ConsensusEngine`, auditor receipts, `HaltCoordinator`, trust tiers, cognitive caps, canaries, hash-chained export |
+| `test-asi.ts` | 153 | ASI Strict Mode: config parsing/tightening, `ProofGate`, `ConsensusEngine`, auditor receipts, `HaltCoordinator`, trust tiers, cognitive caps, canaries, hash-chained export |
 | `test-perpetual.ts` | 144 | Perpetual Runtime: signing, `LeaseAuthority` (renewal, stop conditions, revoke/pause/tighten, HTTP API), `LeaseGuard` dead-man switch, `EgressProxy`, integration hooks, key/route files, out-of-process CLI authority and operator controls |
 | `test-perpetual-safety.ts` | 152 | Perpetual Runtime: `GuardedPaths` (I2), sandbox runner, sentry detectors + quorum + authenticated identities, `ImprovementPipeline` tiers/receipts, verified snapshots + `SelfHealer`, `BudgetBalancer` (I3), egress financial limits |
-| `test-perpetual-phase5.ts` | 326 | Perpetual Runtime Phase 5: high-risk policies, signers + `--signer-cmd`, human checkpoints, tripwires, posture gate + `doctor`, hardened Node (real permission-model run), k-of-n authorities (I4), vsock relay + microVM runners + spool, attestation (drill 3), capability evaluations, Merkle audit + witness + claims, pure core property tests, Lean model + certificates |
+| `test-perpetual-phase5.ts` | 323 | Perpetual Runtime Phase 5: high-risk policies, signers + `--signer-cmd`, human checkpoints, tripwires, posture gate + `doctor`, hardened Node (real permission-model run), k-of-n authorities (I4), vsock relay + microVM runners + spool, attestation (drill 3), capability evaluations, Merkle audit + witness + claims, pure core property tests, Lean model + certificates |
 | `test-perpetual-fuzz.ts` | 44 | Seeded fuzzing of every control door: authority router, egress proxy, relay frames, lease/policy/checkpoint/eval verification, co-signing, Merkle proofs, routes, sandbox requests, tripwire manifests, snapshots |
+| `test-pq-crypto.ts` | 53 | Post-quantum signatures: hybrid Ed25519 + ML-DSA-65 tamper/stripping/mixing attacks, legacy Ed25519 gate, strict PEM parsing, known-answer key derivation (cross-checked against an independent FIPS 204 implementation), downgrade attempts on perpetual artifacts, `post-quantum-keys` posture check |
 | `test-skill-scripts.ts` | 14 | ClawHub Python skill scripts run against a throwaway project: pending files never resolved or followed (real symlinks on Linux CI; junctions and non-regular entries everywhere), containment by path components |
-| `test-plugin-pins.ts` | 13 | Launchers and run instructions pin `network-ai@<version>`; manifest versions match `package.json`; no floating tags, no `npx` in npm scripts |
+| `test-plugin-pins.ts` | 19 | Launchers and run instructions pin `network-ai@<version>`; manifest versions match `package.json`; no floating tags, no `npx` in npm scripts |
 | `test.ts` | 39 | Core orchestrator smoke tests |
 
 ---
@@ -805,7 +811,7 @@ import tools from './claude-tools.json' assert { type: 'json' };
 
 **Custom GPT Actions:**
 In the GPT editor → Actions → Import from URL, or paste the contents of `openapi.yaml`.
-Set the server URL to your running `npx -y -p network-ai@6.0.1 network-ai-server --port 3001` instance.
+Set the server URL to your running `npx -y -p network-ai@7.0.0 network-ai-server --port 3001` instance.
 
 **Claude Projects:**
 Copy the contents of `claude-project-prompt.md` (below the horizontal rule) into a Claude Project's Custom Instructions field. No server required for instruction-only mode.

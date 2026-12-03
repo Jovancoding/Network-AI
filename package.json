@@ -1,6 +1,6 @@
 {
   "name": "network-ai",
-  "version": "6.0.1",
+  "version": "7.0.0",
   "description": "AI agent orchestration framework for TypeScript/Node.js - 32 adapters (LangChain, AutoGen, CrewAI, OpenAI Assistants, OpenAI Responses, LlamaIndex, Semantic Kernel, Haystack, DSPy, Agno, MCP, OpenClaw, A2A, Codex, MiniMax, NemoClaw, APS, Copilot, LangGraph, Anthropic Computer Use, Claude Agent SDK, OpenAI Agents SDK, Vertex AI, Gemini, Pydantic AI, Browser Agent, Hermes, Orchestrator, RLM + streaming variants). Built-in CLI, security, swarm intelligence, real-time streaming, and agentic workflow patterns.",
   "homepage": "https://network-ai.org",
   "main": "dist/index.js",
@@ -55,6 +55,7 @@
     "test:codex": "ts-node test-codex.ts",
     "test:nemoclaw": "ts-node test-nemoclaw.ts",
     "test:cli": "ts-node test-cli.ts",
+    "test:pq": "ts-node test-pq-crypto.ts",
     "test:qa": "ts-node test-qa.ts",
     "test:phase7": "ts-node test-phase7.ts",
     "test:phase8": "ts-node test-phase8.ts",
@@ -124,7 +125,7 @@
     "url": "git+https://github.com/Jovancoding/Network-AI.git"
   },
   "engines": {
-    "node": ">=18.0.0",
+    "node": ">=20.19.0",
     "python": ">=3.9"
   },
   "devDependencies": {
@@ -147,6 +148,7 @@
     "LICENSE"
   ],
   "dependencies": {
+    "@noble/post-quantum": "0.7.1",
     "commander": "^13.1.0"
   }
 }

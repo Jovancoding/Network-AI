@@ -1,14 +1,34 @@
 /**
- * Perpetual Runtime — Ed25519 signing and validation for policies and leases.
+ * Perpetual Runtime — hybrid Ed25519 + ML-DSA-65 signing and validation for
+ * policies and leases. Ed25519-only keys are refused unless legacy keys are
+ * allowed (see `lib/pq-crypto.ts`).
  *
  * @module PerpetualSigning
  */
 
-import { createHash, createPublicKey, generateKeyPairSync, sign, verify, type KeyObject } from 'crypto';
+import { generateKeyPairSync, type KeyObject } from 'crypto';
 import { spawnSync } from 'child_process';
 import { canonicalHash, canonicalJson } from '../asi/canonical';
+import {
+  algOf,
+  ensureSigningKey,
+  generateHybridKeyPair,
+  isSignatureAlg,
+  keyIdOf as pqKeyIdOf,
+  parsePublicKeyPem,
+  publicKeyOf,
+  signBytes,
+  signatureBytes,
+  verifyBytes,
+  verifyHex,
+  type PrivateKeyLike,
+  type PublicKeyLike,
+  type SignatureAlg,
+} from '../pq-crypto';
 import { SELF_IMPROVE_TOOL } from './types';
 import type { AcceptedRisk, AttestationKind, LeaseClaims, LeaseScope, LeaseTier, RenewalPolicy, SignedLease, SignedPolicy } from './types';
+
+export type { PublicKeyLike, PrivateKeyLike, SignatureAlg } from '../pq-crypto';
 
 /** Thrown when a lease is missing, invalid, expired, revoked, or out of scope. */
 export class LeaseError extends Error {
@@ -18,42 +38,55 @@ export class LeaseError extends Error {
   }
 }
 
-/** An Ed25519 key pair. Keep `privateKey` outside every agent environment. */
-export interface Ed25519KeyPair {
-  publicKey: KeyObject;
-  privateKey: KeyObject;
+/** A signing key pair (hybrid by default). Keep `privateKey` outside every agent environment. */
+export interface SigningKeyPair {
+  publicKey: PublicKeyLike;
+  privateKey: PrivateKeyLike;
   keyId: string;
 }
 
-/** Generate an Ed25519 key pair with its key id. */
-export function generateEd25519KeyPair(): Ed25519KeyPair {
+/** @deprecated Use {@link SigningKeyPair}; key pairs are hybrid Ed25519 + ML-DSA-65 now. */
+export type Ed25519KeyPair = SigningKeyPair;
+
+/** Generate a hybrid Ed25519 + ML-DSA-65 key pair with its key id. */
+export function generateSigningKeyPair(): SigningKeyPair {
+  return generateHybridKeyPair();
+}
+
+/**
+ * Generate an Ed25519-only key pair.
+ * @deprecated Not quantum-safe; usable only while legacy keys are allowed
+ * (`NETWORK_AI_PQ_LEGACY=allow`). Use {@link generateSigningKeyPair}.
+ */
+export function generateEd25519KeyPair(): SigningKeyPair {
   const { publicKey, privateKey } = generateKeyPairSync('ed25519');
-  return { publicKey, privateKey, keyId: keyIdOf(publicKey) };
+  return { publicKey, privateKey, keyId: pqKeyIdOf(publicKey) };
 }
 
-/** Stable key id: first 16 hex chars of SHA-256 over the SPKI DER public key. */
-export function keyIdOf(key: KeyObject): string {
-  const pub = key.type === 'private' ? createPublicKey(key) : key;
-  return createHash('sha256').update(pub.export({ type: 'spki', format: 'der' })).digest('hex').slice(0, 16);
+/** Stable 16-hex key id of a public or private key (Ed25519 ids are unchanged from earlier releases). */
+export function keyIdOf(key: PublicKeyLike | PrivateKeyLike): string {
+  return pqKeyIdOf(key);
 }
 
-/** @internal */
-export function ensureEd25519(key: KeyObject, type: 'public' | 'private', label: string): void {
-  if (!key || key.asymmetricKeyType !== 'ed25519' || key.type !== type) {
-    throw new TypeError(`${label} must be an Ed25519 ${type} KeyObject`);
-  }
+/** @internal Throws unless `key` is a hybrid key (or an Ed25519 key while legacy is allowed). */
+export function ensureKey(key: unknown, type: 'public' | 'private', label: string): void {
+  ensureSigningKey(key, type, label);
 }
 
-/** @internal Hex Ed25519 signature over `canonicalJson(value)`. */
-export function signCanonical(value: unknown, privateKey: KeyObject): string {
-  return sign(null, Buffer.from(canonicalJson(value), 'utf8'), privateKey).toString('hex');
+/** @internal Hex signature over `canonicalJson(value)`. */
+export function signCanonical(value: unknown, privateKey: PrivateKeyLike): string {
+  return signBytes(Buffer.from(canonicalJson(value), 'utf8'), privateKey).toString('hex');
 }
 
-/** @internal */
-export function verifyCanonical(value: unknown, signature: string, publicKey: KeyObject): boolean {
-  if (typeof signature !== 'string' || !/^[0-9a-f]{128}$/i.test(signature)) return false;
+/**
+ * @internal Verify a hex signature over `canonicalJson(value)`. `alg` is the
+ * artifact's declared algorithm and is required: it must be a known algorithm
+ * and match the key's, so a missing or stripped `alg` never falls back to
+ * whatever the key would accept.
+ */
+export function verifyCanonical(value: unknown, signature: unknown, publicKey: PublicKeyLike, alg: unknown): boolean {
   try {
-    return verify(null, Buffer.from(canonicalJson(value), 'utf8'), publicKey, Buffer.from(signature, 'hex'));
+    return verifyHex(Buffer.from(canonicalJson(value), 'utf8'), signature, publicKey, alg);
   } catch {
     return false;
   }
@@ -62,44 +95,48 @@ export function verifyCanonical(value: unknown, signature: string, publicKey: Ke
 // ── Signers (Phase 5b.2) ──────────────────────────────────────────────────────
 
 /**
- * Anything that can produce Ed25519 signatures for a known public key.
- * Implement this over an HSM, YubiKey, TPM, or cloud KMS so the private key
- * never enters this process. `sign` is synchronous; wrap async devices with a
- * helper program and {@link CommandSigner}.
+ * Anything that can produce signatures for a known public key (hybrid
+ * Ed25519 + ML-DSA-65 by default). Implement this over an HSM, YubiKey, TPM,
+ * or cloud KMS so the private key never enters this process. `sign` is
+ * synchronous; wrap async devices with a helper program and {@link CommandSigner}.
  */
 export interface Signer {
   readonly keyId: string;
-  readonly publicKey: KeyObject;
-  /** Raw 64-byte Ed25519 signature over `data` */
+  readonly publicKey: PublicKeyLike;
+  /** Raw signature over `data` in the key's algorithm (hybrid: Ed25519 ‖ ML-DSA-65, see `lib/pq-crypto.ts`) */
   sign(data: Buffer): Buffer;
 }
 
 /** A key pair or a {@link Signer}; accepted by every `sign*` helper. */
-export type SigningKey = Pick<Ed25519KeyPair, 'privateKey'> | Signer;
+export type SigningKey = Pick<SigningKeyPair, 'privateKey'> | Signer;
 
-/** {@link Signer} over an in-memory Ed25519 private key. */
+/** {@link Signer} over an in-memory private key. */
 export class KeyObjectSigner implements Signer {
   readonly keyId: string;
-  readonly publicKey: KeyObject;
+  readonly publicKey: PublicKeyLike;
 
-  constructor(private readonly privateKey: KeyObject) {
-    ensureEd25519(privateKey, 'private', 'privateKey');
-    this.publicKey = createPublicKey(privateKey);
+  constructor(private readonly privateKey: PrivateKeyLike) {
+    ensureSigningKey(privateKey, 'private', 'privateKey');
+    this.publicKey = publicKeyOf(privateKey);
     this.keyId = keyIdOf(this.publicKey);
   }
 
   sign(data: Buffer): Buffer {
-    return sign(null, data, this.privateKey);
+    return signBytes(data, this.privateKey);
   }
 }
 
 /** Options for {@link CommandSigner}. */
 export interface CommandSignerOptions {
-  /** Program that reads the message on stdin and writes the signature (raw 64 bytes or 128 hex chars) on stdout */
+  /**
+   * Program that reads the message on stdin and writes the signature (raw
+   * bytes or hex) on stdout, in the public key's algorithm. For hybrid keys
+   * that is the 3373-byte Ed25519 ‖ ML-DSA-65 format of `lib/pq-crypto.ts`.
+   */
   command: string;
   args?: readonly string[];
   /** Public key the program signs for; every signature is verified against it */
-  publicKey: KeyObject;
+  publicKey: PublicKeyLike;
   /** Default 10 s */
   timeoutMs?: number;
 }
@@ -111,7 +148,7 @@ export interface CommandSignerOptions {
  */
 export class CommandSigner implements Signer {
   readonly keyId: string;
-  readonly publicKey: KeyObject;
+  readonly publicKey: PublicKeyLike;
   private readonly command: string;
   private readonly args: readonly string[];
   private readonly timeoutMs: number;
@@ -124,7 +161,7 @@ export class CommandSigner implements Signer {
     if (!Array.isArray(args) || args.some((a) => typeof a !== 'string' || a.includes('\0'))) {
       throw new TypeError('CommandSigner: args must be strings');
     }
-    ensureEd25519(options.publicKey, 'public', 'CommandSigner.publicKey');
+    ensureSigningKey(options.publicKey, 'public', 'CommandSigner.publicKey');
     this.command = options.command;
     this.args = [...args];
     this.publicKey = options.publicKey;
@@ -133,25 +170,20 @@ export class CommandSigner implements Signer {
   }
 
   sign(data: Buffer): Buffer {
+    const bytes = signatureBytes(algOf(this.publicKey));
     const r = spawnSync(this.command, this.args, {
       input: data,
       timeout: this.timeoutMs,
-      maxBuffer: 4096,
+      maxBuffer: bytes * 2 + 64,
       windowsHide: true,
       shell: false,
     });
     if (r.error || r.status !== 0) throw new Error(`CommandSigner: signer exited ${r.error ? r.error.message : `with status ${r.status}`}`);
     const out = r.stdout as Buffer;
-    const text = out.toString('utf8').trim();
-    const sig = /^[0-9a-f]{128}$/i.test(text) ? Buffer.from(text, 'hex') : out;
-    if (sig.length !== 64) throw new Error('CommandSigner: signer returned a malformed signature');
-    let ok = false;
-    try {
-      ok = verify(null, data, this.publicKey, sig);
-    } catch {
-      ok = false;
-    }
-    if (!ok) throw new Error('CommandSigner: signer returned a signature that does not verify');
+    const text = out.toString('latin1').trim();
+    const sig = text.length === bytes * 2 && /^[0-9a-f]+$/i.test(text) ? Buffer.from(text, 'hex') : out;
+    if (sig.length !== bytes) throw new Error('CommandSigner: signer returned a malformed signature');
+    if (!verifyBytes(data, sig, this.publicKey)) throw new Error('CommandSigner: signer returned a signature that does not verify');
     return sig;
   }
 }
@@ -164,21 +196,22 @@ export function isSigner(key: unknown): key is Signer {
 /** Normalize a key pair or signer to a {@link Signer}. */
 export function toSigner(key: SigningKey, label = 'signing key'): Signer {
   if (isSigner(key)) {
-    ensureEd25519(key.publicKey, 'public', `${label}.publicKey`);
+    ensureSigningKey(key.publicKey, 'public', `${label}.publicKey`);
     if (key.keyId !== keyIdOf(key.publicKey)) throw new TypeError(`${label}: keyId does not match its public key`);
     return key;
   }
-  const privateKey = (key as Pick<Ed25519KeyPair, 'privateKey'> | undefined)?.privateKey;
-  ensureEd25519(privateKey as KeyObject, 'private', `${label}.privateKey`);
-  return new KeyObjectSigner(privateKey as KeyObject);
+  const privateKey = (key as Pick<SigningKeyPair, 'privateKey'> | undefined)?.privateKey;
+  ensureSigningKey(privateKey, 'private', `${label}.privateKey`);
+  return new KeyObjectSigner(privateKey as PrivateKeyLike);
 }
 
 /** @internal Sign `canonicalJson(value)` with a key pair or signer. */
-export function signWith(value: unknown, key: SigningKey, label?: string): { keyId: string; signature: string } {
+export function signWith(value: unknown, key: SigningKey, label?: string): { alg: SignatureAlg; keyId: string; signature: string } {
   const signer = toSigner(key, label);
+  const alg = algOf(signer.publicKey);
   const signature = signer.sign(Buffer.from(canonicalJson(value), 'utf8'));
-  if (!Buffer.isBuffer(signature) || signature.length !== 64) throw new Error(`${label ?? 'signer'}: malformed signature`);
-  return { keyId: signer.keyId, signature: signature.toString('hex') };
+  if (!Buffer.isBuffer(signature) || signature.length !== signatureBytes(alg)) throw new Error(`${label ?? 'signer'}: malformed signature`);
+  return { alg, keyId: signer.keyId, signature: signature.toString('hex') };
 }
 
 const TIERS: readonly LeaseTier[] = ['observe', 'standard', 'elevated'];
@@ -292,14 +325,12 @@ function validateCapabilityEvalRequirement(ce: NonNullable<NonNullable<RenewalPo
   const keys = ce.evaluatorPublicKeysPem;
   if (!Array.isArray(keys) || keys.length === 0 || keys.length > 8) throw new TypeError('capabilityEval.evaluatorPublicKeysPem must list 1–8 keys');
   for (const pem of keys) {
-    if (typeof pem !== 'string' || pem.length > 4096) throw new TypeError('capabilityEval.evaluatorPublicKeysPem contains an invalid key');
-    let key: KeyObject;
+    if (typeof pem !== 'string' || pem.length > 16_384) throw new TypeError('capabilityEval.evaluatorPublicKeysPem contains an invalid key');
     try {
-      key = createPublicKey(pem);
-    } catch {
-      throw new TypeError('capabilityEval.evaluatorPublicKeysPem contains an invalid key');
+      parsePublicKeyPem(pem, 'capabilityEval evaluator key');
+    } catch (err) {
+      throw new TypeError(`capabilityEval.evaluatorPublicKeysPem contains an invalid key: ${err instanceof Error ? err.message : 'unparseable'}`);
     }
-    if (key.asymmetricKeyType !== 'ed25519') throw new TypeError('capabilityEval evaluator keys must be Ed25519');
   }
   const t = ce.thresholds;
   if (!t || typeof t !== 'object' || Array.isArray(t)) throw new TypeError('capabilityEval.thresholds must be an object');
@@ -335,16 +366,16 @@ export function isHighRiskPolicy(policy: Pick<RenewalPolicy, 'scope' | 'financia
 /** Sign a policy with the operator key (or an operator {@link Signer}). */
 export function signPolicy(policy: RenewalPolicy, operator: SigningKey): SignedPolicy {
   validatePolicy(policy);
-  const { keyId, signature } = signWith(policy, operator, 'operator');
-  return { policy, alg: 'ed25519', keyId, signature };
+  const { alg, keyId, signature } = signWith(policy, operator, 'operator');
+  return { policy, alg, keyId, signature };
 }
 
 /** Verify an operator-signed policy. Returns the reason it is invalid, or `null`. */
-export function verifySignedPolicy(signed: SignedPolicy, operatorPublicKey: KeyObject): string | null {
-  ensureEd25519(operatorPublicKey, 'public', 'operatorPublicKey');
-  if (!signed || signed.alg !== 'ed25519') return 'policy is not Ed25519-signed';
+export function verifySignedPolicy(signed: SignedPolicy, operatorPublicKey: PublicKeyLike): string | null {
+  ensureKey(operatorPublicKey, 'public', 'operatorPublicKey');
+  if (!signed || signed.alg !== algOf(operatorPublicKey)) return `policy is not ${algOf(operatorPublicKey)}-signed`;
   if (signed.keyId !== keyIdOf(operatorPublicKey)) return 'policy signed by an unknown key';
-  if (!verifyCanonical(signed.policy, signed.signature, operatorPublicKey)) return 'policy signature invalid';
+  if (!verifyCanonical(signed.policy, signed.signature, operatorPublicKey, signed.alg)) return 'policy signature invalid';
   try {
     validatePolicy(signed.policy);
   } catch (err) {
@@ -360,19 +391,19 @@ export function policyHash(signed: SignedPolicy): string {
 
 /** Sign lease claims with the authority key (or an authority {@link Signer}). */
 export function signLease(claims: LeaseClaims, authority: SigningKey): SignedLease {
-  const { keyId, signature } = signWith(claims, authority, 'authority');
-  return { claims, alg: 'ed25519', keyId, signature };
+  const { alg, keyId, signature } = signWith(claims, authority, 'authority');
+  return { claims, alg, keyId, signature };
 }
 
 /**
  * Verify a lease signature and freshness. Returns the reason it is invalid,
  * or `null`. Revocation is checked separately against the authority.
  */
-export function verifyLease(lease: SignedLease, authorityPublicKey: KeyObject, now: number = Date.now(), maxSkewMs = 30_000): string | null {
-  ensureEd25519(authorityPublicKey, 'public', 'authorityPublicKey');
-  if (!lease || lease.alg !== 'ed25519' || !lease.claims) return 'malformed lease';
+export function verifyLease(lease: SignedLease, authorityPublicKey: PublicKeyLike, now: number = Date.now(), maxSkewMs = 30_000): string | null {
+  ensureKey(authorityPublicKey, 'public', 'authorityPublicKey');
+  if (!lease || lease.alg !== algOf(authorityPublicKey) || !lease.claims) return 'malformed lease';
   if (lease.keyId !== keyIdOf(authorityPublicKey)) return 'lease signed by an unknown key';
-  if (!verifyCanonical(lease.claims, lease.signature, authorityPublicKey)) return 'lease signature invalid';
+  if (!verifyCanonical(lease.claims, lease.signature, authorityPublicKey, lease.alg)) return 'lease signature invalid';
   const c = lease.claims;
   if (c.v !== 'nai-lease-v1') return 'unsupported lease version';
   if (!Number.isFinite(c.issuedAt) || !Number.isFinite(c.expiresAt) || c.expiresAt <= c.issuedAt) return 'lease times invalid';
@@ -381,9 +412,13 @@ export function verifyLease(lease: SignedLease, authorityPublicKey: KeyObject, n
   return null;
 }
 
-/** Add an authority co-signature over the same claims (k-of-n). */
+/**
+ * Add an authority co-signature over the same claims (k-of-n). The
+ * co-signer's algorithm must match the lease's.
+ */
 export function cosignLease(lease: SignedLease, authority: SigningKey): SignedLease {
-  const { keyId, signature } = signWith(lease.claims, authority, 'authority');
+  const { alg, keyId, signature } = signWith(lease.claims, authority, 'authority');
+  if (alg !== lease.alg) throw new TypeError(`co-signing key algorithm ${alg} does not match lease algorithm ${lease.alg}`);
   if (keyId === lease.keyId || (lease.cosignatures ?? []).some((c) => c.keyId === keyId)) return lease;
   return { ...lease, cosignatures: [...(lease.cosignatures ?? []), { keyId, signature }] };
 }
@@ -391,29 +426,31 @@ export function cosignLease(lease: SignedLease, authority: SigningKey): SignedLe
 /**
  * Verify that at least `threshold` distinct known authorities signed the
  * lease claims, plus freshness. Unknown or invalid signatures are ignored
- * (they never count). Returns the reason it is invalid, or `null`.
+ * (they never count); every signature must use the lease's algorithm.
+ * Returns the reason it is invalid, or `null`.
  */
 export function verifyLeaseQuorum(
   lease: SignedLease,
-  authorityPublicKeys: readonly KeyObject[],
+  authorityPublicKeys: readonly PublicKeyLike[],
   threshold: number,
   now: number = Date.now(),
   maxSkewMs = 30_000,
 ): string | null {
   if (!Number.isInteger(threshold) || threshold < 1 || threshold > 16) throw new TypeError('threshold must be an integer between 1 and 16');
   if (!Array.isArray(authorityPublicKeys) || authorityPublicKeys.length < threshold) throw new TypeError('fewer authority keys than the threshold');
-  const keys = new Map<string, KeyObject>();
+  const keys = new Map<string, PublicKeyLike>();
   for (const k of authorityPublicKeys) {
-    ensureEd25519(k, 'public', 'authorityPublicKey');
+    ensureKey(k, 'public', 'authorityPublicKey');
     keys.set(keyIdOf(k), k);
   }
-  if (!lease || typeof lease !== 'object' || lease.alg !== 'ed25519' || !lease.claims || typeof lease.claims !== 'object') return 'malformed lease';
+  if (!lease || typeof lease !== 'object' || !isSignatureAlg(lease.alg) || !lease.claims || typeof lease.claims !== 'object') return 'malformed lease';
   const sigs = [{ keyId: lease.keyId, signature: lease.signature }, ...(Array.isArray(lease.cosignatures) ? lease.cosignatures.slice(0, 32) : [])];
   const valid = new Set<string>();
   for (const s of sigs) {
     if (!s || typeof s.keyId !== 'string' || valid.has(s.keyId)) continue;
     const key = keys.get(s.keyId);
-    if (key && verifyCanonical(lease.claims, s.signature, key)) valid.add(s.keyId);
+    // Every counted signature must be in the lease's algorithm: no mixing hybrid and classical authorities.
+    if (key && algOf(key) === lease.alg && verifyCanonical(lease.claims, s.signature, key, lease.alg)) valid.add(s.keyId);
   }
   if (valid.size < threshold) return `lease has ${valid.size} valid authority signature(s); ${threshold} required`;
   // The issuing authority's own signature must be among them, so co-signatures alone never make a lease.

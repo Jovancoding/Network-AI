@@ -7,13 +7,15 @@
  * valid lease every guarded action halts (dead-man switch).
  *
  * Key separation:
- * - **Operator key** (Ed25519, held by a human / offline): signs policies.
- * - **Authority key** (Ed25519, held only by the `LeaseAuthority` process):
+ * - **Operator key** (hybrid Ed25519 + ML-DSA-65, held by a human / offline): signs policies.
+ * - **Authority key** (hybrid Ed25519 + ML-DSA-65, held only by the `LeaseAuthority` process):
  *   signs leases under the current policy.
  * - Agents hold neither; they only ever see public keys and signed leases.
  *
  * @module PerpetualTypes
  */
+
+import type { SignatureAlg } from '../pq-crypto';
 
 /** Risk tier a lease authorizes; higher tiers are never implied by lower ones. */
 export type LeaseTier = 'observe' | 'standard' | 'elevated';
@@ -62,16 +64,16 @@ export interface LeaseClaims {
 /** An additional authority signature over the same lease claims (k-of-n, Phase 5b.1). */
 export interface LeaseCosignature {
   keyId: string;
-  /** Hex Ed25519 signature over `canonicalJson(claims)` */
+  /** Hex signature over `canonicalJson(claims)` in the lease's `alg` */
   signature: string;
 }
 
 /** A lease signed by the authority key. */
 export interface SignedLease {
   claims: LeaseClaims;
-  alg: 'ed25519';
+  alg: SignatureAlg;
   keyId: string;
-  /** Hex Ed25519 signature over `canonicalJson(claims)` */
+  /** Hex signature over `canonicalJson(claims)` in the lease's `alg` */
   signature: string;
   /** Co-signatures from other authorities; with `signature`, these must meet the verifier's threshold */
   cosignatures?: LeaseCosignature[];
@@ -168,7 +170,7 @@ export interface RenewalPolicy {
 /** A policy signed by the operator key. */
 export interface SignedPolicy {
   policy: RenewalPolicy;
-  alg: 'ed25519';
+  alg: SignatureAlg;
   keyId: string;
   signature: string;
 }

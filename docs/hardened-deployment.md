@@ -1,6 +1,6 @@
 # Hardened Deployment Profile — Perpetual Runtime
 
-> Applies to Network-AI 6.0.0+ when `lib/perpetual` runs long-lived, self-improving, or self-funding agents.
+> Applies to Network-AI 6.0.0+ when `lib/perpetual` runs long-lived, self-improving, or self-funding agents. Post-quantum (hybrid Ed25519 + ML-DSA-65) keys are required from 7.0.0.
 > Everything here is opt-in. A short, attended run does not need all of it; the more autonomy you grant, the more of it you need.
 
 ## What this profile is for
@@ -50,7 +50,10 @@ Assume a capable agent may get arbitrary code execution on its own machine, and 
 ### 1. Keys and signers
 
 - Generate the operator key on an offline machine or hardware token. It must **never** be on an authority, proxy, or agent host — `perpetual doctor` and `perpetual authority` check for it (`operator-key-present`).
-- Keep authority keys in an HSM, TPM, YubiKey, or cloud KMS and sign through `--signer-cmd` (stdin → signature on stdout). The private key never enters Node memory, and every signature is verified before use. Only Ed25519 is supported today; for devices without Ed25519 wrap them in a signer program that does support it (a P-256 variant is not implemented yet).
+- Keep authority keys in an HSM, TPM, YubiKey, or cloud KMS and sign through `--signer-cmd` (stdin → signature on stdout). The private key never enters Node memory, and every signature is verified before use.
+- **All keys are hybrid post-quantum (7.0.0+).** `perpetual keygen` writes an Ed25519 key plus an ML-DSA-65 (NIST FIPS 204) key; every signature must pass both, so a forger has to break both algorithms. Ed25519-only keys are refused for signing and verifying, and the posture check `post-quantum-keys` fails, unless `NETWORK_AI_PQ_LEGACY=allow` is set during a migration window. Do not leave that variable set: it re-opens the classical-only path.
+- **Signature format for `--signer-cmd` programs.** Hybrid signature = `Ed25519(sig over "nai-hybrid-v1" ‖ 0x00 ‖ msg)` (64 bytes) ‖ `ML-DSA-65(msg, context = "nai-hybrid-v1")` (3309 bytes) — 3373 bytes raw or 6746 hex characters. Key files: the `.key` file holds a PKCS#8 Ed25519 block plus a `NAI ML-DSA-65 SEED` block (32-byte FIPS 204 seed); the `.pub` file holds an SPKI Ed25519 block plus a `NAI ML-DSA-65 PUBLIC KEY` block (1952 bytes). Devices that cannot do ML-DSA yet can sign the Ed25519 half while a separate signer program holds the ML-DSA seed.
+- If you mount `EgressProxy.httpHandler()` on your own HTTP server, create it with `maxHeaderSize: LEASE_HEADER_MAX_BYTES`: hybrid leases are ≈10 KB, plus ≈9 KB per co-signature, above Node's 16 KB default.
 - Use distinct, high-entropy role secrets per role and per sentry (`weak-secret`, `duplicate-secret`).
 
 ### 2. Policy
@@ -76,9 +79,9 @@ High-risk policies (`elevated` tier, `self_improve`, or a granted financial rout
 Run on every control-plane host before starting anything:
 
 ```bash
-npx -y network-ai@6.0.1 perpetual doctor --role authority --operator-pub operator.pub --key /keys/authority.key \
+npx -y network-ai@7.0.0 perpetual doctor --role authority --operator-pub operator.pub --key /keys/authority.key \
   --agent-user nai-agent --host 0.0.0.0 --allow-remote --tls-terminated --authority-threshold 2
-npx -y network-ai@6.0.1 perpetual doctor --role agent --node-flags "$(node -p 'process.execArgv.join(" ")')"
+npx -y network-ai@7.0.0 perpetual doctor --role agent --node-flags "$(node -p 'process.execArgv.join(" ")')"
 ```
 
 `perpetual authority` and `perpetual proxy` run the same checks and refuse to start on a failure unless you pass `--accept-risk <check-id>`, which is written to the audit log.
@@ -100,9 +103,9 @@ npx -y network-ai@6.0.1 perpetual doctor --role agent --node-flags "$(node -p 'p
 ### 6. Tripwires
 
 ```bash
-npx -y network-ai@6.0.1 perpetual tripwires --workspace /srv/agent/workspace --manifest /etc/nai/tripwires.json
-npx -y network-ai@6.0.1 perpetual proxy ... --tripwires /etc/nai/tripwires.json      # NETWORK_AI_LEASE_SENTRY_SECRET_PROXY set
-npx -y network-ai@6.0.1 perpetual sentry --id files --audit-log ... --tripwires /etc/nai/tripwires.json
+npx -y network-ai@7.0.0 perpetual tripwires --workspace /srv/agent/workspace --manifest /etc/nai/tripwires.json
+npx -y network-ai@7.0.0 perpetual proxy ... --tripwires /etc/nai/tripwires.json      # NETWORK_AI_LEASE_SENTRY_SECRET_PROXY set
+npx -y network-ai@7.0.0 perpetual sentry --id files --audit-log ... --tripwires /etc/nai/tripwires.json
 ```
 
 Decoy credentials and files look real. Any request carrying a decoy is refused (generic 403, never forwarded) and reported as `sentry:proxy`; with `stopWhen.tripwire` every run is revoked at once and the authority latches — no new run gets a lease until an operator runs `perpetual resume`.
@@ -110,7 +113,7 @@ Decoy credentials and files look real. Any request carrying a decoy is refused (
 ### 7. Human checkpoints
 
 ```bash
-npx -y network-ai@6.0.1 perpetual checkpoint --all --key operator.key --policy policy.signed.json --authority-url https://a1 …
+npx -y network-ai@7.0.0 perpetual checkpoint --all --key operator.key --policy policy.signed.json --authority-url https://a1 …
 ```
 
 Checkpoints are bound to the reviewed policy hash, expire within an hour of signing, and are single-use. Without one, renewal stops at `humanCheckpointEveryMs` and the run halts within one lease.

@@ -16,8 +16,21 @@
  * @module AsiProofGate
  */
 
-import { randomBytes, sign as edSign, verify as edVerify, type KeyObject } from 'crypto';
+import { randomBytes, type KeyObject } from 'crypto';
 import { canonicalHash, canonicalHmac, canonicalJson, hexEqual } from './canonical';
+import {
+  algOf,
+  ensureSigningKey,
+  parsePrivateKeyPem,
+  parsePublicKeyPem,
+  signBytes,
+  verifyHex,
+  type HYBRID_ALG,
+  type HybridPrivateKey,
+  type PrivateKeyLike,
+  type PublicKeyLike,
+  type SignatureAlg,
+} from '../pq-crypto';
 import { asiViolation, emitAsiEvent, getAsiConfig, isAsiActive } from './config';
 import type {
   ActionBinding,
@@ -59,7 +72,13 @@ function attestationPayload(alg: string, signer: string, binding: ActionBinding)
 /** Signing material for {@link CapabilityIssuer}. */
 export type CapabilitySigningKey =
   | { alg: 'hmac-sha256'; secret: string | Buffer }
+  | { alg: typeof HYBRID_ALG; privateKey: HybridPrivateKey | string }
+  /** @deprecated Ed25519-only is not quantum-safe; refused unless `NETWORK_AI_PQ_LEGACY=allow`. */
   | { alg: 'ed25519'; privateKey: KeyObject | string };
+
+function asymmetricPrivateKey(key: KeyObject | HybridPrivateKey | string): PrivateKeyLike {
+  return typeof key === 'string' ? parsePrivateKeyPem(key, 'CapabilityIssuer privateKey') : key;
+}
 
 /**
  * Issues short-lived signed capability tokens — proofs of kind
@@ -68,10 +87,17 @@ export type CapabilitySigningKey =
  * their own.
  */
 export class CapabilityIssuer {
+  private readonly privateKey: PrivateKeyLike | null = null;
+
   constructor(private readonly signer: string, private readonly key: CapabilitySigningKey) {
     if (!signer) throw new TypeError('CapabilityIssuer: signer is required');
-    if (key.alg === 'hmac-sha256' && (!key.secret || key.secret.length < 16)) {
-      throw new TypeError('CapabilityIssuer: HMAC secret must be at least 16 bytes');
+    if (key.alg === 'hmac-sha256') {
+      if (!key.secret || key.secret.length < 16) throw new TypeError('CapabilityIssuer: HMAC secret must be at least 16 bytes');
+    } else {
+      const priv = asymmetricPrivateKey(key.privateKey);
+      ensureSigningKey(priv, 'private', 'CapabilityIssuer privateKey');
+      if (algOf(priv) !== key.alg) throw new TypeError(`CapabilityIssuer: privateKey is not a ${key.alg} key`);
+      this.privateKey = priv;
     }
   }
 
@@ -81,7 +107,7 @@ export class CapabilityIssuer {
     const payload = attestationPayload(this.key.alg, this.signer, binding);
     const signature = this.key.alg === 'hmac-sha256'
       ? canonicalHmac(this.key.secret, payload)
-      : edSign(null, Buffer.from(payload, 'utf8'), this.key.privateKey).toString('hex');
+      : signBytes(Buffer.from(payload, 'utf8'), this.privateKey as PrivateKeyLike).toString('hex');
     return { kind: 'signed-attestation', alg: this.key.alg, signer: this.signer, signature, binding };
   }
 }
@@ -89,9 +115,9 @@ export class CapabilityIssuer {
 /** Trusted signers for {@link SignedAttestationVerifier}. */
 export interface TrustedSigner {
   name: string;
-  alg: 'hmac-sha256' | 'ed25519';
-  /** HMAC secret, or Ed25519 public key */
-  key: string | Buffer | KeyObject;
+  alg: 'hmac-sha256' | SignatureAlg;
+  /** HMAC secret, or the signer's public key (hybrid key / PEM; Ed25519 only while legacy keys are allowed) */
+  key: string | Buffer | PublicKeyLike;
 }
 
 /** Verifies `'signed-attestation'` proofs from a fixed set of trusted signers. */
@@ -117,8 +143,8 @@ export class SignedAttestationVerifier implements ProofVerifier {
       if (signer.alg === 'hmac-sha256') {
         ok = hexEqual(proof.signature, canonicalHmac(signer.key as string | Buffer, payload));
       } else {
-        ok = /^[0-9a-f]+$/i.test(proof.signature)
-          && edVerify(null, Buffer.from(payload, 'utf8'), signer.key as KeyObject | string, Buffer.from(proof.signature, 'hex'));
+        const pub = typeof signer.key === 'string' ? parsePublicKeyPem(signer.key, `trusted signer "${signer.name}"`) : signer.key as PublicKeyLike;
+        ok = verifyHex(Buffer.from(payload, 'utf8'), proof.signature, pub, proof.alg);
       }
     } catch {
       ok = false;

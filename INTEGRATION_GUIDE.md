@@ -125,8 +125,8 @@ Match your problem to the Network-AI primitive:
 |---------|-----------|-----|
 | Two agents overwriting each other's data | `LockedBlackboard` | Atomic `propose → validate → commit` with file-system mutex |
 | Agent overspending token budget | `FederatedBudget` | Per-agent ceiling; hard cut-off on overspend |
-| Agent accessing a resource it shouldn't | `AuthGuardian` + `SecureTokenManager` | HMAC / Ed25519-signed scoped tokens required at every sensitive operation |
-| No audit trail for automated decisions | Audit log (`data/audit_log.jsonl`) | Cryptographic HMAC / Ed25519-signed chain, every write recorded |
+| Agent accessing a resource it shouldn't | `AuthGuardian` + `SecureTokenManager` | HMAC / Ed25519+ML-DSA-65-signed scoped tokens required at every sensitive operation |
+| No audit trail for automated decisions | Audit log (`data/audit_log.jsonl`) | Cryptographic HMAC / Ed25519+ML-DSA-65-signed chain, every write recorded |
 | Agent running out of turn / taking too many actions | `ComplianceMonitor` | TOOL_ABUSE, TURN_TAKING, RESPONSE_TIMEOUT, JOURNEY_TIMEOUT detected in real time |
 | Workflow needs defined states (e.g. INTAKE → REVIEW → APPROVE) | `JourneyFSM` | State machine gates which agents may act in which states |
 | Content safety / hallucination in agent outputs | `QualityGateAgent` + `BlackboardValidator` | Two-layer validation before output enters the blackboard |
@@ -300,7 +300,7 @@ monitor.start(1_000); // poll every second
 Start the MCP server (exposes 20+ tools via SSE/JSON-RPC):
 
 ```bash
-npx -y -p network-ai@6.0.1 network-ai-server --port 3001 --audit-log data/audit_log.jsonl --ceiling 500000
+npx -y -p network-ai@7.0.0 network-ai-server --port 3001 --audit-log data/audit_log.jsonl --ceiling 500000
 ```
 
 Connect your AI model to `http://localhost:3001/sse` — it can now:
@@ -318,33 +318,33 @@ Connect your AI model to `http://localhost:3001/sse` — it can now:
 
 ```bash
 # Initialise the full environment chain in one command
-npx -y network-ai@6.0.1 env init --all
+npx -y network-ai@7.0.0 env init --all
 
 # After validating in dev, promote config to st (auto-gate — no approval needed)
-npx -y network-ai@6.0.1 env promote --from dev --to st
+npx -y network-ai@7.0.0 env promote --from dev --to st
 
 # Review differences before promoting further
-npx -y network-ai@6.0.1 env diff --from st --to sit
+npx -y network-ai@7.0.0 env diff --from st --to sit
 
 # preprod requires a human confirmation
-npx -y network-ai@6.0.1 env promote --from sit --to qa
-npx -y network-ai@6.0.1 env promote --from qa --to preprod --confirmed-by "jane.doe"
+npx -y network-ai@7.0.0 env promote --from sit --to qa
+npx -y network-ai@7.0.0 env promote --from qa --to preprod --confirmed-by "jane.doe"
 
 # prod requires an approval token
-npx -y network-ai@6.0.1 env promote --from preprod --to prod --approved-by "security-board"
+npx -y network-ai@7.0.0 env promote --from preprod --to prod --approved-by "security-board"
 ```
 
 **Backup and rollback:**
 
 ```bash
 # Create a named backup before a risky change
-npx -y network-ai@6.0.1 env backup create --env prod
+npx -y network-ai@7.0.0 env backup create --env prod
 
 # List available backups
-npx -y network-ai@6.0.1 env backup list --env prod
+npx -y network-ai@7.0.0 env backup list --env prod
 
 # Roll back to the latest backup
-npx -y network-ai@6.0.1 env backup restore --env prod --latest
+npx -y network-ai@7.0.0 env backup restore --env prod --latest
 ```
 
 **From TypeScript:**
@@ -445,11 +445,11 @@ Network-AI does **not** require or replace an external IAM system. `AuthGuardian
 AI Agent → AuthGuardian (justification scoring) → your IAM (final auth) → resource
 ```
 
-The HMAC secret (`HMAC_SECRET` env var) should be rotated on the same schedule as your other API keys and stored in your secret manager (AWS Secrets Manager, Azure Key Vault, HashiCorp Vault). Alternatively, use `algorithm: 'ed25519'` for asymmetric signing — no shared secret required.
+The HMAC secret (`HMAC_SECRET` env var) should be rotated on the same schedule as your other API keys and stored in your secret manager (AWS Secrets Manager, Azure Key Vault, HashiCorp Vault). Alternatively, use `algorithm: 'ed25519+ml-dsa-65'` for asymmetric, post-quantum signing — no shared secret required (`'ed25519'` alone is refused unless `NETWORK_AI_PQ_LEGACY=allow`).
 
 ### Audit Log Retention
 
-The audit log at `data/audit_log.jsonl` is a HMAC / Ed25519-signed append-only chain. Each entry contains: timestamp, agentId, eventType, resource, outcome, and a chain signature.
+The audit log at `data/audit_log.jsonl` is a HMAC / Ed25519+ML-DSA-65-signed append-only chain. Each entry contains: timestamp, agentId, eventType, resource, outcome, and a chain signature.
 
 - **GDPR / right to erasure:** Entries are immutable by design. If data subject erasure applies, store identifying data outside the log and reference only pseudonymized agent IDs inside it.
 - **Retention:** Rotate files using your standard log rotation tooling (logrotate, Fluentd, etc.). The chain continues across files — verification just needs the previous file's last hash.
@@ -468,7 +468,7 @@ Network-AI has **zero required external network calls**. All operations (blackbo
 Isolate tenants by:
 1. **Separate blackboard roots** — each tenant gets their own directory path passed to `LockedBlackboard(tenantPath)`
 2. **Separate budget pools** — prefix pool names with tenant ID: `tenant-abc:classifier`
-3. **Separate HMAC secrets / Ed25519 keypairs** — one `SecureTokenManager` instance per tenant
+3. **Separate HMAC secrets / hybrid Ed25519+ML-DSA-65 keypairs** — one `SecureTokenManager` instance per tenant
 4. **Namespace scoping** — use consistent key prefixes in the blackboard (e.g. `tenant-abc:invoice:42`)
 
 ### Scaling
@@ -549,7 +549,7 @@ Run these before declaring the integration production-ready:
 - [ ] `npx ts-node test-phase4.ts` — 147 behavioral tests pass
 - [ ] `npx ts-node test-qa.ts` — 67 QA orchestrator tests pass
 - [ ] `npx ts-node test-phase7.ts` — 94 Phase 7 tests pass (hooks, flow control, composer, semantic search)
-- [ ] `npm run test:all` — all 4,588 tests pass across 47 suites
+- [ ] `npm run test:all` — all 4,654 tests pass across 48 suites
 - [ ] `npm run demo -- --08` runs to completion in < 10 seconds
 
 ### Race Condition Safety
@@ -628,4 +628,4 @@ Run these before declaring the integration production-ready:
 
 ---
 
-*Network-AI v6.0.1 · MIT License · https://github.com/Jovancoding/Network-AI*
+*Network-AI v7.0.0 · MIT License · https://github.com/Jovancoding/Network-AI*

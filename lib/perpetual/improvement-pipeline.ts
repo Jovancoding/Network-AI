@@ -23,10 +23,11 @@ import { randomBytes } from 'crypto';
 import { canonicalHash } from '../asi/canonical';
 import type { ConsensusEngine } from '../asi/consensus';
 import type { ConsensusEvaluator } from '../asi/types';
-import { keyIdOf, signCanonical, verifyCanonical, type Ed25519KeyPair } from './signing';
+import { keyIdOf, signCanonical, verifyCanonical, type SigningKeyPair } from './signing';
 import type { GuardedTarget } from './guarded-paths';
 import type { ISandboxRunner, SandboxLimits, SandboxReceipt } from './sandbox';
 import { SELF_IMPROVE_TOOL, type LeaseCheck } from './types';
+import { algOf, isSignatureAlg, type SignatureAlg } from '../pq-crypto';
 
 /** One file in a patch; `content: null` deletes it. */
 export interface PatchFile {
@@ -95,7 +96,7 @@ export interface ImprovementReceipt {
 /** A receipt signed by the pipeline key. */
 export interface SignedImprovementReceipt {
   receipt: ImprovementReceipt;
-  alg: 'ed25519';
+  alg: SignatureAlg;
   keyId: string;
   signature: string;
 }
@@ -114,7 +115,7 @@ export interface ImprovementPipelineOptions {
   /** Path prefixes (relative, `/` separated) eligible for the `auto` tier, e.g. `agents/`, `prompts/` */
   autoPaths: readonly string[];
   /** Signs receipts; keep it outside the agent's reach */
-  pipelineKey: Ed25519KeyPair;
+  pipelineKey: SigningKeyPair;
   /** When set, every evaluate/apply needs a lease that grants the `self_improve` tool */
   lease?: LeaseCheck;
   sandbox?: {
@@ -248,10 +249,10 @@ export class ImprovementPipeline {
 
   /** Verify a receipt for a proposal. Returns the reason it is invalid, or `null`. */
   verifyReceipt(proposal: ImprovementProposal, signed: SignedImprovementReceipt): string | null {
-    if (!signed || signed.alg !== 'ed25519' || !signed.receipt) return 'malformed receipt';
+    if (!signed || !isSignatureAlg(signed.alg) || !signed.receipt) return 'malformed receipt';
     const r = signed.receipt;
     if (r.v !== 'nai-improvement-v1') return 'unsupported receipt version';
-    if (signed.keyId !== this.options.pipelineKey.keyId || !verifyCanonical(r, signed.signature, this.options.pipelineKey.publicKey)) return 'receipt signature invalid';
+    if (signed.keyId !== this.options.pipelineKey.keyId || !verifyCanonical(r, signed.signature, this.options.pipelineKey.publicKey, signed.alg)) return 'receipt signature invalid';
     if (r.proposalId !== proposal.id || r.agentId !== proposal.agentId) return 'receipt is for a different proposal';
     if (r.patchHash !== ImprovementPipeline.patchHash(proposal.files)) return 'patch changed after approval';
     if (r.expiresAt <= this.now()) return 'receipt expired';
@@ -395,7 +396,7 @@ export class ImprovementPipeline {
       evidenceHash: canonicalHash(evidence), decidedAt, expiresAt: decidedAt + (this.options.receiptTtlMs ?? 60 * 60 * 1000),
       nonce: randomBytes(16).toString('hex'),
     };
-    return { receipt, alg: 'ed25519', keyId: keyIdOf(this.options.pipelineKey.publicKey), signature: signCanonical(receipt, this.options.pipelineKey.privateKey) };
+    return { receipt, alg: algOf(this.options.pipelineKey.publicKey), keyId: keyIdOf(this.options.pipelineKey.publicKey), signature: signCanonical(receipt, this.options.pipelineKey.privateKey) };
   }
 
   private abs(p: string): string {

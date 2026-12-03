@@ -35,9 +35,10 @@ npm run test:cli              # CLI layer tests
 - `lib/mcp-elicitation.ts` — MCP elicitation channel: native in-client approval prompts
 - `lib/a2a-server.ts` — A2AServer: expose the orchestrator as a Google A2A agent
 - `lib/asi/` — ASI Strict Mode (opt-in `ASI_STRICT_MODE=audit|enforce`): proof-gated actions, BFT consensus, auditor receipts, kill switch
+- `lib/pq-crypto.ts` ? post-quantum signatures: hybrid Ed25519 + ML-DSA-65 (FIPS 204) keys, sign/verify (both halves must verify), strict PEM, legacy Ed25519 refused unless `NETWORK_AI_PQ_LEGACY=allow`
 - `lib/perpetual/` — Perpetual Runtime (opt-in): operator-signed leases + dead-man switch, egress proxy, guarded paths, sandbox runner, sentry swarm, self-improvement pipeline, verified snapshots, budget balancer (`network-ai perpetual` CLI)
 - `adapters/` — 32 framework adapters (LangChain, AutoGen, CrewAI, MCP, Gemini, OpenAI Responses, Claude Agent SDK, etc.)
-- `bin/cli.ts` — CLI entry point (`npx -y network-ai@6.0.1`)
+- `bin/cli.ts` — CLI entry point (`npx -y network-ai@7.0.0`)
 - `bin/mcp-server.ts` — MCP server (stdio + SSE transports)
 - `types/` — TypeScript declaration files
 - `data/` — Runtime data (gitignored): audit log, pending changes
@@ -47,7 +48,7 @@ npm run test:cli              # CLI layer tests
 - **Blackboard pattern** — all agent coordination goes through `LockedBlackboard`
   (`propose()` → `validate()` → `commit()`). Never write shared state directly.
 - **Permission gating** — `AuthGuardian.requestPermission()` before sensitive
-  resource access. Grants are signed (HMAC-SHA256 / Ed25519) with TTL.
+  resource access. Grants are signed (HMAC-SHA256 / Ed25519+ML-DSA-65) with TTL.
 - **Adapter system** — all adapters extend `BaseAdapter` and are dependency-free
   (BYOC — bring your own client). No cross-adapter imports.
 - **Audit trail** — every write, grant, and state transition is logged to
@@ -65,7 +66,7 @@ npm run test:cli              # CLI layer tests
 ## Security Requirements
 
 - AES-256-GCM encryption for data at rest
-- HMAC-SHA256 / Ed25519 signed tokens with TTL
+- HMAC-SHA256 / hybrid post-quantum (Ed25519 + ML-DSA-65) signed tokens with TTL
 - No hardcoded secrets, keys, or credentials anywhere
 - Path traversal and injection protections on all file operations
 - Rate limiting on public-facing endpoints
@@ -75,8 +76,8 @@ npm run test:cli              # CLI layer tests
 The repo exposes its tool suite over MCP (stdio and SSE):
 
 ```bash
-npx -y -p network-ai@6.0.1 network-ai-server --stdio        # stdio (Claude Code, Codex, Gemini CLI, Cursor)
-npx -y -p network-ai@6.0.1 network-ai-server --port 3001    # SSE/HTTP
+npx -y -p network-ai@7.0.0 network-ai-server --stdio        # stdio (Claude Code, Codex, Gemini CLI, Cursor)
+npx -y -p network-ai@7.0.0 network-ai-server --port 3001    # SSE/HTTP
 ```
 
 Tools: `blackboard_read`, `blackboard_write`, `blackboard_list`, `budget_status`,

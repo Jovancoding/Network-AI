@@ -9,8 +9,10 @@
  * @module PerpetualCheckpoint
  */
 
-import { randomBytes, type KeyObject } from 'crypto';
-import { ensureEd25519, keyIdOf, signWith, verifyCanonical, type SigningKey } from './signing';
+import { randomBytes } from 'crypto';
+import { ensureKey, keyIdOf, signWith, verifyCanonical, type SigningKey } from './signing';
+import { type SignatureAlg, isSignatureAlg } from '../pq-crypto';
+import type { PublicKeyLike } from '../pq-crypto';
 
 /** Which runs a checkpoint covers. */
 export type CheckpointScope = { runId: string } | { all: true };
@@ -30,7 +32,7 @@ export interface Checkpoint {
 /** A checkpoint signed by the operator key. */
 export interface SignedCheckpoint {
   checkpoint: Checkpoint;
-  alg: 'ed25519';
+  alg: SignatureAlg;
   keyId: string;
   signature: string;
 }
@@ -60,8 +62,8 @@ export function signCheckpoint(
   };
   const shape = checkpointShapeError(checkpoint);
   if (shape) throw new TypeError(shape);
-  const { keyId, signature } = signWith(checkpoint, operator, 'operator');
-  return { checkpoint, alg: 'ed25519', keyId, signature };
+  const { alg, keyId, signature } = signWith(checkpoint, operator, 'operator');
+  return { checkpoint, alg, keyId, signature };
 }
 
 /**
@@ -71,15 +73,15 @@ export function signCheckpoint(
  */
 export function verifyCheckpoint(
   signed: SignedCheckpoint,
-  operatorPublicKey: KeyObject,
+  operatorPublicKey: PublicKeyLike,
   expectedPolicyHash: string,
   now: number,
   maxSkewMs = 30_000,
 ): string | null {
-  ensureEd25519(operatorPublicKey, 'public', 'operatorPublicKey');
-  if (!signed || typeof signed !== 'object' || signed.alg !== 'ed25519' || !signed.checkpoint) return 'malformed checkpoint';
+  ensureKey(operatorPublicKey, 'public', 'operatorPublicKey');
+  if (!signed || typeof signed !== 'object' || !isSignatureAlg(signed.alg) || !signed.checkpoint) return 'malformed checkpoint';
   if (signed.keyId !== keyIdOf(operatorPublicKey)) return 'checkpoint signed by an unknown key';
-  if (!verifyCanonical(signed.checkpoint, signed.signature, operatorPublicKey)) return 'checkpoint signature invalid';
+  if (!verifyCanonical(signed.checkpoint, signed.signature, operatorPublicKey, signed.alg)) return 'checkpoint signature invalid';
   const shape = checkpointShapeError(signed.checkpoint);
   if (shape) return shape;
   const c = signed.checkpoint;

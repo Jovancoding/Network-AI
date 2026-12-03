@@ -10,9 +10,10 @@
  * @module PerpetualCapabilityEval
  */
 
-import { createPublicKey, type KeyObject } from 'crypto';
+import { parsePublicKeyPem, type PublicKeyLike } from '../pq-crypto';
 import { keyIdOf, signWith, verifyCanonical, type SigningKey } from './signing';
 import type { CapabilityEvalRequirement } from './types';
+import { type SignatureAlg, isSignatureAlg } from '../pq-crypto';
 
 /** An evaluation record. */
 export interface CapabilityEval {
@@ -30,7 +31,7 @@ export interface CapabilityEval {
 /** An evaluation signed by an evaluator key. */
 export interface SignedCapabilityEval {
   eval: CapabilityEval;
-  alg: 'ed25519';
+  alg: SignatureAlg;
   keyId: string;
   signature: string;
 }
@@ -41,8 +42,8 @@ const NAME = /^[A-Za-z0-9_.:-]{1,128}$/;
 export function signCapabilityEval(ev: CapabilityEval, evaluator: SigningKey): SignedCapabilityEval {
   const shape = evalShapeError(ev);
   if (shape) throw new TypeError(shape);
-  const { keyId, signature } = signWith(ev, evaluator, 'evaluator');
-  return { eval: ev, alg: 'ed25519', keyId, signature };
+  const { alg, keyId, signature } = signWith(ev, evaluator, 'evaluator');
+  return { eval: ev, alg, keyId, signature };
 }
 
 /**
@@ -51,14 +52,14 @@ export function signCapabilityEval(ev: CapabilityEval, evaluator: SigningKey): S
  * Returns the reason it fails, or `null`.
  */
 export function verifyCapabilityEval(signed: SignedCapabilityEval, requirement: CapabilityEvalRequirement, now: number, maxSkewMs = 30_000): string | null {
-  if (!signed || typeof signed !== 'object' || signed.alg !== 'ed25519' || !signed.eval) return 'malformed capability evaluation';
-  const keys: KeyObject[] = [];
+  if (!signed || typeof signed !== 'object' || !isSignatureAlg(signed.alg) || !signed.eval) return 'malformed capability evaluation';
+  const keys: PublicKeyLike[] = [];
   for (const pem of requirement.evaluatorPublicKeysPem) {
-    try { keys.push(createPublicKey(pem)); } catch { /* validated with the policy */ }
+    try { keys.push(parsePublicKeyPem(pem)); } catch { /* validated with the policy */ }
   }
   const key = keys.find((k) => keyIdOf(k) === signed.keyId);
   if (!key) return 'capability evaluation signed by an unlisted evaluator';
-  if (!verifyCanonical(signed.eval, signed.signature, key)) return 'capability evaluation signature invalid';
+  if (!verifyCanonical(signed.eval, signed.signature, key, signed.alg)) return 'capability evaluation signature invalid';
   const shape = evalShapeError(signed.eval);
   if (shape) return shape;
   const ev = signed.eval;

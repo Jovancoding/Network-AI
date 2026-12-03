@@ -14,16 +14,17 @@
 
 import * as fs from 'fs';
 import * as os from 'os';
-import type { KeyObject } from 'crypto';
 import { isLoopbackHost } from '../http-guards';
 import { keyIdOf } from './signing';
 import { readKeyPair } from './files';
 import { checkHardenedNode } from './sandbox';
+import { algOf, HYBRID_ALG, legacyEd25519Allowed, type PublicKeyLike } from '../pq-crypto';
 
 /** Identifier of a posture check (stable; used with `--accept-risk`). */
 export type PostureCheckId =
   | 'operator-key-present'
   | 'key-file-mode'
+  | 'post-quantum-keys'
   | 'runs-as-agent-user'
   | 'runs-as-root'
   | 'weak-secret'
@@ -36,7 +37,7 @@ export type PostureCheckId =
 
 /** Every check id, for validating `--accept-risk`. */
 export const POSTURE_CHECK_IDS: readonly PostureCheckId[] = [
-  'operator-key-present', 'key-file-mode', 'runs-as-agent-user', 'runs-as-root', 'weak-secret', 'duplicate-secret',
+  'operator-key-present', 'key-file-mode', 'post-quantum-keys', 'runs-as-agent-user', 'runs-as-root', 'weak-secret', 'duplicate-secret',
   'remote-bind-no-tls', 'weak-sandbox-runtime', 'hardened-node', 'single-authority', 'agent-user-unset',
 ];
 
@@ -55,7 +56,7 @@ export interface PostureInput {
   /** Private key files this process will load */
   privateKeyFiles?: readonly string[];
   /** Operator public key; any local private key that matches it fails `operator-key-present` */
-  operatorPublicKey?: KeyObject;
+  operatorPublicKey?: PublicKeyLike;
   /** Extra paths where an operator key must not exist on this host */
   operatorKeyPaths?: readonly string[];
   /** OS user (name or numeric uid) the agents run as */
@@ -138,6 +139,22 @@ export function runPostureChecks(input: PostureInput): PostureReport {
     }
     const detail = problems.length > 0 ? problems.join('; ') : platform === 'win32' ? 'mode not checkable on Windows; restrict the file ACL to this account' : 'owner-only';
     add('key-file-mode', problems.length === 0, 'fail', detail);
+  }
+
+  // Post-quantum: every key must be hybrid Ed25519 + ML-DSA-65 and the legacy escape hatch must be off.
+  if ((input.privateKeyFiles?.length ?? 0) > 0 || input.operatorPublicKey || legacyEd25519Allowed()) {
+    const legacy: string[] = [];
+    if (legacyEd25519Allowed()) legacy.push('legacy Ed25519 keys are allowed (NETWORK_AI_PQ_LEGACY=allow)');
+    if (input.operatorPublicKey && algOf(input.operatorPublicKey) !== HYBRID_ALG) legacy.push('operator public key is Ed25519-only');
+    for (const f of input.privateKeyFiles ?? []) {
+      try {
+        if (fs.statSync(f).size > 1024 * 1024) continue;
+        if (!fs.readFileSync(f, 'utf8').includes('-----BEGIN NAI ML-DSA-65 SEED-----')) legacy.push(`${f} is Ed25519-only`);
+      } catch {
+        // Missing or unreadable key files are reported by key-file-mode.
+      }
+    }
+    add('post-quantum-keys', legacy.length === 0, 'fail', legacy.length === 0 ? 'keys are hybrid Ed25519 + ML-DSA-65' : `${legacy.join('; ')} — regenerate with \`network-ai perpetual keygen\``);
   }
 
   // Separate OS users.

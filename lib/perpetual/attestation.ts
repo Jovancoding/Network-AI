@@ -14,9 +14,9 @@
  * @module PerpetualAttestation
  */
 
-import { createPublicKey, type KeyObject } from 'crypto';
 import { canonicalJson } from '../asi/canonical';
-import { ensureEd25519, keyIdOf, signWith, verifyCanonical, type SigningKey } from './signing';
+import { parsePublicKeyPem, type PublicKeyLike } from '../pq-crypto';
+import { ensureKey, keyIdOf, signWith, verifyCanonical, type SigningKey } from './signing';
 import type { AttestationEvidence, AttestationKind, AttestationRequirement } from './types';
 
 /** Result of checking attestation evidence. */
@@ -72,8 +72,8 @@ interface Quote {
  */
 export function signQuote(measurement: string, nonce: string, key: SigningKey): string {
   const quote: Quote = { v: 'nai-quote-v1', measurement, nonce };
-  const { keyId, signature } = signWith(quote, key, 'attestation key');
-  return Buffer.from(canonicalJson({ ...quote, keyId, signature }), 'utf8').toString('base64url');
+  const { alg, keyId, signature } = signWith(quote, key, 'attestation key');
+  return Buffer.from(canonicalJson({ ...quote, alg, keyId, signature }), 'utf8').toString('base64url');
 }
 
 /** Verifies {@link signQuote} evidence against a fixed attestation public key. */
@@ -81,14 +81,14 @@ export class SignedQuoteVerifier implements AttestationVerifier {
   readonly kind = 'custom' as const;
   private readonly keyId: string;
 
-  constructor(private readonly publicKey: KeyObject) {
-    ensureEd25519(publicKey, 'public', 'attestation publicKey');
+  constructor(private readonly publicKey: PublicKeyLike) {
+    ensureKey(publicKey, 'public', 'attestation publicKey');
     this.keyId = keyIdOf(publicKey);
   }
 
-  /** Build from a PEM SPKI public key. */
+  /** Build from a public key PEM (hybrid, or Ed25519 while legacy keys are allowed). */
   static fromPem(pem: string): SignedQuoteVerifier {
-    return new SignedQuoteVerifier(createPublicKey(pem));
+    return new SignedQuoteVerifier(parsePublicKeyPem(pem, 'attestation publicKey'));
   }
 
   verify(evidence: string, nonce: string): AttestationResult {
@@ -101,7 +101,7 @@ export class SignedQuoteVerifier implements AttestationVerifier {
     if (!parsed || parsed['v'] !== 'nai-quote-v1' || typeof parsed['measurement'] !== 'string' || typeof parsed['nonce'] !== 'string') return { ok: false, reason: 'evidence is not a quote' };
     if (parsed['keyId'] !== this.keyId) return { ok: false, reason: 'quote signed by an unknown key' };
     const quote: Quote = { v: 'nai-quote-v1', measurement: parsed['measurement'], nonce: parsed['nonce'] };
-    if (!verifyCanonical(quote, String(parsed['signature']), this.publicKey)) return { ok: false, reason: 'quote signature invalid' };
+    if (!verifyCanonical(quote, parsed['signature'], this.publicKey, parsed['alg'])) return { ok: false, reason: 'quote signature invalid' };
     if (quote.nonce !== nonce) return { ok: false, reason: 'quote nonce mismatch' };
     return { ok: true, measurement: quote.measurement };
   }
