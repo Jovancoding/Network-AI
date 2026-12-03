@@ -7,7 +7,7 @@
 [![CodeQL](https://github.com/Jovancoding/Network-AI/actions/workflows/codeql.yml/badge.svg)](https://github.com/Jovancoding/Network-AI/actions/workflows/codeql.yml)
 [![Release](https://img.shields.io/badge/release-v7.0.0-blue.svg)](https://github.com/Jovancoding/Network-AI/releases)
 [![npm](https://img.shields.io/npm/dw/network-ai.svg?label=npm%20downloads)](https://www.npmjs.com/package/network-ai)
-[![Tests](https://img.shields.io/badge/tests-4905%20passing-brightgreen.svg)](#testing)
+[![Tests](https://img.shields.io/badge/tests-4934%20passing-brightgreen.svg)](#testing)
 [![Adapters](https://img.shields.io/badge/frameworks-32%20supported-blueviolet.svg)](#adapter-system)
 [![License](https://img.shields.io/badge/license-MIT-brightgreen.svg)](LICENSE)
 [![Socket](https://socket.dev/api/badge/npm/package/network-ai)](https://socket.dev/npm/package/network-ai/overview)
@@ -230,7 +230,7 @@ const { validated, receipt } = await board.validateWithAssurance(id, gate);
 if (validated) board.commit(id, undefined, receipt);   // no receipt, no commit
 ```
 
-Further layers plug into the same chain: known-answer spot checks with a trust ledger that quarantines saboteurs (`SpotChecker`, `TrustLedger`, `trustCheck`), commit-reveal cross-checks between independent agents (`BlindCrossCheck`, `crossCheckVeto`), staged commits with k-of-n approvals for irreversible actions (`DelayedFinality`), plan-versus-action enforcement (`PlanRegistry`, `planCheck`), and fact checking against sources with verified quotes (`FactChecker`, `factCheck`, `citationCheck`). Privileged decisions (releasing a quarantine, approving plans) need signed operator/orchestrator authorizations.
+Further layers plug into the same chain: known-answer spot checks with a trust ledger that quarantines saboteurs (`SpotChecker`, `TrustLedger`, `trustCheck`), commit-reveal cross-checks between independent agents (`BlindCrossCheck`, `crossCheckVeto`), staged commits with k-of-n approvals for irreversible actions (`DelayedFinality`), plan-versus-action enforcement (`PlanRegistry`, `planCheck`), and fact checking against sources with verified quotes (`FactChecker`, `factCheck`, `citationCheck`). Privileged decisions (releasing a quarantine, approving plans) need signed operator/orchestrator authorizations. Below the agents, the audit log can be anchored in a TPM (`AnchoredAuditLog`), and on Linux hosts protected by [Shirudo](https://docs.shirudo.dev) kernel shields, lease renewal and sandbox launches require TPM-attested intact shields (`ShirudoAttestationVerifier`, `ShieldedSandboxRunner`). Shields written by agents are deployed only after a review window and k-of-n signed approvals (`ShieldGovernance`).
 
 ---
 
@@ -733,7 +733,7 @@ npm run test:pq                       # Post-quantum signatures (Ed25519 + ML-DS
 npm run test:assurance                # Adversarial assurance (veto chain at commit)
 ```
 
-**4,905 passing assertions across 49 test suites** (`npm run test:all`):
+**4,934 passing assertions across 49 test suites** (`npm run test:all`):
 
 | Suite | Assertions | Covers |
 |---|---|---|
@@ -782,7 +782,7 @@ npm run test:assurance                # Adversarial assurance (veto chain at com
 | `test-perpetual-phase5.ts` | 323 | Perpetual Runtime Phase 5: high-risk policies, signers + `--signer-cmd`, human checkpoints, tripwires, posture gate + `doctor`, hardened Node (real permission-model run), k-of-n authorities (I4), vsock relay + microVM runners + spool, attestation (drill 3), capability evaluations, Merkle audit + witness + claims, pure core property tests, Lean model + certificates |
 | `test-perpetual-fuzz.ts` | 44 | Seeded fuzzing of every control door: authority router, egress proxy, relay frames, lease/policy/checkpoint/eval verification, co-signing, Merkle proofs, routes, sandbox requests, tripwire manifests, snapshots |
 | `test-pq-crypto.ts` | 110 | Post-quantum: hybrid Ed25519 + ML-DSA-65 / SLH-DSA tamper/stripping/mixing attacks, legacy Ed25519 gate, strict PEM parsing, known-answer key derivation (cross-checked against independent FIPS 204 and FIPS 205 implementations), split HSM signing, key rotation (proof of possession, chains, authority switch), PQ TLS key-exchange check against live local servers, downgrade attempts on perpetual artifacts, `post-quantum-keys` posture check |
-| `test-assurance.ts` | 193 | Adversarial assurance: veto-chain receipts (binding, tamper, expiry, untrusted gate, required checks), fail-closed checks, random reviewer never the proposer, no-bypass blackboard (direct writes refused, replayed and borrowed receipts refused), prompt injection and canaries planted in shared state, same-model echo chamber rejected by consensus, known-answer spot checks and trust ledger (saboteur quarantined, AuthGuardian trust capped), vendor-diverse consensus (family stacking, disguised family names), commit-reveal cross-checks (copying, equivocation, silence), staged commits (hold, latched veto, k-of-n approvals, observe mode), plan-versus-action enforcement, red-team run of the full chain on a real blackboard |
+| `test-assurance.ts` | 222 | Adversarial assurance: veto-chain receipts (binding, tamper, expiry, untrusted gate, required checks), fail-closed checks, random reviewer never the proposer, no-bypass blackboard (direct writes refused, replayed and borrowed receipts refused), prompt injection and canaries planted in shared state, same-model echo chamber rejected by consensus, known-answer spot checks and trust ledger (saboteur quarantined, AuthGuardian trust capped), vendor-diverse consensus (family stacking, disguised family names), commit-reveal cross-checks (copying, equivocation, silence), staged commits (hold, latched veto, k-of-n approvals, observe mode), plan-versus-action enforcement, red-team run of the full chain on a real blackboard, fact checking and citations, TPM-anchored audit, Shirudo attestation (unloaded shields, foreign TPM, replay), shielded sandboxes, and shield governance (self-approval, changed source, latched refusal) |
 | `test-skill-scripts.ts` | 14 | ClawHub Python skill scripts run against a throwaway project: pending files never resolved or followed (real symlinks on Linux CI; junctions and non-regular entries everywhere), containment by path components |
 | `test-plugin-pins.ts` | 19 | Launchers and run instructions pin `network-ai@<version>`; manifest versions match `package.json`; no floating tags, no `npx` in npm scripts |
 | `test.ts` | 39 | Core orchestrator smoke tests |

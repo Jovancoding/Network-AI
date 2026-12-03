@@ -125,6 +125,7 @@ Checkpoints are bound to the reviewed policy hash, expire within an hour of sign
 ### 8. Attestation and capability evaluations
 
 - Configure a verifier for your platform (`AttestationVerifier`: TPM quote, SEV-SNP, TDX, Nitro). The reference `SignedQuoteVerifier` (`--attestation-pub`) is for software-measured boot and tests.
+- On Linux agent hosts protected by [Shirudo](https://docs.shirudo.dev), use `ShirudoAttestationVerifier`: pin the host's TPM attestation key name at enrollment, list the register values from `shirudo attest predict` in both the verifier and `expectedMeasurements`, and have the host answer each challenge with `shirudo attest --nonce=<shirudoNonce(leaseNonce)>` (the evidence must fit 32 KiB). Wrap sandbox runners in `ShieldedSandboxRunner` so nothing launches while `shirudo status` is not `ok`. Shields proposed by agents go through `ShieldGovernance` (review window, k-of-n approvals of the exact source, operator-side build and signing) and its `predictChain` gives the new register value to list.
 - Every lease carries a fresh nonce; each renewal must present evidence bound to it with a listed measurement. Changing the image or binaries changes the measurement, so renewal fails — without anything having to detect the change. Co-signing authorities check the evidence independently.
 - Install capability evaluations with `perpetual sign-capability-eval` (evaluator key) and `perpetual capability-eval` (operator). Gated scopes get no lease without a valid, unexpired, passing evaluation.
 
@@ -137,7 +138,7 @@ Checkpoints are bound to the reviewed policy hash, expire within an hour of sign
 ### 10. Control-plane hosts and physical layer
 
 - dm-verity plus IPE (execute only signed images) on authority, proxy, and relay hosts.
-- Optional BPF-LSM tooling (Tetragon, Falco) feeding events into sentries via `AuditTail`. Network-AI ships no kernel or eBPF code.
+- Optional BPF-LSM tooling (Tetragon, Falco) feeding events into sentries via `AuditTail`, or Shirudo (see section 8). Network-AI ships no kernel or eBPF code; it runs the `shirudo` binary without a shell.
 - Confidential VMs (SEV-SNP / TDX) for authorities where available.
 - An out-of-band way to cut power and network to agent hosts; keys on hardware tokens.
 

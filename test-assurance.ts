@@ -7,7 +7,7 @@
 import * as fs from 'fs';
 import * as os from 'os';
 import * as path from 'path';
-import { randomBytes } from 'crypto';
+import { createHash, randomBytes } from 'crypto';
 import { LockedBlackboard, AssuranceRequiredError } from './lib/locked-blackboard';
 import {
   AssuranceGate,
@@ -44,7 +44,7 @@ import {
 } from './lib/assurance';
 import { AuthGuardian } from './lib/auth-guardian';
 import { BlackboardValidator } from './lib/blackboard-validator';
-import { generateSigningKeyPair, generateEd25519KeyPair, promptInjectionDetector, canaryLeakDetector, MerkleAuditLog, SoftwareAnchor, AnchoredAuditLog, Tpm2ToolsAnchor, verifyAnchorJournal, anchorDigest, pcrExtend } from './lib/perpetual';
+import { generateSigningKeyPair, generateEd25519KeyPair, promptInjectionDetector, canaryLeakDetector, MerkleAuditLog, SoftwareAnchor, AnchoredAuditLog, Tpm2ToolsAnchor, verifyAnchorJournal, anchorDigest, pcrExtend, ShirudoAttestationVerifier, ShieldGovernance, ShieldedSandboxRunner, shirudoHostStatus, shirudoNonce, checkAttestation, type ShirudoRunner } from './lib/perpetual';
 import { CanaryRegistry, ConsensusEngine, createAsiConfig } from './lib/asi';
 import type { ConsensusBallot, ConsensusEvaluator } from './lib/asi';
 import { setPostQuantumPolicy } from './lib/pq-crypto';
@@ -60,6 +60,7 @@ function throws(fn: () => unknown, label: string, name?: string) {
 }
 
 const allowAll: VetoCheck = { name: 'allow-all', check: () => ({ allow: true }) };
+const HEX64_RE = /^[0-9a-f]{64}$/;
 const dirs: string[] = [];
 const ids = new AgentIdentityIssuer(randomBytes(32));
 const operatorKey = generateSigningKeyPair();
@@ -676,6 +677,108 @@ async function testTpmAnchor(): Promise<void> {
   throws(() => tpm.extend('not-hex'), 'malformed digests rejected', 'TypeError');
 }
 
+async function testShirudo(): Promise<void> {
+  section('9.2 Shirudo host integrity gates the lease');
+  const sha = (s: string | Buffer) => createHash('sha256').update(s).digest('hex');
+  const AK = 'ab'.repeat(34);
+  const BOOT = sha('boot');
+  const SHIELDED = sha('boot+shield');
+  let statusDoc = '{"verdict":"ok","conditions":[{"type":"LsmAttached","status":"OK"}]}';
+  let statusExit = 0;
+  const calls: string[][] = [];
+  const flag = (args: readonly string[], name: string) => args.find((a) => a.startsWith(`--${name}=`))?.slice(name.length + 3);
+  // Emulated shirudo: evidence is {nonce, ak, chain}; verify succeeds only when all three match.
+  const run: ShirudoRunner = (args) => {
+    calls.push([...args]);
+    if (args[0] === 'status') return { status: statusExit, stdout: statusDoc, stderr: statusExit ? 'no runtime authority' : '' };
+    if (args[0] === 'attest' && args[1] === 'verify') {
+      const ev = JSON.parse(fs.readFileSync(flag(args, 'evidence')!, 'utf8')) as { nonce: string; ak: string; chain: string };
+      const lines = [ev.nonce === flag(args, 'nonce') ? '  OK    nonce matches the request' : '  FAIL  nonce does not match the request', ev.ak === flag(args, 'ak-name') ? '  OK    attestation key: the pinned key' : '  FAIL  attestation key: not the pinned key', ev.chain === flag(args, 'expect-chain') ? '  OK    state: register equals the expected value' : '  FAIL  state: register differs from the expected value'];
+      const ok = lines.every((l) => l.includes(' OK '));
+      return { status: ok ? 0 : 1, stdout: `${lines.join('\n')}\nverdict: ${ok ? 'ok' : 'fail'}\n`, stderr: '' };
+    }
+    if (args[0] === 'build') { fs.writeFileSync(args[args.indexOf('-o') + 1], `upatch:${sha(fs.readFileSync(args[1]))}`); return { status: 0, stdout: '', stderr: '' }; }
+    if (args[0] === 'upatch' && args[1] === 'info') return { status: 0, stdout: JSON.stringify({ payload_sha256: sha(fs.readFileSync(args[3])) }), stderr: '' };
+    if (args[0] === 'attest' && args[1] === 'predict') return { status: 0, stdout: `register_at_boot: ${BOOT}\nregister_after_events: ${sha(args.slice(2).join('|'))}\n`, stderr: '' };
+    return { status: 2, stdout: '', stderr: 'unexpected command' };
+  };
+
+  assert(shirudoHostStatus(run).ok, 'a host with every condition OK passes');
+  statusDoc = '{"verdict":"tampered","conditions":[{"type":"ChainIntact","status":"ALERT"}]}';
+  const t = shirudoHostStatus(run);
+  assert(!t.ok && t.verdict === 'tampered' && t.failing.ChainIntact === 'ALERT', 'a tampered host fails and names the failing condition');
+  statusDoc = '{"verdict":"ok","conditions":{"XdpCovered":{"status":"WARN"}}}';
+  assert(!shirudoHostStatus(run).ok, 'a non-OK condition fails even when the verdict says ok');
+  statusDoc = 'not json';
+  assert(shirudoHostStatus(run).verdict === 'unparseable', 'unparseable status fails closed');
+  statusExit = 1;
+  assert(shirudoHostStatus(run).verdict === 'unreachable', 'a status command that fails is unreachable');
+  let launched = 0;
+  const inner = { name: 'container', run: async () => { launched++; return {} as never; } };
+  const refused: string[] = [];
+  const shielded = new ShieldedSandboxRunner(inner, run, (s) => refused.push(s.verdict));
+  await assertRejects(() => shielded.run({ argv: ['true'], workspace: os.tmpdir() }), /not intact \(unreachable/, 'sandboxes do not launch on a host without verified shields');
+  statusExit = 0;
+  statusDoc = '{"verdict":"ok","conditions":[{"type":"LsmAttached","status":"OK"}]}';
+  await shielded.run({ argv: ['true'], workspace: os.tmpdir() });
+  assert(launched === 1 && refused.join() === 'unreachable' && shielded.name === 'shirudo+container', 'sandboxes launch once the shields are intact, and refusals are reported');
+
+  throws(() => new ShirudoAttestationVerifier({ run, akName: 'from-the-evidence', expectChains: [SHIELDED] }), 'the AK name must be a pinned hex name', 'TypeError');
+  throws(() => new ShirudoAttestationVerifier({ run, akName: AK, expectChains: [] }), 'at least one expected register value is required', 'TypeError');
+  const verifier = new ShirudoAttestationVerifier({ run, akName: AK, expectChains: [SHIELDED] });
+  const leaseNonce = randomBytes(16).toString('hex');
+  const evidence = (o: Partial<{ nonce: string; ak: string; chain: string }> = {}) => JSON.stringify({ nonce: shirudoNonce(leaseNonce), ak: AK, chain: SHIELDED, ...o });
+  const requirement = { kind: 'tpm-quote' as const, expectedMeasurements: [SHIELDED] };
+  const check = (ev: string, nonce = leaseNonce) => checkAttestation(requirement, [verifier], { kind: 'tpm-quote', evidence: ev, nonce }, nonce);
+  assert(check(evidence()) === null, 'fresh evidence from the pinned TPM with shields loaded renews the lease');
+  assert(shirudoNonce(leaseNonce).length === 64 && shirudoNonce(leaseNonce) !== shirudoNonce(randomBytes(16).toString('hex')), 'the shirudo nonce is 32 bytes and bound to one challenge');
+  assert(/attestation invalid/.test(check(evidence({ chain: BOOT })) ?? ''), 'a host whose shields were unloaded cannot renew');
+  assert(/attestation invalid/.test(check(evidence({ ak: 'cd'.repeat(34) })) ?? ''), 'evidence signed by another TPM cannot renew');
+  const other = randomBytes(16).toString('hex');
+  assert(/attestation invalid/.test(check(evidence(), other) ?? ''), 'evidence replayed onto a new challenge cannot renew');
+  assert(/not a shirudo/.test(verifier.verify('garbage', leaseNonce).reason ?? ''), 'non-JSON evidence is refused before running shirudo');
+  const evFile = flag(calls.filter((c) => c[1] === 'verify').pop()!, 'evidence')!;
+  assert(!fs.existsSync(evFile) && calls.every((c) => c.every((a) => !a.includes('\n'))), 'evidence temp files are removed and arguments are passed without a shell');
+
+  section('9.3 Governance for shield-writing agents');
+  const workDir = fs.mkdtempSync(path.join(os.tmpdir(), 'nai-shields-'));
+  dirs.push(workDir);
+  let now = 1_000_000;
+  const k1 = generateSigningKeyPair();
+  const k2 = generateSigningKeyPair();
+  const events: string[] = [];
+  const gov = new ShieldGovernance({ run, workDir, approvers: { keys: [k1.publicKey, k2.publicKey], threshold: 2 }, holdMs: 60_000, now: () => now, onEvent: (e) => events.push(e.action) });
+  throws(() => gov.propose('agent-7', '../../etc/x', 'int x;', 'CVE'), 'shield names cannot escape the work directory', 'TypeError');
+  const src = 'SEC("lsm/file_open") int BPF_PROG(block_cve) { return 0; }';
+  const p = gov.propose('agent-7', 'cve_2026_1234', src, 'CVE-2026-1234 mitigation');
+  const build = () => gov.build(p.id, { keysDir: '/operator/keys', vmlinuxHeader: '/operator/vmlinux.h' });
+  throws(build, 'a fresh proposal cannot be built during the review window');
+  now += 61_000;
+  throws(build, 'after the window it still needs k approvals');
+  throws(() => gov.approve(p.id, signStageApproval(gov.approvalSubject(p), 'agent-7', k1)), 'the proposing agent cannot approve its own shield');
+  throws(() => gov.approve(p.id, signStageApproval(gov.approvalSubject(p), 'mallory', generateSigningKeyPair())), 'approvals from unknown keys are refused');
+  throws(() => gov.approve(p.id, signStageApproval({ ...gov.approvalSubject(p), value: { name: p.name, sourceSha256: sha('other'), reason: p.reason } }, 'sec-lead', k1)), 'an approval of a different source does not count');
+  gov.approve(p.id, signStageApproval(gov.approvalSubject(p), 'sec-lead', k1));
+  throws(build, 'one approval is not enough');
+  gov.approve(p.id, signStageApproval(gov.approvalSubject(p), 'kernel-owner', k2));
+  fs.writeFileSync(p.sourceFile, src.replace('return 0', 'return -1'));
+  throws(build, 'a source changed after approval is refused');
+  fs.writeFileSync(p.sourceFile, src);
+  const built = build();
+  const buildCall = calls.find((c) => c[0] === 'build')!;
+  assert(built.payloadSha256 === sha(fs.readFileSync(built.artifact)) && path.basename(buildCall[1]) === 'cve_2026_1234.bpf.c' && path.basename(built.artifact) === 'cve_2026_1234.upatch', 'the approved shield is built and signed by the operator under its own name');
+  const chain = gov.predictChain(['/operator/cert.der'], [{ op: 'load', name: p.name, payloadSha256: built.payloadSha256 }]);
+  assert(HEX64_RE.test(chain) && calls.some((c) => c.includes(`--event=load:cve_2026_1234=${built.payloadSha256}`)), 'the register the target must attest after loading is predicted');
+  throws(() => gov.predictChain(['--cert=/attacker.der'], []), 'option-like paths are not passed to shirudo', 'TypeError');
+  const p2 = gov.propose('agent-7', 'second', src, 'test');
+  gov.refuse(p2.id, { role: 'sentry', id: 's1' }, 'opens a backdoor');
+  now += 61_000;
+  gov.approve(p2.id, signStageApproval(gov.approvalSubject(p2), 'sec-lead', k1));
+  gov.approve(p2.id, signStageApproval(gov.approvalSubject(p2), 'kernel-owner', k2));
+  throws(() => gov.build(p2.id, { keysDir: '/k', vmlinuxHeader: '/v' }), 'a refused shield stays refused even with approvals');
+  assert(['proposed', 'approved', 'built', 'refused'].every((a) => events.includes(a)), 'every governance step is audited');
+}
+
 async function assertRejects(fn: () => Promise<unknown>, pattern: RegExp, label: string): Promise<void> {
   try {
     await fn();
@@ -785,6 +888,7 @@ async function main(): Promise<void> {
     await testRedTeam();
     await testFactCheck();
     await testTpmAnchor();
+    await testShirudo();
     await testReviewRegressions();
   } finally {
     for (const d of dirs) fs.rmSync(d, { recursive: true, force: true });
