@@ -2,7 +2,7 @@
   "mcpServers": {
     "network-ai": {
       "command": "npx",
-      "args": ["-y", "-p", "network-ai@7.0.0", "network-ai-server", "--stdio"]
+      "args": ["-y", "-p", "network-ai@7.1.0", "network-ai-server", "--stdio"]
     }
   }
 }

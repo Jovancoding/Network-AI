@@ -4,7 +4,7 @@ This file is read automatically by Claude Code when working in this repository.
 
 ## Project Overview
 
-Network-AI is a TypeScript/Node.js multi-agent orchestrator — shared state, guardrails, budgets, and cross-framework coordination. Version 7.0.0.
+Network-AI is a TypeScript/Node.js multi-agent orchestrator — shared state, guardrails, budgets, and cross-framework coordination. Version 7.1.0.
 
 ## Build & Test Commands
 
@@ -51,9 +51,9 @@ All tests must pass before any commit. No test should be skipped or marked `.onl
 - `lib/assurance/` — Adversarial assurance (opt-in): AssuranceGate veto chain at blackboard commit (sentry, quality validator, consensus, random reviewer), signed post-quantum receipts, separation of duties; `LockedBlackboard({ assurance })` refuses commits without a receipt and direct writes
 - `lib/perpetual/` — Perpetual Runtime (opt-in): LeaseAuthority + LeaseGuard (operator-signed leases, dead-man switch), EgressProxy (credentials, financial limits), GuardedPaths, ContainerSandboxRunner, Sentry swarm (authenticated identities, quorum), ImprovementPipeline, StateSnapshotter/SelfHealer, BudgetBalancer; CLI `network-ai perpetual`. Invariants I1–I3: external stop works without agent cooperation; agents never modify their limits; spend stays inside signed ceilings
 - `adapters/` — 32 framework adapters (LangChain, AutoGen, CrewAI, MCP, Codex, Gemini, OpenAI Responses, Claude Agent SDK, MiniMax, NemoClaw, APS, Hermes, Orchestrator, etc.)
-- `bin/cli.ts` — CLI entry point (`npx -y network-ai@7.0.0`)
+- `bin/cli.ts` — CLI entry point (`npx -y network-ai@7.1.0`)
 - `bin/mcp-server.ts` — MCP server (SSE + stdio transport)
-- `bin/console.ts` — Interactive console with pipe mode (`npx -y -p network-ai@7.0.0 network-ai-console`)
+- `bin/console.ts` — Interactive console with pipe mode (`npx -y -p network-ai@7.1.0 network-ai-console`)
 - `scripts/` — Python helper scripts (blackboard, permissions, token management)
 - `types/` — TypeScript declaration files
 - `data/` — Runtime data (gitignored): audit log, pending changes
@@ -80,10 +80,10 @@ Network-AI exposes 24 tools over MCP (stdio and SSE transports):
 
 ```bash
 # Stdio (for Claude Code / Cursor / Glama):
-echo '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2024-11-05","capabilities":{},"clientInfo":{"name":"test","version":"1.0.0"}}}' | npx -y network-ai@7.0.0
+echo '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2024-11-05","capabilities":{},"clientInfo":{"name":"test","version":"1.0.0"}}}' | npx -y network-ai@7.1.0
 
 # SSE:
-npx -y -p network-ai@7.0.0 network-ai-server --port 3001
+npx -y -p network-ai@7.1.0 network-ai-server --port 3001
 ```
 
 Tools: `blackboard_read`, `blackboard_write`, `blackboard_list`, `blackboard_delete`, `blackboard_exists`, `budget_status`, `budget_spend`, `budget_reset`, `token_create`, `token_validate`, `token_revoke`, `audit_query`, `config_get`, `config_set`, `agent_list`, `agent_spawn`, `agent_stop`, `fsm_transition`, and more.

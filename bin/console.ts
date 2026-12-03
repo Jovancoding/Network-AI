@@ -3,8 +3,8 @@
  * network-ai console — Interactive terminal dashboard for the agent runtime.
  *
  * Usage:
- *   npx -y -p network-ai@7.0.0 network-ai-console [options]
- *   npx -y network-ai@7.0.0 console             (via CLI sub-command)
+ *   npx -y -p network-ai@7.1.0 network-ai-console [options]
+ *   npx -y network-ai@7.1.0 console             (via CLI sub-command)
  *
  * Options:
  *   --base-path <dir>    Base directory for agent sandbox (default: cwd)

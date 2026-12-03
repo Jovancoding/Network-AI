@@ -39,7 +39,7 @@ npm run test:cli              # CLI layer tests
 - `lib/assurance/` — Adversarial assurance (opt-in): AssuranceGate veto chain at blackboard commit (sentry, quality validator, consensus, random reviewer), signed post-quantum receipts, separation of duties; `LockedBlackboard({ assurance })` refuses commits without a receipt and direct writes
 - `lib/perpetual/` — Perpetual Runtime (opt-in): operator-signed leases + dead-man switch, egress proxy, guarded paths, sandbox runner, sentry swarm, self-improvement pipeline, verified snapshots, budget balancer (`network-ai perpetual` CLI)
 - `adapters/` — 32 framework adapters (LangChain, AutoGen, CrewAI, MCP, Gemini, OpenAI Responses, Claude Agent SDK, etc.)
-- `bin/cli.ts` — CLI entry point (`npx -y network-ai@7.0.0`)
+- `bin/cli.ts` — CLI entry point (`npx -y network-ai@7.1.0`)
 - `bin/mcp-server.ts` — MCP server (stdio + SSE transports)
 - `types/` — TypeScript declaration files
 - `data/` — Runtime data (gitignored): audit log, pending changes
@@ -77,8 +77,8 @@ npm run test:cli              # CLI layer tests
 The repo exposes its tool suite over MCP (stdio and SSE):
 
 ```bash
-npx -y -p network-ai@7.0.0 network-ai-server --stdio        # stdio (Claude Code, Codex, Gemini CLI, Cursor)
-npx -y -p network-ai@7.0.0 network-ai-server --port 3001    # SSE/HTTP
+npx -y -p network-ai@7.1.0 network-ai-server --stdio        # stdio (Claude Code, Codex, Gemini CLI, Cursor)
+npx -y -p network-ai@7.1.0 network-ai-server --port 3001    # SSE/HTTP
 ```
 
 Tools: `blackboard_read`, `blackboard_write`, `blackboard_list`, `budget_status`,

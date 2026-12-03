@@ -300,7 +300,7 @@ monitor.start(1_000); // poll every second
 Start the MCP server (exposes 20+ tools via SSE/JSON-RPC):
 
 ```bash
-npx -y -p network-ai@7.0.0 network-ai-server --port 3001 --audit-log data/audit_log.jsonl --ceiling 500000
+npx -y -p network-ai@7.1.0 network-ai-server --port 3001 --audit-log data/audit_log.jsonl --ceiling 500000
 ```
 
 Connect your AI model to `http://localhost:3001/sse` — it can now:
@@ -318,33 +318,33 @@ Connect your AI model to `http://localhost:3001/sse` — it can now:
 
 ```bash
 # Initialise the full environment chain in one command
-npx -y network-ai@7.0.0 env init --all
+npx -y network-ai@7.1.0 env init --all
 
 # After validating in dev, promote config to st (auto-gate — no approval needed)
-npx -y network-ai@7.0.0 env promote --from dev --to st
+npx -y network-ai@7.1.0 env promote --from dev --to st
 
 # Review differences before promoting further
-npx -y network-ai@7.0.0 env diff --from st --to sit
+npx -y network-ai@7.1.0 env diff --from st --to sit
 
 # preprod requires a human confirmation
-npx -y network-ai@7.0.0 env promote --from sit --to qa
-npx -y network-ai@7.0.0 env promote --from qa --to preprod --confirmed-by "jane.doe"
+npx -y network-ai@7.1.0 env promote --from sit --to qa
+npx -y network-ai@7.1.0 env promote --from qa --to preprod --confirmed-by "jane.doe"
 
 # prod requires an approval token
-npx -y network-ai@7.0.0 env promote --from preprod --to prod --approved-by "security-board"
+npx -y network-ai@7.1.0 env promote --from preprod --to prod --approved-by "security-board"
 ```
 
 **Backup and rollback:**
 
 ```bash
 # Create a named backup before a risky change
-npx -y network-ai@7.0.0 env backup create --env prod
+npx -y network-ai@7.1.0 env backup create --env prod
 
 # List available backups
-npx -y network-ai@7.0.0 env backup list --env prod
+npx -y network-ai@7.1.0 env backup list --env prod
 
 # Roll back to the latest backup
-npx -y network-ai@7.0.0 env backup restore --env prod --latest
+npx -y network-ai@7.1.0 env backup restore --env prod --latest
 ```
 
 **From TypeScript:**
@@ -628,4 +628,4 @@ Run these before declaring the integration production-ready:
 
 ---
 
-*Network-AI v7.0.0 · MIT License · https://github.com/Jovancoding/Network-AI*
+*Network-AI v7.1.0 · MIT License · https://github.com/Jovancoding/Network-AI*

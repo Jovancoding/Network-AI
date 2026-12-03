@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [7.1.0] - 2026-12-03
+
 ### Added
 - **Adversarial assurance: mandatory veto at commit** (Phase 7.1, `lib/assurance/`, opt-in) — `AssuranceGate` runs a veto chain on every pending blackboard change and signs a short-lived hybrid post-quantum receipt only when every check allows; `LockedBlackboard({ assurance: new AssuranceVerifier([gate.publicKey]) })` then refuses any commit without a valid receipt and refuses direct `write()` / `delete()` (`AssuranceRequiredError`). Use `proposeAs(credential, key, value) → validateWithAssurance(changeId, gate) → commit(changeId, undefined, receipt)`. Receipts bind change id, key, value, proposer, and reviewer; the proposer can never review its own change, and reviewers are drawn at random (CSPRNG) from a pool so agents cannot pick who checks them. Checks fail closed (throw or timeout = veto). Adapters: `validatorCheck` (hallucination / quality validator, optional `minScore`), `sentryCheck` (prompt injection, canary leaks, guarded keys, any sentry detector), `consensusCheck` (BFT consensus with model-family diversity), `reviewerCheck`, `predicateCheck`.
 - `test-assurance.ts` (CI, `npm run test:assurance`): receipts, fail-closed checks, separation of duties, no-bypass blackboard, replay and borrowed-receipt attempts, and hostile scenarios (prompt injection and canaries planted in shared state, same-model echo chambers).
