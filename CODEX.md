@@ -4,7 +4,7 @@ This file is read automatically by OpenAI Codex CLI when working in this reposit
 
 ## Project Overview
 
-Network-AI is a TypeScript/Node.js multi-agent orchestrator — shared state, guardrails, budgets, and cross-framework coordination. Version 7.1.0.
+Network-AI is a TypeScript/Node.js multi-agent orchestrator — shared state, guardrails, budgets, and cross-framework coordination. Version 7.2.0.
 
 ## Build & Test Commands
 
@@ -43,9 +43,9 @@ All tests must pass before any commit. No test should be skipped or marked `.onl
 - `lib/assurance/` — Adversarial assurance (opt-in): AssuranceGate veto chain at blackboard commit (sentry, quality validator, consensus, random reviewer), signed post-quantum receipts, separation of duties; `LockedBlackboard({ assurance })` refuses commits without a receipt and direct writes
 - `lib/perpetual/` — Perpetual Runtime (opt-in): operator-signed leases + dead-man switch, egress proxy, guarded paths, sandbox runner, sentry swarm, self-improvement pipeline, verified snapshots, budget balancer (`network-ai perpetual` CLI)
 - `adapters/` — 32 framework adapters (LangChain, AutoGen, CrewAI, MCP, Codex, Gemini, OpenAI Responses, Claude Agent SDK, MiniMax, NemoClaw, APS, Hermes, Orchestrator, etc.)
-- `bin/cli.ts` — CLI entry point (`npx -y network-ai@7.1.0`)
+- `bin/cli.ts` — CLI entry point (`npx -y network-ai@7.2.0`)
 - `bin/mcp-server.ts` — MCP server (SSE + stdio transport)
-- `bin/console.ts` — Interactive console with pipe mode (`npx -y -p network-ai@7.1.0 network-ai-console`)
+- `bin/console.ts` — Interactive console with pipe mode (`npx -y -p network-ai@7.2.0 network-ai-console`)
 - `scripts/` — Python helper scripts (blackboard, permissions, token management)
 - `types/` — TypeScript declaration files
 - `data/` — Runtime data (gitignored): audit log, pending changes

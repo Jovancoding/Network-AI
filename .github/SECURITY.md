@@ -4,7 +4,8 @@
 
 | Version | Supported |
 |---------|-----------|
-| 7.1.x   | ✅ Yes — full support (current) |
+| 7.2.x   | ✅ Yes — full support (current) |
+| 7.1.x   | ✅ Security fixes only |
 | 7.0.x   | ✅ Security fixes only |
 | 6.0.x   | ✅ Security fixes only (Ed25519-only signatures — upgrade to 7.x for post-quantum) |
 | 5.17.x  | ✅ Security fixes only |
