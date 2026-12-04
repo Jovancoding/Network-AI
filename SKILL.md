@@ -14,7 +14,7 @@ metadata:
     capabilities:
       filesystem: "read/write — project root `swarm-blackboard.md` (blackboard state), `data/pending_changes/<id>.json` (WAL entries), `data/pending_changes/archive/<id>.<status>.json` (committed/aborted change records), `data/audit_log.jsonl`, `data/active_grants.json`, `data/.signing_key`, `data/project-context.json`, `data/task_tracking.json`, `data/agent_health.json`, `data/budget_tracking.json`, `data/swarm_budgets.json`, `data/heartbeats.json`, `data/.blackboard.lock`. All paths are local; no data leaves the local filesystem. When NETWORK_AI_ENV is set, data paths are rooted at `data/<env>/` instead of `data/`. The `--path` argument in blackboard.py is validated against the project root at runtime — paths outside the project directory are rejected (CWE-22)."
       env_vars: "read — NETWORK_AI_ENV only (environment routing for data paths). No other env vars are read and none are written."
-      filesystem_operations: "Local persistent state, all under the project root and data/ (or data/<env>/): create directories; create and overwrite the state files listed above; append to audit_log.jsonl; blackboard.py archives each committed or aborted change to pending_changes/archive/ and then deletes the pending file; revoke_token.py removes revoked or expired entries from active_grants.json. Nothing outside these paths is read, written, or deleted: writes are refused when a directory resolves outside data/ or the target file is a symlink."
+      filesystem_operations: "Local persistent state, all under the project root and data/ (or data/<env>/): create directories; create and overwrite the state files listed above; append to audit_log.jsonl; blackboard.py archives each committed or aborted change to pending_changes/archive/ and then deletes the pending file; revoke_token.py removes revoked or expired entries from active_grants.json. Nothing outside these paths is read, written, or deleted: reads, writes, deletes, and directory creation are refused when the path leaves data/, when any directory on the way (including data/ itself) is a symlink or junction, when the target file is a symlink, or when it has other hard links."
       tools: "Only the six bundled scripts, run via python3 (see allowed-tools), plus reading local state files. No other commands, binaries, or tools are required or invoked."
       shell_exec: "none — the bundled scripts spawn no subprocesses and execute no shell commands."
       tcp_port: "none — the bundled scripts open no sockets and bind no ports."
@@ -82,7 +82,7 @@ The `data/` directory is created automatically on first run. No configuration fi
 
 > **Multi-environment support (v5.4.0):** All six Python scripts read the `NETWORK_AI_ENV` environment variable at startup and accept a `--env <name>` CLI argument. When set, all data paths are routed to `data/<env>/` instead of the root `data/` directory. Use this to isolate dev, staging, and production state. `<name>` must be one of `dev`, `st`, `sit`, `qa`, `sandbox`, `preprod`, `prod`; any other value is rejected.
 >
-> Every write stays inside `data/` (the blackboard file: inside the project root). A directory that resolves outside it, or a symlink at the file being written, is refused instead of followed.
+> Every read and write stays inside `data/` (the blackboard file: inside the project root). A path that leaves it, a symlink or junction at any directory on the way (including `data/` itself), a symlink at the file, or a file with other hard links, is refused instead of followed.
 >
 > ```bash
 > # Run against the dev environment
@@ -787,7 +787,7 @@ The per-finding scan history and documented mitigations for this skill are kept 
 
 ## Bundled Script Inventory
 
-Complete I/O surface of every file in this skill. No script makes network calls, opens sockets, spawns subprocesses, or reads environment variables other than `NETWORK_AI_ENV`. Paths below are under `data/` (or `data/<env>/` when `NETWORK_AI_ENV` / `--env` is one of `dev|st|sit|qa|sandbox|preprod|prod`). Writes that would land outside `data/`, or go through a symlink, are refused.
+Complete I/O surface of every file in this skill. No script makes network calls, opens sockets, spawns subprocesses, or reads environment variables other than `NETWORK_AI_ENV`. Paths below are under `data/` (or `data/<env>/` when `NETWORK_AI_ENV` / `--env` is one of `dev|st|sit|qa|sandbox|preprod|prod`). Reads and writes that would land outside `data/`, go through a symlink or junction (including a linked `data/` directory), or hit a file with other hard links, are refused.
 
 | Script | Purpose | Reads | Writes |
 |---|---|---|---|

@@ -2,10 +2,12 @@
  * test-skill-scripts.ts — regression checks for the ClawHub Python skill
  * scripts that need a real interpreter and a real file system.
  *
- * Covers the SkillSpector "Excessive Agency" findings for scripts/blackboard.py:
+ * Covers the SkillSpector "Excessive Agency" findings for the skill scripts:
  * pending-change files must never be resolved or followed through a symlink,
- * and the containment check must work by path components (a sibling such as
- * pending_changes_extra/ is not "inside" pending_changes/).
+ * the containment check must work by path components (a sibling such as
+ * pending_changes_extra/ is not "inside" pending_changes/), and no script may
+ * read, write, delete, rename, or create anything through a linked data/,
+ * data/<env>/, or inner directory, or write to a file with other hard links.
  *
  * Each check runs against a copy of the script in a temporary project, so the
  * repository's data/ is never touched. File-symlink cases run where the OS
@@ -186,6 +188,172 @@ function testPendingPaths(python: string): void {
   }
 }
 
+const WRITERS: { script: string; write: string }[] = [
+  { script: 'swarm_guard.py', write: 'm._write_confined(target, "x")' },
+  { script: 'revoke_token.py', write: 'm._write_confined(target, "x")' },
+  { script: 'check_permission.py', write: 'm._write_confined(target, "x")' },
+  { script: 'context_manager.py', write: 'import os\nos.close(m._open_confined(target, os.O_WRONLY | os.O_CREAT | os.O_TRUNC))' },
+  { script: 'blackboard.py', write: 'm._write_confined(target, "x")' },
+];
+
+/** Run `body` with module `m` = scripts/<script> of a project; `target` is built from `rel` under the project root. */
+function runScriptPy(python: string, root: string, script: string, rel: string, body: string): { out: Record<string, unknown>; raw: string } {
+  const code = [
+    'import json, sys',
+    'from pathlib import Path',
+    `sys.path.insert(0, ${JSON.stringify(path.join(root, 'scripts'))})`,
+    `import ${script.replace(/\.py$/, '')} as m`,
+    'res = {}',
+    'try:',
+    `    target = m._PROJECT_ROOT.joinpath(*${JSON.stringify(rel.split('/'))})`,
+    ...body.split('\n').map((l) => `    ${l}`),
+    '    res["ok"] = True',
+    'except Exception as e:',
+    '    res["error"] = type(e).__name__ + ": " + str(e)',
+    'print(json.dumps(res, default=str))',
+  ].join('\n');
+  const r = spawnSync(python, ['-c', code], { encoding: 'utf8', timeout: 60_000, env: { ...process.env, NETWORK_AI_ENV: '' } });
+  const raw = `${r.stdout ?? ''}${r.stderr ?? ''}`;
+  try {
+    return { out: JSON.parse((r.stdout ?? '').trim().split('\n').pop() ?? '') as Record<string, unknown>, raw };
+  } catch {
+    return { out: {}, raw };
+  }
+}
+
+const SCRIPTS = ['blackboard.py', 'check_permission.py', 'context_manager.py', 'revoke_token.py', 'swarm_guard.py', 'validate_token.py'];
+
+/** A throwaway project holding every skill script and an empty data/. */
+function withScriptsProject(fn: (root: string, outside: string) => void): void {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'nai-skill-'));
+  const outside = fs.mkdtempSync(path.join(os.tmpdir(), 'nai-skill-outside-'));
+  try {
+    fs.mkdirSync(path.join(root, 'scripts'));
+    for (const s of SCRIPTS) fs.copyFileSync(path.join(__dirname, 'scripts', s), path.join(root, 'scripts', s));
+    fn(root, outside);
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+    fs.rmSync(outside, { recursive: true, force: true });
+  }
+}
+
+function testConfinedReadsDeletesAndLinks(python: string): void {
+  section('All skill scripts: reads, deletes, renames, mkdir, and hard links stay inside data/');
+  const linkType = process.platform === 'win32' ? 'junction' : 'dir';
+  const isPerm = (r: { out: Record<string, unknown> }) => String(r.out['error'] ?? '').includes('PermissionError');
+
+  for (const script of SCRIPTS) {
+    withScriptsProject((root, outside) => {
+      fs.writeFileSync(path.join(outside, 'active_grants.json'), '{"secret": true}');
+      fs.symlinkSync(outside, path.join(root, 'data'), linkType);
+      const r = runScriptPy(python, root, script, 'data/active_grants.json', 'res["text"] = m._read_confined(target)');
+      assert(isPerm(r) && r.out['text'] === undefined, `${script}: a read through a linked data/ is refused`, r.raw.slice(0, 300));
+    });
+  }
+
+  withScriptsProject((root) => {
+    fs.mkdirSync(path.join(root, 'data'));
+    fs.writeFileSync(path.join(root, 'data', 'active_grants.json'), '{"a": 1}');
+    const r = runScriptPy(python, root, 'validate_token.py', 'data/active_grants.json', 'res["text"] = m._read_confined(target)');
+    assert(r.out['text'] === '{"a": 1}', 'normal reads inside a real data/ still work', r.raw.slice(0, 300));
+  });
+
+  for (const { script, write } of WRITERS) {
+    withScriptsProject((root, outside) => {
+      const victim = path.join(outside, 'victim.txt');
+      fs.writeFileSync(victim, 'keep me');
+      fs.mkdirSync(path.join(root, 'data'));
+      fs.linkSync(victim, path.join(root, 'data', 'audit_log.jsonl'));
+      const r = runScriptPy(python, root, script, 'data/audit_log.jsonl', write);
+      assert(isPerm(r) && fs.readFileSync(victim, 'utf8') === 'keep me', `${script}: a hard-linked state file is refused and its other copy is not truncated`, r.raw.slice(0, 300));
+    });
+  }
+
+  withScriptsProject((root, outside) => {
+    const victim = path.join(outside, 'victim.lock');
+    fs.writeFileSync(victim, 'keep me');
+    fs.mkdirSync(path.join(root, 'data'));
+    fs.linkSync(victim, path.join(root, 'data', '.blackboard.lock'));
+    const started = Date.now();
+    const r = runScriptPy(python, root, 'blackboard.py', 'data/.blackboard.lock', 'res["acquired"] = m.FileLock(target, timeout=5).acquire()');
+    assert(isPerm(r) && Date.now() - started < 4_000 && fs.readFileSync(victim, 'utf8') === 'keep me', 'blackboard.py: a hard-linked lock file is refused at once, not retried until timeout', r.raw.slice(0, 300));
+  });
+
+  for (const script of ['blackboard.py', 'check_permission.py']) {
+    withScriptsProject((root, outside) => {
+      fs.writeFileSync(path.join(outside, '.signing_key'), 'k');
+      fs.symlinkSync(outside, path.join(root, 'data'), linkType);
+      const r = runScriptPy(python, root, script, 'data/.signing_key', 'm._unlink_confined(target, missing_ok=True)');
+      assert(isPerm(r) && fs.existsSync(path.join(outside, '.signing_key')), `${script}: a delete through a linked data/ is refused`, r.raw.slice(0, 300));
+    });
+  }
+
+  withScriptsProject((root, outside) => {
+    fs.writeFileSync(path.join(outside, 'x.tmp'), 'new');
+    fs.writeFileSync(path.join(outside, 'board.md'), 'old');
+    fs.symlinkSync(outside, path.join(root, 'data'), linkType);
+    const r = runScriptPy(python, root, 'blackboard.py', 'data/board.md', 'm._replace_confined(target.with_name("x.tmp"), target, m._PROJECT_ROOT)');
+    assert(isPerm(r) && fs.readFileSync(path.join(outside, 'board.md'), 'utf8') === 'old', 'blackboard.py: a rename through a linked data/ is refused', r.raw.slice(0, 300));
+  });
+
+  withScriptsProject((root) => {
+    fs.mkdirSync(path.join(root, 'data'));
+    fs.writeFileSync(path.join(root, 'data', 'b.tmp'), 'new');
+    const r = runScriptPy(python, root, 'blackboard.py', 'data/board.md', 'm._replace_confined(target.with_name("b.tmp"), target, m._PROJECT_ROOT)\nm._unlink_confined(target.with_name("gone"), missing_ok=True)');
+    assert(r.out['ok'] === true && fs.readFileSync(path.join(root, 'data', 'board.md'), 'utf8') === 'new', 'blackboard.py: rename and missing-ok delete inside a real data/ still work', r.raw.slice(0, 300));
+  });
+
+  for (const { script } of WRITERS) {
+    withScriptsProject((root, outside) => {
+      fs.symlinkSync(outside, path.join(root, 'data'), linkType);
+      const r = runScriptPy(python, root, script, 'data/prod/pending_changes', 'm._mkdir_confined(target)');
+      assert(isPerm(r) && fs.readdirSync(outside).length === 0, `${script}: mkdir through a linked data/ is refused, nothing created outside`, r.raw.slice(0, 300));
+    });
+    withScriptsProject((root) => {
+      const r = runScriptPy(python, root, script, 'data/prod/pending_changes', 'm._mkdir_confined(target)');
+      assert(r.out['ok'] === true && fs.statSync(path.join(root, 'data', 'prod', 'pending_changes')).isDirectory(), `${script}: mkdir of nested data/ directories still works`, r.raw.slice(0, 300));
+    });
+  }
+}
+
+function testRedirectedDataDirectory(python: string): void {
+  section('All skill scripts: a redirected data/ directory is refused (ClawHub "write helper follows a symlinked data directory")');
+  const linkType = process.platform === 'win32' ? 'junction' : 'dir';
+  for (const { script, write } of WRITERS) {
+    for (const [label, linkRel, fileRel] of [
+      ['data/ itself', 'data', 'data/audit_log.jsonl'],
+      ['data/<env>/', 'data/prod', 'data/prod/audit_log.jsonl'],
+      ['a directory inside data/', 'data/pending_changes', 'data/pending_changes/x.json'],
+    ] as const) {
+      const root = fs.mkdtempSync(path.join(os.tmpdir(), 'nai-skill-'));
+      const outside = fs.mkdtempSync(path.join(os.tmpdir(), 'nai-skill-outside-'));
+      try {
+        fs.mkdirSync(path.join(root, 'scripts'));
+        fs.copyFileSync(path.join(__dirname, 'scripts', script), path.join(root, 'scripts', script));
+        fs.mkdirSync(path.dirname(path.join(root, linkRel)), { recursive: true });
+        fs.symlinkSync(outside, path.join(root, linkRel), linkType);
+        const r = runScriptPy(python, root, script, fileRel, write);
+        assert(String(r.out['error'] ?? '').includes('PermissionError') && fs.readdirSync(outside).length === 0, `${script}: write through a linked ${label} is refused, nothing lands outside`, r.raw.slice(0, 300));
+      } finally {
+        fs.rmSync(root, { recursive: true, force: true });
+        fs.rmSync(outside, { recursive: true, force: true });
+      }
+    }
+    const ok = fs.mkdtempSync(path.join(os.tmpdir(), 'nai-skill-'));
+    try {
+      fs.mkdirSync(path.join(ok, 'scripts'));
+      fs.copyFileSync(path.join(__dirname, 'scripts', script), path.join(ok, 'scripts', script));
+      fs.mkdirSync(path.join(ok, 'data', 'prod'), { recursive: true });
+      const r = runScriptPy(python, ok, script, 'data/prod/audit_log.jsonl', write);
+      assert(r.out['ok'] === true && fs.existsSync(path.join(ok, 'data', 'prod', 'audit_log.jsonl')), `${script}: normal writes inside a real data/ still work`, r.raw.slice(0, 300));
+      const esc = runScriptPy(python, ok, script, 'data/../escape.json', write);
+      assert(String(esc.out['error'] ?? '').includes('PermissionError') && !fs.existsSync(path.join(ok, 'escape.json')), `${script}: ".." out of data/ is refused`, esc.raw.slice(0, 300));
+    } finally {
+      fs.rmSync(ok, { recursive: true, force: true });
+    }
+  }
+}
+
 function main(): void {
   process.stdout.write('ClawHub skill scripts — file-system safety\n');
   const python = findPython();
@@ -193,6 +361,8 @@ function main(): void {
     pass('skipped: no Python 3 interpreter found');
   } else {
     testPendingPaths(python);
+    testRedirectedDataDirectory(python);
+    testConfinedReadsDeletesAndLinks(python);
   }
   process.stdout.write(`\n${passed} passed, ${failed} failed\n`);
   if (failed > 0) {

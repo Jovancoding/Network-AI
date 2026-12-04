@@ -3,8 +3,9 @@
 # All I/O is local file operations only:
 #   READS:  data[/<env>]/active_grants.json, data[/<env>]/.signing_key
 #   WRITES: none
+# Reads stay inside data/ and never follow a symlink or junction at the file or at any directory on the way.
 #   <env> must be one of dev|st|sit|qa|sandbox|preprod|prod (anything else is rejected).
-# Imports used: argparse, json, os, sys, hmac, hashlib, datetime, pathlib, typing
+# Imports used: argparse, errno, json, os, stat, sys, hmac, hashlib, datetime, pathlib, typing
 # Standard library only; no networking or process-spawning modules are imported.
 """
 Validate Grant Token
@@ -21,14 +22,17 @@ Example:
 import argparse
 import hashlib
 import hmac
+import errno
 import json
 import os
+import stat
 import sys
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Optional
 
-_DATA_ROOT = Path(__file__).resolve().parent.parent / "data"
+_PROJECT_ROOT = Path(__file__).resolve().parent.parent
+_DATA_ROOT = _PROJECT_ROOT / "data"
 
 # The only environments a data/<env>/ directory is used for.
 _ENVIRONMENTS = ("dev", "st", "sit", "qa", "sandbox", "preprod", "prod")
@@ -46,6 +50,124 @@ def _resolve_data_dir(env: str = "") -> Path:
         f"Unknown environment {requested!r}; expected one of: {', '.join(_ENVIRONMENTS)}"
     )
 
+_O_NOFOLLOW = getattr(os, "O_NOFOLLOW", 0)
+_O_BINARY = getattr(os, "O_BINARY", 0)
+_O_DIRECTORY = getattr(os, "O_DIRECTORY", 0)
+_O_NONBLOCK = getattr(os, "O_NONBLOCK", 0)  # a planted FIFO cannot stall the open
+# Where the OS supports it (Linux, macOS), every file operation walks each
+# directory from the project root with O_NOFOLLOW, so no directory on the way
+# can be swapped for a link between the check and the operation.
+_WALK_WITH_DIR_FD = bool(
+    _O_NOFOLLOW and _O_DIRECTORY
+    and all(f in os.supports_dir_fd for f in (os.open, os.mkdir, os.unlink, os.rename))
+)
+
+
+def _is_link(p: Path) -> bool:
+    """True for a symlink or a Windows junction; entries that cannot be inspected count as links."""
+    try:
+        if p.is_symlink():
+            return True
+        is_junction = getattr(p, "is_junction", None)  # Python 3.12+
+        return bool(is_junction and is_junction())
+    except OSError:
+        return True
+
+
+def _require_inside(directory: Path, root: Path) -> None:
+    """Refuse `directory` unless it lies under `root` and no directory from the
+    project root down to it is a symlink or junction. A redirected data/ (or
+    data/<env>/) is refused too: the check never resolves links to decide what
+    is inside."""
+    lexical = Path(os.path.abspath(directory))
+    try:
+        lexical.relative_to(os.path.abspath(root))
+        parts = lexical.relative_to(_PROJECT_ROOT).parts
+    except ValueError:
+        raise PermissionError(f"Refusing to access outside {root}: {directory}") from None
+    current = _PROJECT_ROOT
+    for part in parts:
+        current = current / part
+        if _is_link(current):
+            raise PermissionError(f"Refusing to go through a linked directory: {current}")
+    # Backstop for any other redirection (e.g. junctions on older Python versions).
+    if os.path.lexists(lexical) and os.path.normcase(os.path.realpath(lexical)) != os.path.normcase(str(lexical)):
+        raise PermissionError(f"Refusing to go through a redirected directory: {directory}")
+
+
+def _check_confined(path: Path, root: Path) -> None:
+    """Refuse `path` unless its directory passes `_require_inside` and it is not a link."""
+    _require_inside(path.parent, root)
+    if _is_link(path):
+        raise PermissionError(f"Refusing to follow a symlink: {path}")
+
+
+def _open_dir(name: str, dir_fd: int) -> int:
+    """Open one directory level below `dir_fd` without following a link."""
+    try:
+        return os.open(name, os.O_RDONLY | _O_DIRECTORY | _O_NOFOLLOW, dir_fd=dir_fd)
+    except OSError as exc:
+        if exc.errno in (errno.ELOOP, errno.ENOTDIR):
+            raise PermissionError(f"Refusing to go through a linked directory: {name}") from None
+        raise
+
+
+def _parent_fd(path: Path) -> "tuple[int, str]":
+    """Walk from the project root to the directory holding `path`; return (directory fd, name)."""
+    parts = Path(os.path.abspath(path)).relative_to(_PROJECT_ROOT).parts
+    dir_fd = os.open(_PROJECT_ROOT, os.O_RDONLY | _O_DIRECTORY)
+    try:
+        for part in parts[:-1]:
+            next_fd = _open_dir(part, dir_fd)
+            os.close(dir_fd)
+            dir_fd = next_fd
+    except BaseException:
+        os.close(dir_fd)
+        raise
+    return dir_fd, parts[-1]
+
+
+def _open_confined(path: Path, flags: int, root: Path = _DATA_ROOT) -> int:
+    """Open a regular file inside `root` without following a link at any level.
+    A file with other hard links is refused before anything is written: any
+    truncation happens only after that check."""
+    _check_confined(path, root)
+    truncate = bool(flags & os.O_TRUNC)
+    flags = (flags & ~os.O_TRUNC) | _O_NOFOLLOW | _O_BINARY | _O_NONBLOCK
+    try:
+        if _WALK_WITH_DIR_FD:
+            dir_fd, name = _parent_fd(path)
+            try:
+                fd = os.open(name, flags, 0o600, dir_fd=dir_fd)
+            finally:
+                os.close(dir_fd)
+        else:
+            fd = os.open(path, flags, 0o600)
+    except OSError as exc:
+        if exc.errno == errno.ELOOP:
+            raise PermissionError(f"Refusing to follow a symlink: {path}") from None
+        raise
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise PermissionError(f"Refusing a path that is not a regular file: {path}")
+        if st.st_nlink > 1:
+            raise PermissionError(f"Refusing a file with other hard links: {path}")
+        if truncate:
+            os.ftruncate(fd, 0)
+    except BaseException:
+        os.close(fd)
+        raise
+    return fd
+
+
+def _read_confined(path: Path, root: Path = _DATA_ROOT) -> str:
+    """Read a UTF-8 text file inside `root` (same rules as `_open_confined`)."""
+    fd = _open_confined(path, os.O_RDONLY, root)
+    with os.fdopen(fd, "r", encoding="utf-8") as fh:
+        return fh.read()
+
+
 GRANTS_FILE = _resolve_data_dir() / "active_grants.json"
 
 
@@ -58,7 +180,7 @@ def _load_signing_key() -> "Optional[bytes]":
     if not key_file.exists():
         return None
     try:
-        return bytes.fromhex(key_file.read_text().strip())
+        return bytes.fromhex(_read_confined(key_file).strip())
     except (ValueError, OSError):
         return None
 
@@ -98,7 +220,7 @@ def validate_token(token: str) -> dict[str, Any]:
         }
     
     try:
-        grants = json.loads(GRANTS_FILE.read_text())
+        grants = json.loads(_read_confined(GRANTS_FILE))
     except json.JSONDecodeError:
         return {
             "valid": False,

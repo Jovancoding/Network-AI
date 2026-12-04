@@ -11,16 +11,21 @@
 #   is set or --env is passed. <env> must be one of dev|st|sit|qa|sandbox|preprod|prod
 #   (anything else is rejected); the directory name comes from that fixed list,
 #   never from the caller's input.
-# Every write goes through _open_confined(): the file's real parent directory must
-# sit inside data/ (or the project root, for --path), and a symlink at the file
-# itself is refused (O_NOFOLLOW where the OS provides it). A planted symlink can
-# therefore never redirect the lock, pending, archive, or blackboard writes.
+# Every read and write goes through _open_confined(), and every delete, rename,
+# and mkdir through the matching *_confined helper: the file must lie inside data/
+# (or the project root, for --path), no directory from the project root down to it
+# may be a symlink or junction (so a redirected data/ or data/<env>/ is refused),
+# a symlink at the file itself is refused, and a file with other hard links is
+# refused before anything is truncated or written. On Linux and macOS each
+# directory is opened in turn with O_NOFOLLOW, so a link swapped in after the
+# check is refused too. A planted link can therefore never redirect the lock,
+# pending, archive, or blackboard writes.
 # --path controls the blackboard file path only and is validated against the project
 # root directory; paths outside the project directory are rejected (CWE-22).
 # Lock files and pending-change files always resolve from the active env-scoped
 # data directory regardless of --path; only the main blackboard file path is
 # affected by --path.
-# Imports used: argparse, json, os, re, sys, time, hashlib, datetime, pathlib,
+# Imports used: argparse, errno, json, os, re, stat, sys, time, hashlib, datetime, pathlib,
 #               typing, contextlib, fcntl (Unix) / msvcrt (Windows) for OS file locks only
 # Standard library only; no networking or process-spawning modules are imported.
 """
@@ -63,6 +68,7 @@ Examples:
 """
 
 import argparse
+import errno
 import json
 import os
 import re
@@ -110,27 +116,183 @@ def _resolve_data_dir(env: str = "") -> Path:
 
 _O_NOFOLLOW = getattr(os, "O_NOFOLLOW", 0)
 _O_BINARY = getattr(os, "O_BINARY", 0)
+_O_DIRECTORY = getattr(os, "O_DIRECTORY", 0)
+_O_NONBLOCK = getattr(os, "O_NONBLOCK", 0)  # a planted FIFO cannot stall the open
+# Where the OS supports it (Linux, macOS), every file operation walks each
+# directory from the project root with O_NOFOLLOW, so no directory on the way
+# can be swapped for a link between the check and the operation.
+_WALK_WITH_DIR_FD = bool(
+    _O_NOFOLLOW and _O_DIRECTORY
+    and all(f in os.supports_dir_fd for f in (os.open, os.mkdir, os.unlink, os.rename))
+)
+
+
+def _is_link(p: Path) -> bool:
+    """True for a symlink or a Windows junction; entries that cannot be inspected count as links."""
+    try:
+        if p.is_symlink():
+            return True
+        is_junction = getattr(p, "is_junction", None)  # Python 3.12+
+        return bool(is_junction and is_junction())
+    except OSError:
+        return True
 
 
 def _require_inside(directory: Path, root: Path) -> None:
-    """Refuse `directory` unless, with symlinks resolved, it is `root` or beneath it."""
-    real_root = root.resolve()
-    real_dir = directory.resolve()
-    if real_dir != real_root and real_root not in real_dir.parents:
-        raise PermissionError(f"Refusing to write outside {real_root}: {directory}")
+    """Refuse `directory` unless it lies under `root` and no directory from the
+    project root down to it is a symlink or junction. A redirected data/ (or
+    data/<env>/) is refused too: the check never resolves links to decide what
+    is inside."""
+    lexical = Path(os.path.abspath(directory))
+    try:
+        lexical.relative_to(os.path.abspath(root))
+        parts = lexical.relative_to(_PROJECT_ROOT).parts
+    except ValueError:
+        raise PermissionError(f"Refusing to access outside {root}: {directory}") from None
+    current = _PROJECT_ROOT
+    for part in parts:
+        current = current / part
+        if _is_link(current):
+            raise PermissionError(f"Refusing to go through a linked directory: {current}")
+    # Backstop for any other redirection (e.g. junctions on older Python versions).
+    if os.path.lexists(lexical) and os.path.normcase(os.path.realpath(lexical)) != os.path.normcase(str(lexical)):
+        raise PermissionError(f"Refusing to go through a redirected directory: {directory}")
 
 
 def _check_confined(path: Path, root: Path) -> None:
-    """Refuse `path` unless its real parent is inside `root` and it is not a symlink."""
+    """Refuse `path` unless its directory passes `_require_inside` and it is not a link."""
     _require_inside(path.parent, root)
-    if path.is_symlink():
-        raise PermissionError(f"Refusing to write through a symlink: {path}")
+    if _is_link(path):
+        raise PermissionError(f"Refusing to follow a symlink: {path}")
+
+
+def _open_dir(name: str, dir_fd: int) -> int:
+    """Open one directory level below `dir_fd` without following a link."""
+    try:
+        return os.open(name, os.O_RDONLY | _O_DIRECTORY | _O_NOFOLLOW, dir_fd=dir_fd)
+    except OSError as exc:
+        if exc.errno in (errno.ELOOP, errno.ENOTDIR):
+            raise PermissionError(f"Refusing to go through a linked directory: {name}") from None
+        raise
+
+
+def _parent_fd(path: Path) -> "tuple[int, str]":
+    """Walk from the project root to the directory holding `path`; return (directory fd, name)."""
+    parts = Path(os.path.abspath(path)).relative_to(_PROJECT_ROOT).parts
+    dir_fd = os.open(_PROJECT_ROOT, os.O_RDONLY | _O_DIRECTORY)
+    try:
+        for part in parts[:-1]:
+            next_fd = _open_dir(part, dir_fd)
+            os.close(dir_fd)
+            dir_fd = next_fd
+    except BaseException:
+        os.close(dir_fd)
+        raise
+    return dir_fd, parts[-1]
 
 
 def _open_confined(path: Path, flags: int, root: Path = _DATA_ROOT) -> int:
-    """Open `path` for writing without leaving `root` or following a symlink."""
+    """Open a regular file inside `root` without following a link at any level.
+    A file with other hard links is refused before anything is written: any
+    truncation happens only after that check."""
     _check_confined(path, root)
-    return os.open(path, flags | _O_NOFOLLOW | _O_BINARY, 0o600)
+    truncate = bool(flags & os.O_TRUNC)
+    flags = (flags & ~os.O_TRUNC) | _O_NOFOLLOW | _O_BINARY | _O_NONBLOCK
+    try:
+        if _WALK_WITH_DIR_FD:
+            dir_fd, name = _parent_fd(path)
+            try:
+                fd = os.open(name, flags, 0o600, dir_fd=dir_fd)
+            finally:
+                os.close(dir_fd)
+        else:
+            fd = os.open(path, flags, 0o600)
+    except OSError as exc:
+        if exc.errno == errno.ELOOP:
+            raise PermissionError(f"Refusing to follow a symlink: {path}") from None
+        raise
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise PermissionError(f"Refusing a path that is not a regular file: {path}")
+        if st.st_nlink > 1:
+            raise PermissionError(f"Refusing a file with other hard links: {path}")
+        if truncate:
+            os.ftruncate(fd, 0)
+    except BaseException:
+        os.close(fd)
+        raise
+    return fd
+
+
+def _read_confined(path: Path, root: Path = _DATA_ROOT) -> str:
+    """Read a UTF-8 text file inside `root` (same rules as `_open_confined`)."""
+    fd = _open_confined(path, os.O_RDONLY, root)
+    with os.fdopen(fd, "r", encoding="utf-8") as fh:
+        return fh.read()
+
+def _mkdir_confined(directory: Path, root: Path = _DATA_ROOT) -> None:
+    """Create `directory` and its parents one level at a time, never through a link."""
+    _require_inside(directory, root)
+    parts = Path(os.path.abspath(directory)).relative_to(_PROJECT_ROOT).parts
+    if _WALK_WITH_DIR_FD:
+        dir_fd = os.open(_PROJECT_ROOT, os.O_RDONLY | _O_DIRECTORY)
+        try:
+            for part in parts:
+                try:
+                    os.mkdir(part, dir_fd=dir_fd)
+                except FileExistsError:
+                    pass
+                next_fd = _open_dir(part, dir_fd)
+                os.close(dir_fd)
+                dir_fd = next_fd
+        finally:
+            os.close(dir_fd)
+        return
+    current = _PROJECT_ROOT
+    for part in parts:
+        current = current / part
+        try:
+            os.mkdir(current)
+        except FileExistsError:
+            pass
+        _require_inside(current, _PROJECT_ROOT)
+    _require_inside(directory, root)
+
+def _unlink_confined(path: Path, root: Path = _DATA_ROOT, missing_ok: bool = False) -> None:
+    """Remove the entry `path` inside `root`. A link there is removed itself, not
+    its target, and no directory on the way is followed."""
+    _require_inside(path.parent, root)
+    try:
+        if _WALK_WITH_DIR_FD:
+            dir_fd, name = _parent_fd(path)
+            try:
+                os.unlink(name, dir_fd=dir_fd)
+            finally:
+                os.close(dir_fd)
+        else:
+            os.unlink(path)
+    except FileNotFoundError:
+        if not missing_ok:
+            raise
+
+def _replace_confined(src: Path, dst: Path, root: Path = _DATA_ROOT) -> None:
+    """Atomically rename `src` over `dst`, both inside `root`, without following
+    a link at any directory on the way."""
+    _require_inside(src.parent, root)
+    _require_inside(dst.parent, root)
+    if not _WALK_WITH_DIR_FD:
+        os.replace(src, dst)
+        return
+    src_fd, src_name = _parent_fd(src)
+    try:
+        dst_fd, dst_name = _parent_fd(dst)
+        try:
+            os.rename(src_name, dst_name, src_dir_fd=src_fd, dst_dir_fd=dst_fd)
+        finally:
+            os.close(dst_fd)
+    finally:
+        os.close(src_fd)
 
 
 def _write_confined(path: Path, text: str, root: Path = _DATA_ROOT,
@@ -163,7 +325,7 @@ class FileLock:
         self.timeout = timeout
         self.lock_file: Optional[Any] = None
         _check_confined(self.lock_path, _DATA_ROOT)
-        self.lock_path.parent.mkdir(parents=True, exist_ok=True)
+        _mkdir_confined(self.lock_path.parent)
     
     def acquire(self) -> bool:
         """Acquire the lock with timeout."""
@@ -173,7 +335,7 @@ class FileLock:
         while True:
             try:
                 # No O_TRUNC: opening never truncates a file another process holds locked.
-                fd = os.open(self.lock_path, os.O_RDWR | os.O_CREAT | _O_NOFOLLOW | _O_BINARY, 0o600)
+                fd = _open_confined(self.lock_path, os.O_RDWR | os.O_CREAT)
                 self.lock_file = os.fdopen(fd, "r+", encoding="utf-8")
                 
                 if _fcntl is not None:
@@ -194,10 +356,12 @@ class FileLock:
                 self.lock_file.flush()
                 return True
                 
-            except (BlockingIOError, OSError):
+            except (BlockingIOError, OSError) as exc:
                 if self.lock_file:
                     self.lock_file.close()
                     self.lock_file = None
+                if isinstance(exc, PermissionError) and exc.errno is None:
+                    raise  # a confinement refusal (link, hard link), not lock contention
                 if time.time() - start_time > self.timeout:
                     return False
                 time.sleep(LOCK_RETRY_INTERVAL)
@@ -246,14 +410,14 @@ class SharedBlackboard:
         # Check before mkdir so a symlinked directory cannot create folders elsewhere.
         _require_inside(self.pending_dir / "archive", _DATA_ROOT)
         _check_confined(self.path, _PROJECT_ROOT)
-        self.pending_dir.mkdir(parents=True, exist_ok=True)
+        _mkdir_confined(self.pending_dir)
         self._initialize()
         self._load_from_disk()
     
     def _initialize(self):
         """Create blackboard file if it doesn't exist."""
         if not self.path.exists():
-            self.path.parent.mkdir(parents=True, exist_ok=True)
+            _mkdir_confined(self.path.parent, _PROJECT_ROOT)
             initial_content = f"""# Swarm Blackboard
 Last Updated: {datetime.now(timezone.utc).isoformat()}
 
@@ -282,7 +446,7 @@ Last Updated: {datetime.now(timezone.utc).isoformat()}
         so a locked write never persists stale state.
         """
         try:
-            content = self.path.read_text(encoding="utf-8")
+            content = _read_confined(self.path, _PROJECT_ROOT)
             fresh: dict[str, dict[str, Any]] = {}
             
             # Parse Knowledge Cache section
@@ -343,10 +507,10 @@ Last Updated: {datetime.now(timezone.utc).isoformat()}
         
         # Readers never see a half-written file: write a temp file, then rename over.
         tmp = self.path.with_name(f"{self.path.name}.{os.getpid()}.tmp")
-        tmp.unlink(missing_ok=True)  # a stale tmp (or a planted link) is removed, never followed
+        _unlink_confined(tmp, _PROJECT_ROOT, missing_ok=True)  # a stale tmp (or a planted link) is removed, never followed
         _write_confined(tmp, "\n".join(sections), _PROJECT_ROOT, exclusive=True)
         _check_confined(self.path, _PROJECT_ROOT)
-        os.replace(tmp, self.path)  # replaces the directory entry; never writes through a link
+        _replace_confined(tmp, self.path, _PROJECT_ROOT)  # replaces the directory entry; never writes through a link
     
     def _is_expired(self, entry: dict[str, Any]) -> bool:
         """Check if an entry has expired based on TTL."""
@@ -461,7 +625,7 @@ Last Updated: {datetime.now(timezone.utc).isoformat()}
     @staticmethod
     def _read_pending(path: Path) -> dict[str, Any]:
         """Read a pending file without following a symlink."""
-        fd = os.open(path, os.O_RDONLY | _O_NOFOLLOW | _O_BINARY)
+        fd = _open_confined(path, os.O_RDONLY)
         try:
             if not stat.S_ISREG(os.fstat(fd).st_mode):
                 raise PermissionError(f"Refusing pending entry that is not a regular file: {path}")
@@ -484,12 +648,12 @@ Last Updated: {datetime.now(timezone.utc).isoformat()}
         safe_id = self._sanitize_change_id(change_set["change_id"])
         archive_dir = self.pending_dir / "archive"
         _require_inside(archive_dir, _DATA_ROOT)
-        archive_dir.mkdir(exist_ok=True)
+        _mkdir_confined(archive_dir)
         _write_confined(archive_dir / f"{safe_id}.{outcome}.json", json.dumps(change_set, indent=2))
         # Re-check without following links; unlinking then removes the entry itself, never a link target.
         self._pending_exists(pending_file)
         _require_inside(pending_file.parent, _DATA_ROOT)
-        pending_file.unlink()
+        _unlink_confined(pending_file)
 
     def propose_change(self, change_id: str, key: str, value: Any, 
                        source_agent: str = "unknown", ttl: Optional[int] = None,

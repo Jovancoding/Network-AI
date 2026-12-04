@@ -4,8 +4,8 @@
 #   READS:  data[/<env>]/active_grants.json, data[/<env>]/audit_log.jsonl
 #   WRITES: data[/<env>]/active_grants.json, data[/<env>]/audit_log.jsonl
 #   <env> must be one of dev|st|sit|qa|sandbox|preprod|prod (anything else is
-#   rejected). Writes must stay inside data/ and never follow a symlink.
-# Imports used: argparse, json, os, sys, datetime, pathlib, typing
+#   rejected). Every read, write, delete, and mkdir stays inside data/ and never follows a symlink or junction - neither at the file nor at data/, data/<env>/, or any directory in between - and a file with extra hard links is refused before it is written.
+# Imports used: argparse, errno, json, os, stat, sys, datetime, pathlib, typing
 # Standard library only; no networking or process-spawning modules are imported.
 """
 Revoke Grant Token & TTL Enforcement
@@ -23,15 +23,18 @@ Example:
 """
 
 import argparse
+import errno
 import json
 import os
+import stat
 import sys
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
 
-_DATA_ROOT = Path(__file__).resolve().parent.parent / "data"
+_PROJECT_ROOT = Path(__file__).resolve().parent.parent
+_DATA_ROOT = _PROJECT_ROOT / "data"
 
 # The only environments a data/<env>/ directory is used for.
 _ENVIRONMENTS = ("dev", "st", "sit", "qa", "sandbox", "preprod", "prod")
@@ -52,18 +55,154 @@ def _resolve_data_dir(env: str = "") -> Path:
 
 _O_NOFOLLOW = getattr(os, "O_NOFOLLOW", 0)
 _O_BINARY = getattr(os, "O_BINARY", 0)
+_O_DIRECTORY = getattr(os, "O_DIRECTORY", 0)
+_O_NONBLOCK = getattr(os, "O_NONBLOCK", 0)  # a planted FIFO cannot stall the open
+# Where the OS supports it (Linux, macOS), every file operation walks each
+# directory from the project root with O_NOFOLLOW, so no directory on the way
+# can be swapped for a link between the check and the operation.
+_WALK_WITH_DIR_FD = bool(
+    _O_NOFOLLOW and _O_DIRECTORY
+    and all(f in os.supports_dir_fd for f in (os.open, os.mkdir, os.unlink, os.rename))
+)
+
+
+def _is_link(p: Path) -> bool:
+    """True for a symlink or a Windows junction; entries that cannot be inspected count as links."""
+    try:
+        if p.is_symlink():
+            return True
+        is_junction = getattr(p, "is_junction", None)  # Python 3.12+
+        return bool(is_junction and is_junction())
+    except OSError:
+        return True
+
+
+def _require_inside(directory: Path, root: Path) -> None:
+    """Refuse `directory` unless it lies under `root` and no directory from the
+    project root down to it is a symlink or junction. A redirected data/ (or
+    data/<env>/) is refused too: the check never resolves links to decide what
+    is inside."""
+    lexical = Path(os.path.abspath(directory))
+    try:
+        lexical.relative_to(os.path.abspath(root))
+        parts = lexical.relative_to(_PROJECT_ROOT).parts
+    except ValueError:
+        raise PermissionError(f"Refusing to access outside {root}: {directory}") from None
+    current = _PROJECT_ROOT
+    for part in parts:
+        current = current / part
+        if _is_link(current):
+            raise PermissionError(f"Refusing to go through a linked directory: {current}")
+    # Backstop for any other redirection (e.g. junctions on older Python versions).
+    if os.path.lexists(lexical) and os.path.normcase(os.path.realpath(lexical)) != os.path.normcase(str(lexical)):
+        raise PermissionError(f"Refusing to go through a redirected directory: {directory}")
+
+
+def _check_confined(path: Path, root: Path) -> None:
+    """Refuse `path` unless its directory passes `_require_inside` and it is not a link."""
+    _require_inside(path.parent, root)
+    if _is_link(path):
+        raise PermissionError(f"Refusing to follow a symlink: {path}")
+
+
+def _open_dir(name: str, dir_fd: int) -> int:
+    """Open one directory level below `dir_fd` without following a link."""
+    try:
+        return os.open(name, os.O_RDONLY | _O_DIRECTORY | _O_NOFOLLOW, dir_fd=dir_fd)
+    except OSError as exc:
+        if exc.errno in (errno.ELOOP, errno.ENOTDIR):
+            raise PermissionError(f"Refusing to go through a linked directory: {name}") from None
+        raise
+
+
+def _parent_fd(path: Path) -> "tuple[int, str]":
+    """Walk from the project root to the directory holding `path`; return (directory fd, name)."""
+    parts = Path(os.path.abspath(path)).relative_to(_PROJECT_ROOT).parts
+    dir_fd = os.open(_PROJECT_ROOT, os.O_RDONLY | _O_DIRECTORY)
+    try:
+        for part in parts[:-1]:
+            next_fd = _open_dir(part, dir_fd)
+            os.close(dir_fd)
+            dir_fd = next_fd
+    except BaseException:
+        os.close(dir_fd)
+        raise
+    return dir_fd, parts[-1]
+
+
+def _open_confined(path: Path, flags: int, root: Path = _DATA_ROOT) -> int:
+    """Open a regular file inside `root` without following a link at any level.
+    A file with other hard links is refused before anything is written: any
+    truncation happens only after that check."""
+    _check_confined(path, root)
+    truncate = bool(flags & os.O_TRUNC)
+    flags = (flags & ~os.O_TRUNC) | _O_NOFOLLOW | _O_BINARY | _O_NONBLOCK
+    try:
+        if _WALK_WITH_DIR_FD:
+            dir_fd, name = _parent_fd(path)
+            try:
+                fd = os.open(name, flags, 0o600, dir_fd=dir_fd)
+            finally:
+                os.close(dir_fd)
+        else:
+            fd = os.open(path, flags, 0o600)
+    except OSError as exc:
+        if exc.errno == errno.ELOOP:
+            raise PermissionError(f"Refusing to follow a symlink: {path}") from None
+        raise
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise PermissionError(f"Refusing a path that is not a regular file: {path}")
+        if st.st_nlink > 1:
+            raise PermissionError(f"Refusing a file with other hard links: {path}")
+        if truncate:
+            os.ftruncate(fd, 0)
+    except BaseException:
+        os.close(fd)
+        raise
+    return fd
+
+
+def _read_confined(path: Path, root: Path = _DATA_ROOT) -> str:
+    """Read a UTF-8 text file inside `root` (same rules as `_open_confined`)."""
+    fd = _open_confined(path, os.O_RDONLY, root)
+    with os.fdopen(fd, "r", encoding="utf-8") as fh:
+        return fh.read()
+
+def _mkdir_confined(directory: Path, root: Path = _DATA_ROOT) -> None:
+    """Create `directory` and its parents one level at a time, never through a link."""
+    _require_inside(directory, root)
+    parts = Path(os.path.abspath(directory)).relative_to(_PROJECT_ROOT).parts
+    if _WALK_WITH_DIR_FD:
+        dir_fd = os.open(_PROJECT_ROOT, os.O_RDONLY | _O_DIRECTORY)
+        try:
+            for part in parts:
+                try:
+                    os.mkdir(part, dir_fd=dir_fd)
+                except FileExistsError:
+                    pass
+                next_fd = _open_dir(part, dir_fd)
+                os.close(dir_fd)
+                dir_fd = next_fd
+        finally:
+            os.close(dir_fd)
+        return
+    current = _PROJECT_ROOT
+    for part in parts:
+        current = current / part
+        try:
+            os.mkdir(current)
+        except FileExistsError:
+            pass
+        _require_inside(current, _PROJECT_ROOT)
+    _require_inside(directory, root)
 
 
 def _write_confined(path: Path, text: str, append: bool = False) -> None:
-    """Write or append `text` inside data/ only, never through a symlink."""
-    real_root = _DATA_ROOT.resolve()
-    real_dir = path.parent.resolve()
-    if real_dir != real_root and real_root not in real_dir.parents:
-        raise PermissionError(f"Refusing to write outside {real_root}: {path}")
-    if path.is_symlink():
-        raise PermissionError(f"Refusing to write through a symlink: {path}")
+    """Write or append `text` inside data/ only, never through a link."""
     flags = os.O_WRONLY | os.O_CREAT | (os.O_APPEND if append else os.O_TRUNC)
-    fd = os.open(path, flags | _O_NOFOLLOW | _O_BINARY, 0o600)
+    fd = _open_confined(path, flags)
     with os.fdopen(fd, "a" if append else "w", encoding="utf-8") as fh:
         fh.write(text)
 
@@ -74,7 +213,7 @@ AUDIT_LOG = _resolve_data_dir() / "audit_log.jsonl"
 
 def log_audit(action: str, details: dict[str, Any]) -> None:
     """Append entry to audit log."""
-    AUDIT_LOG.parent.mkdir(parents=True, exist_ok=True)
+    _mkdir_confined(AUDIT_LOG.parent)
     entry: dict[str, Any] = {
         "timestamp": datetime.now(timezone.utc).isoformat(),
         "action": action,
@@ -92,7 +231,7 @@ def revoke_token(token: str) -> dict[str, Any]:
         }
     
     try:
-        grants = json.loads(GRANTS_FILE.read_text())
+        grants = json.loads(_read_confined(GRANTS_FILE))
     except json.JSONDecodeError:
         return {
             "revoked": False,
@@ -139,7 +278,7 @@ def list_expired_tokens() -> dict[str, Any]:
         return {"expired_tokens": [], "total_grants": 0}
     
     try:
-        grants = json.loads(GRANTS_FILE.read_text())
+        grants = json.loads(_read_confined(GRANTS_FILE))
     except json.JSONDecodeError:
         return {"error": "Invalid grants file"}
     
@@ -173,7 +312,7 @@ def cleanup_expired_tokens() -> dict[str, Any]:
         }
     
     try:
-        grants = json.loads(GRANTS_FILE.read_text())
+        grants = json.loads(_read_confined(GRANTS_FILE))
     except json.JSONDecodeError:
         return {
             "cleaned": 0,
