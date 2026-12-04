@@ -4,7 +4,7 @@
  * Imports core classes directly (Option B: no server required).
  *
  * Usage:
- *   npx -y network-ai@7.3.0 <command> [options]
+ *   npx -y network-ai@7.3.1 <command> [options]
  *   network-ai <command> [options]      (after npm install -g network-ai)
  */
 

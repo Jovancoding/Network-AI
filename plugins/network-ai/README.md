@@ -23,7 +23,7 @@ The MCP server runs **locally** over stdio and keeps its state and audit log on 
 The plugin starts the Network-AI MCP server with an exact, pinned version:
 
 ```
-npx -y -p network-ai@7.3.0 network-ai-server --stdio
+npx -y -p network-ai@7.3.1 network-ai-server --stdio
 ```
 
 Requirements: Node.js 20.19 or later.

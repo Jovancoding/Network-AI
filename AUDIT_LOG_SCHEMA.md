@@ -1,4 +1,4 @@
-# Audit Log Schema — Network-AI v7.3.0
+# Audit Log Schema — Network-AI v7.3.1
 
 Network-AI writes a JSONL audit trail during permission management and swarm execution. This document describes every field and event type.
 
