@@ -196,7 +196,7 @@ def _mkdir_confined(directory: Path, root: Path = _DATA_ROOT) -> None:
                 try:
                     os.mkdir(part, dir_fd=dir_fd)
                 except FileExistsError:
-                    pass
+                    pass  # already there; _open_dir below refuses it unless it is a real directory
                 next_fd = _open_dir(part, dir_fd)
                 os.close(dir_fd)
                 dir_fd = next_fd
@@ -209,7 +209,7 @@ def _mkdir_confined(directory: Path, root: Path = _DATA_ROOT) -> None:
         try:
             os.mkdir(current)
         except FileExistsError:
-            pass
+            pass  # already there; _require_inside below refuses it if it is a link
         _require_inside(current, _PROJECT_ROOT)
     _require_inside(directory, root)
 
