@@ -27,10 +27,14 @@ import { createServer, IncomingMessage, ServerResponse, Server } from 'http';
 import { EventEmitter } from 'events';
 import { randomBytes, createHmac, timingSafeEqual } from 'crypto';
 import { isLoopbackHost } from './http-guards';
-import { AgentMessageError, type AgentChannel, type SignedAgentMessage } from './agent-channel';
+import { AgentMessageError, type AgentChannel, type SignedAgentMessage, type SignedAgentPrekey } from './agent-channel';
 
 /** Outer method name of a channel-mode request (the real method is inside the signed message). */
 const SEALED_METHOD = 'nai.sealed';
+/** Outer method name that returns the server agent's current signed prekey (public; no handler runs). */
+const PREKEY_METHOD = 'nai.prekey';
+/** How long a client waits before asking a server without prekeys again */
+const PREKEY_RETRY_MS = 60_000;
 
 // ============================================================================
 // TYPES
@@ -64,6 +68,8 @@ export interface TransportMeta {
   signature?: string;
   /** Agent-signed request (channel mode); carries the real method and params */
   message?: SignedAgentMessage;
+  /** The calling agent's current prekey, so the server can encrypt its reply with forward secrecy */
+  prekey?: SignedAgentPrekey;
 }
 
 /** Transport response */
@@ -74,6 +80,8 @@ export interface TransportResponse {
   error?: { code: number; message: string; data?: unknown };
   /** Server-signed result or error (channel mode) */
   message?: SignedAgentMessage;
+  /** The server agent's current prekey, sent when the request was not encrypted to it */
+  prekey?: SignedAgentPrekey;
 }
 
 /** Server configuration */
@@ -108,8 +116,10 @@ export interface TransportServerConfig {
   /**
    * Per-agent identity instead of (or on top of) the shared secret: every
    * request must be a message signed by the calling agent's own key and
-   * addressed to this channel's agent (optionally encrypted); responses are
-   * signed back. The authenticated sender replaces `sourceNode`.
+   * addressed to this channel's agent (encrypted by default); responses are
+   * signed back and encrypted when the request was. The authenticated sender
+   * replaces `sourceNode`. The server hands out its prekey (`nai.prekey`) and
+   * learns callers' prekeys, so encrypted calls get forward secrecy.
    */
   channel?: AgentChannel;
 }
@@ -130,7 +140,11 @@ export interface TransportClientConfig {
   channel?: AgentChannel;
   /** Agent id of the server's channel (required with `channel`); responses must be signed by it */
   serverId?: string;
-  /** Encrypt requests to the server (X25519 + ML-KEM-768, AES-256-GCM); responses come back encrypted */
+  /**
+   * Encrypt requests to the server (X25519 + ML-KEM-768, AES-256-GCM, to its
+   * prekey when it offers one); responses come back encrypted. Default true
+   * with `channel`; set false to send signed plaintext.
+   */
   encrypt?: boolean;
 }
 
@@ -297,7 +311,19 @@ export class SwarmTransportServer extends EventEmitter {
       let method = envelope.method;
       let params = envelope.params;
       let source = envelope.meta?.sourceNode;
-      let caller: { from: string; encrypted: boolean } | null = null;
+      let caller: { from: string; encrypted: boolean; kemKeyId?: string } | null = null;
+      if (this.channel && envelope.method === PREKEY_METHOD) {
+        // Public and self-authenticating (signed by this agent's key); rotates at most once per half-life.
+        let prekey: SignedAgentPrekey;
+        try {
+          prekey = this.channel.currentPrekey();
+        } catch {
+          this.sendResponse(res, { jsonrpc: '2.0', id: envelope.id, error: { code: -32000, message: 'prekey unavailable' } });
+          return;
+        }
+        this.sendResponse(res, { jsonrpc: '2.0', id: envelope.id, result: { prekey } });
+        return;
+      }
       if (this.channel) {
         try {
           if (envelope.method !== SEALED_METHOD) throw new AgentMessageError('malformed', 'agent-signed request required');
@@ -310,11 +336,20 @@ export class SwarmTransportServer extends EventEmitter {
           method = inner.method;
           params = (inner.params ?? {}) as Record<string, unknown>;
           source = opened.from;
-          caller = { from: opened.from, encrypted: opened.encrypted };
+          caller = { from: opened.from, encrypted: opened.encrypted, ...(opened.kemKeyId ? { kemKeyId: opened.kemKeyId } : {}) };
         } catch (err) {
           const code = err instanceof AgentMessageError ? err.code : 'malformed';
           this.sendResponse(res, { jsonrpc: '2.0', id: envelope.id, error: { code: -32006, message: `Agent message refused: ${code}` } });
           return;
+        }
+        // Learn the authenticated caller's prekey so the reply gets forward secrecy; only its own prekey counts.
+        const theirs = envelope.meta?.prekey;
+        if (theirs && typeof theirs === 'object' && theirs.prekey?.agentId === caller.from) {
+          try {
+            this.channel.directory.publishPrekey(theirs);
+          } catch {
+            // An invalid or stale prekey is ignored; the reply falls back to the caller's card key.
+          }
         }
       }
 
@@ -362,13 +397,23 @@ export class SwarmTransportServer extends EventEmitter {
   }
 
   /** Send a result or error; in channel mode it is signed (and encrypted if the request was) for the caller. */
-  private reply(res: ServerResponse, id: string, caller: { from: string; encrypted: boolean } | null, outcome: { result?: unknown; error?: { code: number; message: string } }): void {
+  private reply(res: ServerResponse, id: string, caller: { from: string; encrypted: boolean; kemKeyId?: string } | null, outcome: { result?: unknown; error?: { code: number; message: string } }): void {
     if (!caller || !this.channel) {
       this.sendResponse(res, { jsonrpc: '2.0', id, ...outcome });
       return;
     }
     const message = this.channel.seal(caller.from, { id, ...outcome }, { kind: 'rpc-response', encrypt: caller.encrypted });
-    this.sendResponse(res, { jsonrpc: '2.0', id, message });
+    // A caller that did not encrypt to our current prekey gets it, so its next call has forward secrecy.
+    let prekey: SignedAgentPrekey | undefined;
+    if (caller.encrypted) {
+      try {
+        const mine = this.channel.currentPrekey();
+        if (caller.kemKeyId !== mine.prekey.kemKeyId) prekey = mine;
+      } catch {
+        // No prekey to offer; the caller keeps using the card key.
+      }
+    }
+    this.sendResponse(res, { jsonrpc: '2.0', id, message, ...(prekey ? { prekey } : {}) });
   }
 
   private readBody(req: IncomingMessage): Promise<string> {
@@ -441,6 +486,10 @@ export class SwarmTransportClient extends EventEmitter {
   private readonly channel: AgentChannel | undefined;
   private readonly serverId: string | undefined;
   private readonly encrypt: boolean;
+  /** Earliest time to ask the server for its prekey again (after a failed or unsupported request) */
+  private prekeyRetryAt = 0;
+  /** Our prekey id the server has replied with, so it no longer needs sending */
+  private ownPrekeyAcked: string | null = null;
 
   constructor(config: TransportClientConfig) {
     super();
@@ -453,9 +502,9 @@ export class SwarmTransportClient extends EventEmitter {
     };
     this.channel = config.channel;
     this.serverId = config.serverId;
-    this.encrypt = config.encrypt === true;
     if (this.channel && (typeof this.serverId !== 'string' || this.serverId === '')) throw new TypeError('SwarmTransportClient: serverId is required with channel');
-    if (this.encrypt && !this.channel) throw new TypeError('SwarmTransportClient: encrypt needs a channel');
+    if (config.encrypt === true && !this.channel) throw new TypeError('SwarmTransportClient: encrypt needs a channel');
+    this.encrypt = this.channel !== undefined && config.encrypt !== false;
   }
 
   /**
@@ -478,30 +527,71 @@ export class SwarmTransportClient extends EventEmitter {
     // Channel mode: the real method and params travel inside a message signed by this agent.
     let outerMethod = method;
     let outerParams: Record<string, unknown> = params;
+    let usedServerPrekey = false;
     if (this.channel) {
-      meta.sourceNode = this.channel.agentId;
-      meta.message = this.channel.seal(this.serverId as string, { id, method, params }, { kind: 'rpc', encrypt: this.encrypt, ...(this.config.ttlMs > 0 ? { ttlMs: this.config.ttlMs } : {}) });
+      const channel = this.channel;
+      const serverId = this.serverId as string;
+      if (this.encrypt) {
+        if (!channel.directory.lookup(serverId)?.kemKeyId && Date.now() >= this.prekeyRetryAt) await this.fetchServerPrekey();
+        usedServerPrekey = channel.directory.lookup(serverId)?.kemKeyId !== undefined;
+        const mine = channel.currentPrekey();
+        if (this.ownPrekeyAcked !== mine.prekey.kemKeyId) meta.prekey = mine;
+      }
+      meta.sourceNode = channel.agentId;
+      meta.message = channel.seal(serverId, { id, method, params }, { kind: 'rpc', encrypt: this.encrypt, ...(this.config.ttlMs > 0 ? { ttlMs: this.config.ttlMs } : {}) });
       outerMethod = SEALED_METHOD;
       outerParams = {};
     }
 
-    // Sign if shared secret is configured
-    if (this.config.sharedSecret) {
-      meta.signature = signTransport(this.config.sharedSecret, { id, method: outerMethod, params: outerParams }, meta);
+    const data = await this.post(id, outerMethod, outerParams, meta);
+
+    if (this.channel) {
+      // Only a response signed by the expected server counts; an unsigned error's text and code are not trusted.
+      if (!data.message) {
+        // The server may have restarted and lost the prekey we used; fall back to its card key and refetch.
+        if (usedServerPrekey && data.error?.code === -32006) {
+          this.channel.directory.dropPrekey(this.serverId as string);
+          this.prekeyRetryAt = 0;
+          this.ownPrekeyAcked = null;
+        }
+        const err = new Error('unsigned response from server');
+        (err as unknown as Record<string, unknown>)['code'] = -32006;
+        (err as unknown as Record<string, unknown>)['unverifiedError'] = data.error;
+        throw err;
+      }
+      const opened = this.channel.open(data.message);
+      const inner = opened.payload as { id?: unknown; result?: unknown; error?: { code?: number; message?: string } } | null;
+      if (opened.from !== this.serverId || opened.kind !== 'rpc-response' || !inner || inner.id !== id) throw new AgentMessageError('malformed', 'response is not from the expected server for this request');
+      if (opened.kemKeyId) this.ownPrekeyAcked = opened.kemKeyId;
+      this.learnServerPrekey(data.prekey);
+      if (inner.error) {
+        const err = new Error(String(inner.error.message ?? 'remote error'));
+        (err as unknown as Record<string, unknown>)['code'] = inner.error.code;
+        throw err;
+      }
+      this.emit('response', { method, id, correlationId, durationMs: Date.now() - timestamp, authenticated: true });
+      return inner.result;
     }
 
-    const envelope: TransportEnvelope = {
-      jsonrpc: '2.0',
-      id,
-      method: outerMethod,
-      params: outerParams,
-      meta,
-    };
+    if (data.error) {
+      const err = new Error(data.error.message);
+      (err as unknown as Record<string, unknown>)['code'] = data.error.code;
+      throw err;
+    }
 
+    this.emit('response', { method, id, correlationId, durationMs: Date.now() - timestamp });
+    return data.result;
+  }
+
+  /** Sign (HMAC, when configured) and POST one envelope; returns the parsed response. */
+  private async post(id: string, method: string, params: Record<string, unknown>, meta: TransportMeta): Promise<TransportResponse> {
+    if (this.config.sharedSecret) {
+      meta.signature = signTransport(this.config.sharedSecret, { id, method, params }, meta);
+    }
+    const envelope: TransportEnvelope = { jsonrpc: '2.0', id, method, params, meta };
     const body = JSON.stringify(envelope);
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), this.config.timeoutMs);
-
     try {
       const response = await fetch(this.config.url, {
         method: 'POST',
@@ -509,39 +599,31 @@ export class SwarmTransportClient extends EventEmitter {
         body,
         signal: controller.signal,
       });
-
-      const data = await response.json() as TransportResponse;
-
-      if (this.channel) {
-        // Only a response signed by the expected server counts; an unsigned error's text and code are not trusted.
-        if (!data.message) {
-          const err = new Error('unsigned response from server');
-          (err as unknown as Record<string, unknown>)['code'] = -32006;
-          (err as unknown as Record<string, unknown>)['unverifiedError'] = data.error;
-          throw err;
-        }
-        const opened = this.channel.open(data.message);
-        const inner = opened.payload as { id?: unknown; result?: unknown; error?: { code?: number; message?: string } } | null;
-        if (opened.from !== this.serverId || opened.kind !== 'rpc-response' || !inner || inner.id !== id) throw new AgentMessageError('malformed', 'response is not from the expected server for this request');
-        if (inner.error) {
-          const err = new Error(String(inner.error.message ?? 'remote error'));
-          (err as unknown as Record<string, unknown>)['code'] = inner.error.code;
-          throw err;
-        }
-        this.emit('response', { method, id, correlationId, durationMs: Date.now() - timestamp, authenticated: true });
-        return inner.result;
-      }
-
-      if (data.error) {
-        const err = new Error(data.error.message);
-        (err as unknown as Record<string, unknown>)['code'] = data.error.code;
-        throw err;
-      }
-
-      this.emit('response', { method, id, correlationId, durationMs: Date.now() - timestamp });
-      return data.result;
+      return await response.json() as TransportResponse;
     } finally {
       clearTimeout(timer);
+    }
+  }
+
+  /** Ask the server for its prekey; servers without prekeys (e.g. 7.3) are asked again after a minute. */
+  private async fetchServerPrekey(): Promise<void> {
+    this.prekeyRetryAt = Date.now() + PREKEY_RETRY_MS;
+    try {
+      const meta: TransportMeta = { correlationId: randomBytes(8).toString('hex'), sourceNode: this.channel?.agentId ?? this.config.nodeId, timestamp: Date.now(), ttlMs: this.config.ttlMs };
+      const data = await this.post(randomBytes(8).toString('hex'), PREKEY_METHOD, {}, meta);
+      this.learnServerPrekey((data.result as { prekey?: SignedAgentPrekey } | undefined)?.prekey);
+    } catch {
+      // Unreachable or no prekey support: the call goes to the server's card key instead.
+    }
+  }
+
+  /** Store a prekey only if it is the server agent's own, signed by its card key (checked by the directory). */
+  private learnServerPrekey(prekey: SignedAgentPrekey | undefined): void {
+    if (!this.channel || !prekey || typeof prekey !== 'object' || prekey.prekey?.agentId !== this.serverId) return;
+    try {
+      this.channel.directory.publishPrekey(prekey);
+    } catch {
+      // Invalid, expired, or unverifiable prekeys are ignored.
     }
   }
 

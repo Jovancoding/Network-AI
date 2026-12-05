@@ -9,7 +9,7 @@
 import * as fs from 'fs';
 import * as os from 'os';
 import * as path from 'path';
-import { createPrivateKey, generateKeyPairSync, sign } from 'crypto';
+import { createPrivateKey, generateKeyPairSync, randomBytes, sign } from 'crypto';
 import { spawnSync } from 'child_process';
 import {
   HYBRID_ALG,
@@ -26,6 +26,7 @@ import {
   generateHybridKeyPair,
   isHybridPrivateKey,
   keyIdOf,
+  legacyEd25519Allowed,
   parsePrivateKeyPem,
   parsePublicKeyPem,
   setPostQuantumPolicy,
@@ -43,6 +44,10 @@ import {
   SplitHybridSigner,
   writeSplitKeyPair,
   checkPostQuantumTls,
+  EgressProxy,
+  encodeLeaseHeader,
+  LEASE_HEADER_MAX_BYTES,
+  type EgressEvent,
   parseTlsTarget,
   postQuantumTlsSupported,
   PQ_TLS_GROUP,
@@ -60,6 +65,8 @@ import {
   type RenewalPolicy,
 } from './lib/perpetual';
 import { signWith } from './lib/perpetual/signing';
+import { tightenAsiConfig } from './lib/asi/config';
+import type { AsiEvent } from './lib/asi/types';
 
 let passed = 0;
 let failed = 0;
@@ -288,6 +295,9 @@ async function testPqTls(): Promise<void> {
   if (!postQuantumTlsSupported()) {
     const r = await checkPostQuantumTls('127.0.0.1:1');
     assert(r.clientSupportsPq === false && !r.ok && /OpenSSL/.test(r.error ?? ''), `old OpenSSL (${process.versions.openssl}) reported instead of guessed`);
+    let proxyRefused = '';
+    try { new EgressProxy({ authorityPublicKey: generateSigningKeyPair().publicKey, isLeaseActive: async () => true, requirePqTls: true, routes: [] }); } catch (e) { proxyRefused = String(e); }
+    assert(/requirePqTls needs/.test(proxyRefused), 'EgressProxy with requirePqTls refuses to start on a build without ML-KEM', proxyRefused);
     process.stdout.write('  (skipping server tests: this Node.js cannot offer ML-KEM)\n');
     return;
   }
@@ -324,10 +334,97 @@ async function testPqTls(): Promise<void> {
     assert(insecure.ok, 'key exchange can be probed without trust when asked explicitly');
     const refused = await checkPostQuantumTls('https://127.0.0.1:1', { timeoutMs: 3000 });
     assert(!refused.ok && refused.pqHybrid === null, 'unreachable endpoint reported as an error');
+    await testProxyRequirePqTls(fs.readFileSync(keyFile), fs.readFileSync(certFile), servers);
   } finally {
     servers.forEach((s) => s.close());
     fs.rmSync(dir, { recursive: true, force: true });
   }
+}
+
+async function testProxyRequirePqTls(key: Buffer, cert: Buffer, servers: import('tls').Server[]): Promise<void> {
+  section('EgressProxy requirePqTls: provider traffic only over hybrid post-quantum TLS');
+  const httpsMod = require('https') as typeof import('https');
+  const httpMod = require('http') as typeof import('http');
+  const zlib = require('zlib') as typeof import('zlib');
+  const secret = ['sk', 'test', randomBytes(8).toString('hex')].join('-');
+  const seen: { auth?: string; encoding?: string }[] = [];
+  const startUpstream = (groups: string) => new Promise<number>((resolve) => {
+    const s = httpsMod.createServer({ key, cert, ecdhCurve: groups, minVersion: 'TLSv1.3' }, (req, res) => {
+      seen.push({ auth: req.headers.authorization, encoding: req.headers['accept-encoding'] as string | undefined });
+      if (req.url === '/big') return void res.writeHead(200, { 'content-type': 'text/plain' }).end('x'.repeat(4096));
+      if (req.url === '/redirect') return void res.writeHead(302, { location: 'https://elsewhere.example/' }).end();
+      const json = JSON.stringify({ echoed: req.headers.authorization });
+      if (req.url === '/gzip') return void res.writeHead(200, { 'content-type': 'application/json', 'content-encoding': 'gzip' }).end(zlib.gzipSync(json));
+      res.writeHead(200, { 'content-type': 'application/json', 'set-cookie': 'sid=1' }).end(json);
+    });
+    s.on('tlsClientError', () => { /* refused handshakes are expected */ });
+    servers.push(s as unknown as import('tls').Server);
+    s.listen(0, '127.0.0.1', () => resolve((s.address() as import('net').AddressInfo).port));
+  });
+  const pqPort = await startUpstream(`${PQ_TLS_GROUP}:X25519`);
+  const classicalPort = await startUpstream('X25519');
+  const authority = generateSigningKeyPair();
+  const base = { authorityPublicKey: authority.publicKey, isLeaseActive: async () => true };
+  throws(() => new EgressProxy({ ...base, requirePqTls: true, routes: [{ name: 'llm', upstream: `http://localhost:${pqPort}` }] }), 'requirePqTls refuses a plain http:// route at construction', 'TypeError');
+  const events: EgressEvent[] = [];
+  const proxy = new EgressProxy({
+    ...base, requirePqTls: true, pqTlsCa: cert, maxResponseBytes: 1024, onEvent: (e) => events.push(e),
+    routes: [
+      { name: 'llm', upstream: `https://localhost:${pqPort}`, credential: { header: 'authorization', prefix: 'Bearer ', value: () => secret }, methods: ['GET'] },
+      { name: 'old', upstream: `https://localhost:${classicalPort}`, methods: ['GET'] },
+    ],
+  });
+  const proxyServer = httpMod.createServer({ maxHeaderSize: LEASE_HEADER_MAX_BYTES }, proxy.httpHandler());
+  await new Promise<void>((done) => proxyServer.listen(0, '127.0.0.1', () => done()));
+  try {
+    const now = Date.now();
+    const lease = signLease({ ...claims(), issuedAt: now, expiresAt: now + 60_000, scope: { tier: 'observe', tools: ['model_call'], destinations: ['llm', 'old'] } }, authority);
+    const proxyUrl = `http://127.0.0.1:${(proxyServer.address() as import('net').AddressInfo).port}`;
+    const get = async (p: string) => {
+      const r = await fetch(`${proxyUrl}${p}`, { headers: { 'X-Network-AI-Lease': encodeLeaseHeader(lease) }, redirect: 'manual' });
+      return { status: r.status, text: await r.text(), cookie: r.headers.get('set-cookie') };
+    };
+    const ok = await get('/llm/v1/chat');
+    assert(ok.status === 200 && seen[0]?.auth === `Bearer ${secret}` && !ok.text.includes(secret) && ok.text.includes('[REDACTED]') && ok.cookie === null,
+      'forwards over X25519MLKEM768 with the credential injected, then scrubbed from the response (cookies dropped)', JSON.stringify(ok));
+    const gz = await get('/llm/gzip');
+    assert(gz.status === 200 && gz.text.includes('[REDACTED]') && !gz.text.includes(secret), 'compressed upstream responses are decoded before scrubbing', gz.text);
+    const redirect = await get('/llm/redirect');
+    assert(redirect.status === 302, 'redirects are returned, never followed');
+    const big = await get('/llm/big');
+    assert(big.status === 502 && /too large/.test(big.text), 'the response size limit is enforced', JSON.stringify(big));
+    const hits = seen.length;
+    const old = await get('/old/v1/chat');
+    assert(old.status === 502 && seen.length === hits && events.some((e) => e.route === 'old' && /post-quantum TLS handshake failed/.test(e.reason ?? '')),
+      'a classical-only upstream is refused (no downgrade), and the refusal is audited', JSON.stringify(events.slice(-2)));
+  } finally {
+    await new Promise<void>((done) => proxyServer.close(() => done()));
+  }
+}
+
+function testLegacyStrictMode(legacyWarnings: readonly string[]): void {
+  section('Legacy keys: warned once per process, reported in audit mode, refused under enforce');
+  // Runs last: strict mode can only be tightened for the rest of the process.
+  const ed = generateKeyPairSync('ed25519');
+  const events: AsiEvent[] = [];
+  tightenAsiConfig({ mode: 'audit', sink: { record: (e) => { events.push(e); } } });
+  withLegacy(() => {
+    assert(verifyBytes(msg, signBytes(msg, ed.privateKey), ed.publicKey), 'audit mode still accepts legacy keys while they are allowed');
+  });
+  assert(events.some((e) => e.kind === 'crypto' && e.outcome === 'would-deny'), 'each legacy key use is reported to strict mode (would-deny)');
+  tightenAsiConfig({ mode: 'enforce' });
+  const prevEnv = process.env.NETWORK_AI_PQ_LEGACY;
+  process.env.NETWORK_AI_PQ_LEGACY = 'allow';
+  try {
+    withLegacy(() => {
+      assert(!legacyEd25519Allowed(), 'ASI_STRICT_MODE=enforce overrides the legacy allowance (policy and environment)');
+      throws(() => signBytes(msg, ed.privateKey), 'legacy key refused for signing under enforce', 'LegacyKeyError');
+      assert(!verifyBytes(msg, sign(null, msg, ed.privateKey), ed.publicKey), 'legacy signature refused for verifying under enforce');
+    });
+  } finally {
+    if (prevEnv === undefined) delete process.env.NETWORK_AI_PQ_LEGACY; else process.env.NETWORK_AI_PQ_LEGACY = prevEnv;
+  }
+  assert(legacyWarnings.length === 1 && /NETWORK_AI_PQ_LEGACY=allow/.test(legacyWarnings[0] ?? ''), 'accepting legacy keys warns exactly once per process', String(legacyWarnings.length));
 }
 
 function testKeyRotation(): void {
@@ -442,6 +539,8 @@ function testKeyFilesAndPosture(): void {
 
 async function main(): Promise<void> {
   process.stdout.write('Post-quantum tests (hybrid signatures, split signing, TLS key exchange)\n');
+  const legacyWarnings: string[] = [];
+  process.on('warning', (w) => { if ((w as NodeJS.ErrnoException).code === 'NAI_PQ_LEGACY') legacyWarnings.push(w.message); });
   testHybrid();
   testDowngrade();
   testLegacyGate();
@@ -453,6 +552,8 @@ async function main(): Promise<void> {
   testKeyRotation();
   testPerpetualArtifacts();
   testKeyFilesAndPosture();
+  await new Promise((r) => setImmediate(r));
+  testLegacyStrictMode(legacyWarnings);
   process.stdout.write(`\n${passed + failed} checks — ${passed} passed, ${failed} failed\n`);
   if (failed > 0) process.exit(1);
   process.stdout.write('ALL POST-QUANTUM TESTS PASSED ✓\n');

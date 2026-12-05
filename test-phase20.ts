@@ -45,8 +45,10 @@ import { AgentVCR } from './lib/agent-vcr';
 import { A2AServer } from './lib/a2a-server';
 import { ApprovalInbox } from './lib/approval-inbox';
 import { SwarmTransportServer, SwarmTransportClient } from './lib/swarm-transport';
-import { AgentChannel, AgentDirectory, AgentMessageError, generateAgentKeys, signAgentKeyCard } from './lib/agent-channel';
+import { AGENT_MESSAGE_ENCRYPTION, AgentChannel, AgentDirectory, AgentMessageError, generateAgentKeys, signAgentKeyCard, type AgentChannelEvent } from './lib/agent-channel';
 import { generateSigningKeyPair, signWith } from './lib/perpetual/signing';
+import { createAsiConfig } from './lib/asi/config';
+import type { AsiEvent } from './lib/asi/types';
 import { ControlPlane } from './lib/control-plane';
 import { WorkTreeDashboard } from './lib/work-tree-dashboard';
 import { WorkTree } from './lib/work-tree';
@@ -777,7 +779,7 @@ async function testAgentChannel() {
 
   const m1 = aliceCh.seal('bob', { task: 'summarize', doc: 'q3.pdf' });
   const o1 = bobCh.open(m1);
-  assert(o1.from === 'alice' && (o1.payload as { task: string }).task === 'summarize' && !o1.encrypted, 'a signed message from alice opens as from alice');
+  assert(o1.from === 'alice' && (o1.payload as { task: string }).task === 'summarize' && o1.encrypted && m1.body.enc === AGENT_MESSAGE_ENCRYPTION, 'a signed message from alice opens as from alice (encrypted by default)');
   assert(refused(() => bobCh.open(m1)) === 'replay', 'the same message cannot be delivered twice');
   const m2 = aliceCh.seal('bob', { amount: 10 });
   assert(refused(() => bobCh.open({ ...m2, body: { enc: 'none', payload: { amount: 10_000 } } })) === 'bad-signature', 'a changed payload is refused');
@@ -802,7 +804,7 @@ async function testAgentChannel() {
   const ct = Buffer.from(body.ct, 'base64url'); ct[0] ^= 1;
   assert(refused(() => bobCh.open({ ...flipped, body: { ...flipped.body, ct: ct.toString('base64url') } })) === 'bad-signature', 'a changed ciphertext is refused');
   const strict = new AgentChannel({ keys: bob, directory: dir, requireEncryption: true });
-  assert(refused(() => strict.open(aliceCh.seal('bob', { x: 1 }))) === 'encryption-required', 'a channel that requires encryption refuses plaintext');
+  assert(refused(() => strict.open(aliceCh.seal('bob', { x: 1 }, { encrypt: false }))) === 'encryption-required', 'a channel that requires encryption refuses plaintext');
 
   const before = bobCh.exportState();
   const restarted = new AgentChannel({ keys: bob, directory: dir });
@@ -812,7 +814,7 @@ async function testAgentChannel() {
   assert(refused(() => bobCh.open(malloryCh.seal('bob', { x: 1 }))) === 'unknown-sender', 'a revoked agent can no longer send');
 
   // Review findings.
-  const pm = JSON.parse(JSON.stringify(aliceCh.seal('bob', { task: 'read', opts: { limit: 1 } })));
+  const pm = JSON.parse(JSON.stringify(aliceCh.seal('bob', { task: 'read', opts: { limit: 1 } }, { encrypt: false })));
   pm.body.payload.opts = JSON.parse('{"limit":1,"__proto__":{"isAdmin":true}}');
   assert(refused(() => bobCh.open(pm)) === 'bad-signature', 'an injected __proto__ key breaks the signature (it is part of the signed bytes)');
   let protoSeal = '';
@@ -820,7 +822,8 @@ async function testAgentChannel() {
   assert(/__proto__/.test(protoSeal), 'payloads with __proto__ keys are refused outright');
   dir.add(signAgentKeyCard(mallory, directoryKey, { now: Date.now() + 1 }));
   const legit = aliceCh.seal('bob', { pay: 10 });
-  const burner = malloryCh.seal('bob', { x: 1 });
+  // Plaintext: re-labelling an encrypted message's id would already break its decryption (the key is bound to the header).
+  const burner = malloryCh.seal('bob', { x: 1 }, { encrypt: false });
   const burnerRaw = JSON.parse(JSON.stringify(burner)) as typeof burner;
   const { alg: _a, keyId: _k, signature: _s, ...unsignedBurner } = { ...burnerRaw, id: legit.id };
   const reSigned = { ...unsignedBurner, ...signWith(unsignedBurner, mallory.signing) };
@@ -830,6 +833,31 @@ async function testAgentChannel() {
   capped.open(malloryCh.seal('bob', { n: 1 }));
   capped.open(malloryCh.seal('bob', { n: 2 }));
   assert(refused(() => capped.open(malloryCh.seal('bob', { n: 3 }))) === 'replay' && capped.open(aliceCh.seal('bob', { n: 1 })).from === 'alice', 'one flooding sender hits its own cap without locking out others');
+
+  // 7.4: plaintext is an explicit opt-out, reported on both sides, and refused under ASI enforce.
+  const evs: AgentChannelEvent[] = [];
+  const aliceEv = new AgentChannel({ keys: alice, directory: dir, onEvent: (e) => { evs.push(e); } });
+  const bobEv = new AgentChannel({ keys: bob, directory: dir, onEvent: (e) => { evs.push(e); } });
+  const pt = aliceEv.seal('bob', { q: 2 }, { encrypt: false });
+  const ptOpened = bobEv.open(pt);
+  assert(!ptOpened.encrypted && evs.some((e) => e.type === 'plaintext-sent' && e.agentId === 'bob' && e.messageId === pt.id) && evs.some((e) => e.type === 'plaintext-received' && e.agentId === 'alice' && e.messageId === pt.id),
+    'plaintext needs encrypt: false, still opens (older senders), and is reported on both sides');
+  const dave = generateAgentKeys('dave');
+  dir.add(signAgentKeyCard({ ...dave, kemPublicKey: undefined as unknown as Uint8Array }, directoryKey));
+  let noKem = '';
+  try { aliceCh.seal('dave', { x: 1 }); } catch (e) { noKem = String(e); }
+  assert(/no key-exchange key for dave/.test(noKem) && aliceCh.seal('dave', { x: 1 }, { encrypt: false }).body.enc === 'none', 'a recipient without a key-exchange key is refused, never silently sent plaintext');
+  const asiEvents: AsiEvent[] = [];
+  const sink = { record: (e: AsiEvent) => { asiEvents.push(e); } };
+  new AgentChannel({ keys: bob, directory: dir, asi: createAsiConfig({ mode: 'audit', sink }) }).open(aliceCh.seal('bob', { a: 1 }, { encrypt: false }));
+  assert(asiEvents.some((e) => e.kind === 'crypto' && e.outcome === 'would-deny' && e.agentId === 'alice'), 'ASI audit mode reports received plaintext (would-deny) without blocking');
+  const enforce = createAsiConfig({ mode: 'enforce', sink });
+  const enforceBob = new AgentChannel({ keys: bob, directory: dir, asi: enforce });
+  const enforceAlice = new AgentChannel({ keys: alice, directory: dir, asi: enforce });
+  assert(refused(() => enforceBob.open(aliceCh.seal('bob', { a: 2 }, { encrypt: false }))) === 'encryption-required' && enforceAlice.seal('bob', { a: 3 }, { encrypt: false }).body.enc === AGENT_MESSAGE_ENCRYPTION,
+    'ASI enforce mode refuses plaintext and ignores encrypt: false');
+
+  testAgentPrekeys(directoryKey, refused);
 
   // Over the network: per-agent identity instead of a shared secret.
   const server = new SwarmTransportServer({ port: 0, channel: bobCh, allowedNodes: ['alice'] });
@@ -845,12 +873,16 @@ async function testAgentChannel() {
     return realFetch(input, init);
   }) as typeof fetch;
   try {
-    const client = new SwarmTransportClient({ url, channel: aliceCh, serverId: 'bob' });
-    assert(((await client.call('run', { x: 7 })) as { echoed: number }).echoed === 7, 'an agent-signed call succeeds and the signed response verifies');
-    const encClient = new SwarmTransportClient({ url, channel: aliceCh, serverId: 'bob', encrypt: true });
-    assert(((await encClient.call('run', { x: secretDoc })) as { echoed: string }).echoed === secretDoc && !captured[1].includes(secretDoc), 'an encrypted call works and its parameters never appear on the wire');
+    const client = new SwarmTransportClient({ url, channel: aliceCh, serverId: 'bob', encrypt: false });
+    assert(((await client.call('run', { x: 7 })) as { echoed: number }).echoed === 7, 'an agent-signed call succeeds and the signed response verifies (signed plaintext on request)');
+    const encClient = new SwarmTransportClient({ url, channel: aliceCh, serverId: 'bob' });
+    assert(((await encClient.call('run', { x: secretDoc })) as { echoed: string }).echoed === secretDoc, 'an encrypted call (the default) works');
+    const sealedBodies = captured.filter((b) => b.includes('"nai.sealed"'));
+    const encReq = JSON.parse(sealedBodies[1] ?? '{}') as { meta?: { message?: { body?: { kemKeyId?: string } }; prefix?: unknown; prekey?: { prekey?: { agentId?: string } } } };
+    assert(!sealedBodies[1]?.includes(secretDoc) && typeof encReq.meta?.message?.body?.kemKeyId === 'string' && encReq.meta?.prekey?.prekey?.agentId === 'alice',
+      'its parameters never appear on the wire; it is encrypted to the server\'s prekey and carries the caller\'s own prekey');
     globalThis.fetch = realFetch;
-    const replay = await (await realFetch(url, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: captured[0] })).json() as { error?: { code: number; message: string } };
+    const replay = await (await realFetch(url, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: sealedBodies[0] })).json() as { error?: { code: number; message: string } };
     assert(replay.error?.code === -32006 && /replay/.test(replay.error.message), 'replaying a captured request is refused');
     const carol = generateAgentKeys('carol');
     const outsider = new AgentDirectory({ authorityKeys: [directoryKey.publicKey] });
@@ -873,10 +905,127 @@ async function testAgentChannel() {
     try { await new SwarmTransportClient({ url: `http://127.0.0.1:${plainPort}`, channel: aliceCh, serverId: 'bob' }).call('run', {}); } catch (e) { unsigned = String(e); }
     await plain.stop();
     assert(/unsigned response/.test(unsigned) && !/attacker-chosen/.test(unsigned), 'a client never accepts an unsigned response, nor shows its error text', unsigned);
+
+    // A restarted server has lost its prekey: the client falls back to the card key and recovers.
+    const freshDir = () => { const d = new AgentDirectory({ authorityKeys: [directoryKey.publicKey] }); for (const k of [alice, bob]) d.add(signAgentKeyCard(k, directoryKey)); return d; };
+    const clientDir = freshDir();
+    const s1 = new SwarmTransportServer({ port: 0, channel: new AgentChannel({ keys: bob, directory: freshDir() }) });
+    s1.register('run', async (p) => ({ echoed: p.x }));
+    await s1.start();
+    const rPort = ((s1 as unknown as { server: http.Server }).server.address() as AddressInfo).port;
+    const rClient = new SwarmTransportClient({ url: `http://127.0.0.1:${rPort}`, channel: new AgentChannel({ keys: alice, directory: clientDir }), serverId: 'bob' });
+    const first = (await rClient.call('run', { x: 1 })) as { echoed: number };
+    assert(first.echoed === 1 && clientDir.lookup('bob')?.kemKeyId !== undefined, 'a client learns the server\'s prekey (nai.prekey) and uses it');
+    await s1.stop();
+    const s2 = new SwarmTransportServer({ port: rPort, channel: new AgentChannel({ keys: bob, directory: freshDir() }) });
+    s2.register('run', async (p) => ({ echoed: p.x }));
+    await s2.start();
+    // The first call after a restart can also hit a stale keep-alive socket; calls are never retried automatically (not idempotent).
+    const errors: unknown[] = [];
+    let recovered: { echoed: number } | undefined;
+    for (let i = 0; i < 3 && !recovered; i++) {
+      try { recovered = (await rClient.call('run', { x: 3 })) as { echoed: number }; } catch (e) { errors.push((e as Record<string, unknown>).unverifiedError ?? String(e)); }
+    }
+    await s2.stop();
+    assert(recovered?.echoed === 3 && errors.some((e) => /decrypt-failed/.test(JSON.stringify(e))), 'after a server restart loses its prekey, the client drops it, refetches, and recovers on its next call', JSON.stringify(errors));
   } finally {
     globalThis.fetch = realFetch;
     await server.stop();
   }
+}
+
+function testAgentPrekeys(directoryKey: ReturnType<typeof generateSigningKeyPair>, refused: (fn: () => unknown) => string): void {
+  header('Forward secrecy — short-lived prekeys signed by each agent');
+  let clock = Date.now();
+  const now = () => clock;
+  const fsDir = new AgentDirectory({ authorityKeys: [directoryKey.publicKey], now });
+  const erin = generateAgentKeys('erin');
+  const frank = generateAgentKeys('frank');
+  for (const k of [erin, frank]) fsDir.add(signAgentKeyCard(k, directoryKey, { now: clock }));
+  const erinCh = new AgentChannel({ keys: erin, directory: fsDir, now });
+  const rotations: AgentChannelEvent[] = [];
+  const frankCh = new AgentChannel({ keys: frank, directory: fsDir, now, prekeyTtlMs: 5 * 60_000, onEvent: (e) => { rotations.push(e); } });
+
+  const toCardKey = erinCh.seal('frank', { n: 0 });
+  const pk1 = frankCh.rotatePrekey();
+  const viaPrekey = erinCh.seal('frank', { n: 1 });
+  const o = frankCh.open(viaPrekey);
+  assert((viaPrekey.body as { kemKeyId?: string }).kemKeyId === pk1.prekey.kemKeyId && o.kemKeyId === pk1.prekey.kemKeyId && (o.payload as { n: number }).n === 1 && rotations.some((e) => e.type === 'prekey-rotated'),
+    'senders encrypt to the recipient\'s current prekey, which it opens');
+  assert(frankCh.open(toCardKey).kemKeyId === undefined, 'messages to the long-term card key (older senders) still open');
+  assert(refused(() => frankCh.open({ ...viaPrekey, body: { ...viaPrekey.body, kemKeyId: 'f'.repeat(32) } })) === 'bad-signature', 'the prekey id is covered by the sender\'s signature');
+
+  let err = '';
+  try { fsDir.publishPrekey({ prekey: pk1.prekey, ...signWith(pk1.prekey, erin.signing) }); } catch (e) { err = String(e); }
+  assert(/not signed by frank/.test(err), 'a prekey signed by anyone but the agent itself is refused', err);
+  err = '';
+  try { fsDir.publishPrekey({ ...pk1, prekey: { ...pk1.prekey, kemKeyId: 'a'.repeat(32) } }); } catch (e) { err = String(e); }
+  assert(/does not match/.test(err), 'a prekey whose id does not match its key is refused', err);
+  assert(fsDir.publishPrekey(pk1) === false, 'an equal or older prekey never replaces the current one');
+
+  const inFlight = erinCh.seal('frank', { n: 2 });
+  clock += 1_000;
+  const pk2 = frankCh.rotatePrekey();
+  assert(frankCh.open(inFlight).kemKeyId === pk1.prekey.kemKeyId && erinCh.seal('frank', { n: 3 }).body.enc === AGENT_MESSAGE_ENCRYPTION && fsDir.lookup('frank')?.kemKeyId === pk2.prekey.kemKeyId,
+    'after rotation, messages already sealed to the previous prekey still open; new ones use the new prekey');
+  const c1 = frankCh.currentPrekey();
+  clock += 60_000;
+  assert(frankCh.currentPrekey().prekey.kemKeyId === c1.prekey.kemKeyId, 'currentPrekey keeps a prekey for the first half of its life');
+  clock += 2 * 60_000;
+  assert(frankCh.currentPrekey().prekey.kemKeyId !== c1.prekey.kemKeyId, 'currentPrekey rotates once half of the lifetime has passed');
+
+  const secrets = (frankCh as unknown as { prekeySecrets: Map<string, { secretKey: Uint8Array }> }).prekeySecrets;
+  const s1 = secrets.get(pk1.prekey.kemKeyId)!.secretKey;
+  clock += 20 * 60_000;
+  frankCh.currentPrekey();
+  assert(!secrets.has(pk1.prekey.kemKeyId) && s1.every((b) => b === 0), 'a prekey secret is erased once its grace period ends (forward secrecy)');
+
+  const restarted = new AgentChannel({ keys: frank, directory: fsDir, now });
+  assert(refused(() => restarted.open(erinCh.seal('frank', { n: 4 }))) === 'decrypt-failed', 'a restarted agent cannot open messages to prekeys it no longer holds (it must publish a new one)');
+
+  // An idle agent (no messages, no rotations) still erases expired prekey secrets: a timer fires at retirement.
+  const timers: { fn: () => void; delay: number; unref: boolean }[] = [];
+  const realSetTimeout = globalThis.setTimeout;
+  globalThis.setTimeout = ((fn: () => void, delay: number) => {
+    const t = { fn, delay, unref: false };
+    timers.push(t);
+    return { unref() { t.unref = true; return this; }, ref() { return this; }, hasRef() { return !t.unref; } };
+  }) as unknown as typeof setTimeout;
+  let idle: AgentChannel;
+  let idleKeyId: string;
+  try {
+    idle = new AgentChannel({ keys: frank, directory: fsDir, now, prekeyTtlMs: 5 * 60_000 });
+    idleKeyId = idle.rotatePrekey().prekey.kemKeyId;
+  } finally {
+    globalThis.setTimeout = realSetTimeout;
+  }
+  const idleSecrets = (idle as unknown as { prekeySecrets: Map<string, { secretKey: Uint8Array; retireAt: number }> }).prekeySecrets;
+  const idleSecret = idleSecrets.get(idleKeyId)!;
+  const timer = timers[timers.length - 1];
+  assert(timer !== undefined && timer.unref && Math.abs(timer.delay - (idleSecret.retireAt - clock)) <= 1_000, 'rotating arms an unref\'d erase timer for the prekey\'s retirement time', JSON.stringify(timers.map((t) => t.delay)));
+  clock = idleSecret.retireAt + 1;
+  timer.fn();
+  assert(idleSecrets.size === 0 && idleSecret.secretKey.every((b) => b === 0), 'when the timer fires, an idle agent erases the expired prekey secret without any message arriving');
+  const closing = new AgentChannel({ keys: frank, directory: fsDir, now });
+  const closingSecrets = (closing as unknown as { prekeySecrets: Map<string, { secretKey: Uint8Array }> }).prekeySecrets;
+  closing.rotatePrekey();
+  const live = [...closingSecrets.values()][0].secretKey;
+  closing.close();
+  assert(closingSecrets.size === 0 && live.every((b) => b === 0), 'close() erases every prekey secret at once');
+  const strictFs = new AgentChannel({ keys: frank, directory: fsDir, now, requireForwardSecrecy: true });
+  fsDir.dropPrekey('frank');
+  assert(refused(() => strictFs.open(erinCh.seal('frank', { n: 5 }))) === 'forward-secrecy-required', 'requireForwardSecrecy refuses messages encrypted to the long-term key');
+  err = '';
+  try { strictFs.seal('erin', { n: 6 }); } catch (e) { err = String(e); }
+  assert(/no current prekey for erin/.test(err), 'requireForwardSecrecy refuses to send to an agent without a prekey', err);
+  frankCh.rotatePrekey();
+  fsDir.revoke('frank');
+  assert(fsDir.lookup('frank') === null && refused(() => erinCh.seal('frank', { n: 7 })) !== 'accepted', 'revoking an agent removes its prekey too');
+  let firstFail = '';
+  let secondFail = '';
+  try { frankCh.rotatePrekey(); } catch (e) { firstFail = String(e); }
+  try { frankCh.rotatePrekey(); } catch (e) { secondFail = String(e); }
+  assert(/not in the directory/.test(firstFail) && /failed recently/.test(secondFail), 'after a failed publish, rotation backs off instead of redoing key generation and signing on every request', `${firstFail} | ${secondFail}`);
 }
 
 async function testDashboardsRejectRebindingAndCrossSiteWs() {

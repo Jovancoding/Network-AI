@@ -443,7 +443,7 @@ Keep the operator private key off the agent hosts, and run the authority, proxy,
 1. **Post-quantum keys.** From 7.0 every signing key is hybrid (Ed25519 + ML-DSA-65). Regenerate 6.x keys with `network-ai perpetual keygen`, or migrate them with `network-ai perpetual rotate`.
 2. **Veto at commit.** Give each agent a credential from `AgentIdentityIssuer`, attach an `AssuranceGate` (sentry detectors, quality validator, cross-vendor consensus, random reviewer), and construct `LockedBlackboard({ assurance, identity })`. Agents then write with `proposeAs(credential, …)` and nothing commits without a receipt.
 3. **Check what agents claim.** Pass a `FactChecker` to `QualityGateAgent({ factCheck: { checker, ledger } })` or add `factCheck()` to the veto chain; results that contradict your sources are rejected and cost the agent trust in the `TrustLedger`.
-4. **Secure agent-to-agent messages.** Generate keys per agent (`generateAgentKeys`), sign each agent's key card with the orchestrator key (`signAgentKeyCard`) into an `AgentDirectory`, and send through `AgentChannel` (add `encrypt: true` for sensitive content). Between hosts, give `SwarmTransportServer` and `SwarmTransportClient` a `channel` instead of a shared secret.
+4. **Secure agent-to-agent messages.** Generate keys per agent (`generateAgentKeys`), sign each agent's key card with the orchestrator key (`signAgentKeyCard`) into an `AgentDirectory`, and send through `AgentChannel` (messages are encrypted by default; call `rotatePrekey()` / `currentPrekey()` on each agent's channel for forward secrecy, and set `requireEncryption` once all senders run 7.4+). Between hosts, give `SwarmTransportServer` and `SwarmTransportClient` a `channel` instead of a shared secret; they exchange prekeys automatically.
 5. **Persist what must survive a restart.** Save `exportState()` from `TrustLedger`, `AgentIdentityIssuer`, `AuthorizationVerifier`, `DelayedFinality`, `AgentDirectory`, and `AgentChannel` where agents cannot write, and `restoreState()` at startup.
 
 Keep the orchestrator key that signs credentials and key cards out of agent processes.
@@ -564,7 +564,7 @@ Run these before declaring the integration production-ready:
 - [ ] `npx ts-node test-phase4.ts` — 147 behavioral tests pass
 - [ ] `npx ts-node test-qa.ts` — 67 QA orchestrator tests pass
 - [ ] `npx ts-node test-phase7.ts` — 94 Phase 7 tests pass (hooks, flow control, composer, semantic search)
-- [ ] `npm run test:all` — all 5,074 tests pass across 49 suites
+- [ ] `npm run test:all` — all 5,111 tests pass across 49 suites
 - [ ] `npm run demo -- --08` runs to completion in < 10 seconds
 
 ### Race Condition Safety
@@ -615,7 +615,8 @@ Run these before declaring the integration production-ready:
 - [ ] A blackboard write without an assurance receipt, or from a plain `propose()` name, is refused
 - [ ] A result that contradicts your sources is rejected by the quality gate or veto chain
 - [ ] A message changed in transit, replayed, sent under another agent's name, or from a revoked agent is refused by `AgentChannel`
-- [ ] Encrypted messages never show their content on the wire; a channel with `requireEncryption` refuses plaintext
+- [ ] Messages never show their content on the wire (encrypted by default); a channel with `requireEncryption` refuses plaintext, and `onEvent` reports any plaintext still sent or received
+- [ ] With prekeys in use, messages carry a `kemKeyId` and a restarted agent publishes a new prekey
 
 ---
 

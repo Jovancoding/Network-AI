@@ -39,7 +39,7 @@ export type TrustResolver = (agentId: string | undefined) => AgentTrustLevel;
 /** A strict-mode decision or violation, emitted to the configured sink. */
 export interface AsiEvent {
   /** Which subsystem produced the event */
-  kind: 'proof' | 'consensus' | 'blackboard' | 'context' | 'cognitive' | 'shutdown' | 'canary' | 'config' | 'runtime';
+  kind: 'proof' | 'consensus' | 'blackboard' | 'context' | 'cognitive' | 'shutdown' | 'canary' | 'config' | 'runtime' | 'crypto';
   /** `'denied'` = blocked (enforce); `'would-deny'` = audit mode only */
   outcome: 'allowed' | 'denied' | 'would-deny' | 'triggered';
   agentId?: string;

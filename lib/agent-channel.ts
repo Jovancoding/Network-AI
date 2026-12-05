@@ -17,20 +17,33 @@
  *   message id, the time window, and the body.
  * - **Replay and misdelivery.** Messages name exactly one recipient, expire
  *   (default 60 s, at most 10 min), and each id is accepted once.
- * - **Confidentiality (optional, or required by policy).** The body is
- *   encrypted to the recipient with hybrid X25519 + ML-KEM-768 and
- *   AES-256-GCM, bound to the signed header; the sender signs the ciphertext.
+ * - **Confidentiality (default).** The body is encrypted to the recipient
+ *   with hybrid X25519 + ML-KEM-768 and AES-256-GCM, bound to the signed
+ *   header; the sender signs the ciphertext. Sending plaintext takes an
+ *   explicit `encrypt: false`, and a recipient without a key-exchange key is
+ *   refused rather than sent plaintext. Received plaintext is still accepted
+ *   (from older senders) and reported through `onEvent`, unless the channel
+ *   requires encryption or ASI strict mode enforces.
+ * - **Forward secrecy.** Each agent can publish short-lived key-exchange
+ *   keys ("prekeys", default 1 h) signed by its own key. Senders encrypt to
+ *   the current prekey, and the recipient deletes each prekey's secret soon
+ *   after it expires, so a later theft of the agent's keys cannot decrypt
+ *   recorded messages. Without a prekey, messages fall back to the long-term
+ *   key on the agent's card.
  * - **Content filter.** An optional check (e.g. a prompt-injection detector)
  *   runs on every opened payload before it is handed to the agent.
  *
- * Keep each agent's private keys in that agent's process only, and the
- * directory authority key with the operator or orchestrator.
+ * Keep each agent's private keys in that agent's process only (one
+ * {@link AgentChannel} per agent when using prekeys), and the directory
+ * authority key with the operator or orchestrator.
  *
  * @module AgentChannel
  */
 
-import { createCipheriv, createDecipheriv, hkdfSync, randomBytes } from 'crypto';
+import { createCipheriv, createDecipheriv, createHash, hkdfSync, randomBytes } from 'crypto';
 import { canonicalHash, canonicalJson } from './asi/canonical';
+import { asiViolation, getAsiConfig, isAsiActive, isAsiEnforcing } from './asi/config';
+import type { AsiStrictConfig } from './asi/types';
 import { algOf, exportPublicKeyPem, isPostQuantumAlg, parsePublicKeyPem, type PublicKeyLike } from './pq-crypto';
 import { generateSigningKeyPair, keyIdOf, signWith, verifyCanonical, type SigningKeyPair, type Signer } from './perpetual/signing';
 
@@ -38,9 +51,13 @@ const AGENT = /^[A-Za-z0-9_.:@-]{1,128}$/;
 const KIND = /^[A-Za-z0-9_.:-]{1,64}$/;
 const B64URL = /^[A-Za-z0-9_-]+$/;
 const MSG_ID = /^[0-9a-f]{32}$/;
+const PREKEY_ID = /^[0-9a-f]{32}$/;
 const KEM_PUBLIC_BYTES = 1216;
 const KEM_CIPHERTEXT_BYTES = 1120;
 const KEM_SECRET_BYTES = 32;
+const PREKEY_MIN_TTL_MS = 5 * 60_000;
+const PREKEY_MAX_TTL_MS = 24 * 60 * 60_000;
+const MAX_LIVE_PREKEYS = 64;
 /** Encryption scheme name carried in encrypted message bodies. */
 export const AGENT_MESSAGE_ENCRYPTION = 'x25519-mlkem768+aes-256-gcm' as const;
 
@@ -76,6 +93,7 @@ export type AgentMessageErrorCode =
   | 'expired'
   | 'replay'
   | 'encryption-required'
+  | 'forward-secrecy-required'
   | 'decrypt-failed'
   | 'filtered';
 
@@ -158,6 +176,38 @@ interface DirectoryEntry {
   kemPublicKey?: Uint8Array;
 }
 
+/** A short-lived key-exchange key ("prekey") that gives forward secrecy. */
+export interface AgentPrekey {
+  v: 'nai-agent-prekey-v1';
+  agentId: string;
+  /** Hash of the public key; senders put it in each message so the recipient picks the right secret */
+  kemKeyId: string;
+  /** X25519 + ML-KEM-768 public key (base64url) */
+  kemPublicKey: string;
+  issuedAt: number;
+  expiresAt: number;
+}
+
+/** A prekey signed by the agent's own signing key (the one on its directory card). */
+export interface SignedAgentPrekey {
+  prekey: AgentPrekey;
+  alg: string;
+  keyId: string;
+  signature: string;
+}
+
+interface PrekeyEntry {
+  kemKeyId: string;
+  kemPublicKey: Uint8Array;
+  issuedAt: number;
+  expiresAt: number;
+}
+
+/** Identifier of a prekey: the first 128 bits of a domain-separated SHA-256 of its public key. */
+function prekeyIdOf(publicKey: Uint8Array): string {
+  return createHash('sha256').update('nai-agent-prekey-v1\0').update(publicKey).digest('hex').slice(0, 32);
+}
+
 /** Persisted {@link AgentDirectory} revocations. */
 export interface AgentDirectoryState {
   v: 'nai-agent-directory-v1';
@@ -168,6 +218,7 @@ export interface AgentDirectoryState {
 export class AgentDirectory {
   private readonly authorities = new Map<string, PublicKeyLike>();
   private readonly entries = new Map<string, DirectoryEntry>();
+  private readonly prekeys = new Map<string, PrekeyEntry>();
   private readonly revokedBefore = new Map<string, number>();
   private readonly now: () => number;
 
@@ -204,7 +255,49 @@ export class AgentDirectory {
     if (!isPostQuantumAlg(algOf(signingKey))) throw new TypeError('AgentDirectory.add: agent signing key is not a hybrid post-quantum key');
     if (this.authorities.has(keyIdOf(signingKey))) throw new TypeError('AgentDirectory.add: an agent may not use a directory authority key');
     const kemPublicKey = c.kemPublicKey !== undefined ? unb64(c.kemPublicKey, KEM_PUBLIC_BYTES, 'card key-exchange key') : undefined;
+    // A prekey is signed by the agent's key; it cannot outlive a change of that key.
+    if (existing && existing.keyId !== keyIdOf(signingKey)) this.prekeys.delete(c.agentId);
     this.entries.set(c.agentId, { card: c, signingKey, keyId: keyIdOf(signingKey), ...(kemPublicKey ? { kemPublicKey } : {}) });
+  }
+
+  /**
+   * Record an agent's short-lived key-exchange key. Accepted only when it is
+   * signed by the agent's current card key, unexpired, at most 24 h long, and
+   * newer than the one already held.
+   *
+   * @returns `true` when stored; `false` when an equal or newer prekey is already held.
+   * @throws Error when the prekey is malformed, unsigned, for an unknown agent, or expired.
+   */
+  publishPrekey(signedInput: SignedAgentPrekey): boolean {
+    let signed: SignedAgentPrekey;
+    try {
+      signed = JSON.parse(JSON.stringify(signedInput)) as SignedAgentPrekey;
+    } catch {
+      throw new TypeError('AgentDirectory.publishPrekey: prekey is not plain data');
+    }
+    const p = signed?.prekey;
+    if (!p || p.v !== 'nai-agent-prekey-v1' || typeof p.agentId !== 'string' || !AGENT.test(p.agentId) || typeof p.kemKeyId !== 'string' || !PREKEY_ID.test(p.kemKeyId)
+      || !Number.isFinite(p.issuedAt) || !Number.isFinite(p.expiresAt) || p.expiresAt <= p.issuedAt || p.expiresAt - p.issuedAt > PREKEY_MAX_TTL_MS) {
+      throw new TypeError('AgentDirectory.publishPrekey: malformed prekey');
+    }
+    const kemPublicKey = unb64(p.kemPublicKey, KEM_PUBLIC_BYTES, 'prekey');
+    if (prekeyIdOf(kemPublicKey) !== p.kemKeyId) throw new TypeError('AgentDirectory.publishPrekey: kemKeyId does not match the key');
+    const e = this.entries.get(p.agentId);
+    const now = this.now();
+    if (!e || e.card.expiresAt <= now) throw new Error(`AgentDirectory.publishPrekey: ${p.agentId} is not in the directory (unknown, revoked, or expired)`);
+    if (signed.keyId !== e.keyId || signed.alg !== algOf(e.signingKey) || !verifyCanonical(p, signed.signature, e.signingKey, signed.alg)) {
+      throw new Error(`AgentDirectory.publishPrekey: prekey is not signed by ${p.agentId}'s key`);
+    }
+    if (p.expiresAt <= now || p.issuedAt > now + 30_000) throw new Error('AgentDirectory.publishPrekey: prekey is expired or not yet valid');
+    const held = this.prekeys.get(p.agentId);
+    if (held && p.issuedAt <= held.issuedAt) return false;
+    this.prekeys.set(p.agentId, { kemKeyId: p.kemKeyId, kemPublicKey, issuedAt: p.issuedAt, expiresAt: p.expiresAt });
+    return true;
+  }
+
+  /** Forget the prekey held for `agentId` (e.g. after the agent restarted); messages fall back to its card key. */
+  dropPrekey(agentId: string): void {
+    this.prekeys.delete(agentId);
   }
 
   /** Remove an agent and refuse every card issued for it up to now. */
@@ -212,12 +305,20 @@ export class AgentDirectory {
     if (typeof agentId !== 'string' || !AGENT.test(agentId)) throw new TypeError('AgentDirectory.revoke: invalid agentId');
     this.revokedBefore.set(agentId, this.now());
     this.entries.delete(agentId);
+    this.prekeys.delete(agentId);
   }
 
-  /** Verified keys of `agentId`, or `null` when unknown, revoked, or expired. */
-  lookup(agentId: string): { signingKey: PublicKeyLike; keyId: string; kemPublicKey?: Uint8Array } | null {
+  /**
+   * Verified keys of `agentId`, or `null` when unknown, revoked, or expired.
+   * `kemPublicKey` is the agent's current prekey when one is held (then
+   * `kemKeyId` is set), otherwise the long-term key from its card.
+   */
+  lookup(agentId: string): { signingKey: PublicKeyLike; keyId: string; kemPublicKey?: Uint8Array; kemKeyId?: string } | null {
     const e = this.entries.get(agentId);
-    if (!e || e.card.expiresAt <= this.now()) return null;
+    const now = this.now();
+    if (!e || e.card.expiresAt <= now) return null;
+    const p = this.prekeys.get(agentId);
+    if (p && p.expiresAt > now) return { signingKey: e.signingKey, keyId: e.keyId, kemPublicKey: p.kemPublicKey, kemKeyId: p.kemKeyId };
     return { signingKey: e.signingKey, keyId: e.keyId, ...(e.kemPublicKey ? { kemPublicKey: e.kemPublicKey } : {}) };
   }
 
@@ -236,7 +337,10 @@ export class AgentDirectory {
     for (const [agentId, t] of s.revokedBefore) {
       this.revokedBefore.set(agentId, Math.max(t, this.revokedBefore.get(agentId) ?? -Infinity));
       const e = this.entries.get(agentId);
-      if (e && e.card.issuedAt <= t) this.entries.delete(agentId);
+      if (e && e.card.issuedAt <= t) {
+        this.entries.delete(agentId);
+        this.prekeys.delete(agentId);
+      }
     }
   }
 }
@@ -246,7 +350,7 @@ export class AgentDirectory {
 /** Plaintext or encrypted message body. */
 export type AgentMessageBody =
   | { enc: 'none'; payload: unknown }
-  | { enc: typeof AGENT_MESSAGE_ENCRYPTION; kem: string; iv: string; ct: string; tag: string };
+  | { enc: typeof AGENT_MESSAGE_ENCRYPTION; kem: string; iv: string; ct: string; tag: string; kemKeyId?: string };
 
 /** A signed message from one agent to one other agent. */
 export interface SignedAgentMessage {
@@ -272,14 +376,43 @@ export interface OpenedAgentMessage {
   issuedAt: number;
   payload: unknown;
   encrypted: boolean;
+  /** The recipient prekey the message was encrypted to; absent when it used the long-term card key or plaintext */
+  kemKeyId?: string;
+}
+
+/** Something a channel reports through `onEvent` (never secrets or payloads). */
+export interface AgentChannelEvent {
+  type: 'plaintext-sent' | 'plaintext-received' | 'prekey-rotated';
+  at: number;
+  /** The other agent for messages; this agent for prekey rotations */
+  agentId: string;
+  messageId?: string;
+  kind?: string;
+  kemKeyId?: string;
 }
 
 /** Options for {@link AgentChannel}. */
 export interface AgentChannelOptions {
   keys: AgentKeys;
   directory: AgentDirectory;
-  /** Refuse plaintext messages and encrypt every message sent (default false) */
+  /**
+   * Refuse received plaintext (default false). Messages are encrypted when
+   * sent either way unless a caller passes `encrypt: false`; with this set,
+   * that opt-out is ignored. `ASI_STRICT_MODE=enforce` implies it.
+   */
   requireEncryption?: boolean;
+  /**
+   * Only use prekeys: refuse to send to an agent without a current prekey,
+   * and refuse received messages that are plaintext or encrypted to the
+   * long-term card key (default false).
+   */
+  requireForwardSecrecy?: boolean;
+  /** Lifetime of prekeys created by {@link AgentChannel.rotatePrekey} (default 1 h, 5 min – 24 h) */
+  prekeyTtlMs?: number;
+  /** Reports plaintext messages and prekey rotations; must not throw (errors are ignored) */
+  onEvent?: (event: AgentChannelEvent) => void;
+  /** ASI strict-mode config (default: the process-wide `ASI_STRICT_MODE` config, read on each use) */
+  asi?: AsiStrictConfig;
   /** Default message lifetime (default 60 s) */
   defaultTtlMs?: number;
   /** Longest lifetime accepted (default 10 min) */
@@ -313,20 +446,29 @@ function hasProtoKey(value: unknown, depth = 0): boolean {
 
 const SEEN_KEY = /^[A-Za-z0-9_.:@-]{1,128}\0[0-9a-f]{32}$/;
 
-/** One agent's end of authenticated, replay-protected, optionally encrypted messaging. */
+/** One agent's end of authenticated, replay-protected, encrypted messaging. */
 export class AgentChannel {
   readonly agentId: string;
+  /** The directory this channel looks senders and recipients up in (and publishes its prekeys to) */
+  readonly directory: AgentDirectory;
   private readonly keys: AgentKeys;
-  private readonly directory: AgentDirectory;
   /** `sender\0messageId` → time after which the entry can be forgotten */
   private readonly seen = new Map<string, number>();
   private readonly perSender = new Map<string, number>();
+  /** kemKeyId → prekey secret, kept until `retireAt` so messages in flight still open */
+  private readonly prekeySecrets = new Map<string, { secretKey: Uint8Array; retireAt: number }>();
+  private current: SignedAgentPrekey | null = null;
+  /** After a failed publish (e.g. this agent's card expired), rotation is not retried before this time */
+  private rotateRetryAt = 0;
+  /** Erases prekey secrets on time even when no message arrives (unref'd: never keeps the process alive) */
+  private pruneTimer: ReturnType<typeof setTimeout> | null = null;
   private nextPruneAt = 0;
   private readonly perSenderCap: number;
   private readonly defaultTtl: number;
   private readonly maxTtl: number;
   private readonly skew: number;
   private readonly maxBytes: number;
+  private readonly prekeyTtl: number;
   private readonly now: () => number;
 
   constructor(private readonly opts: AgentChannelOptions) {
@@ -343,14 +485,79 @@ export class AgentChannel {
     this.skew = opts.maxClockSkewMs ?? 30_000;
     this.maxBytes = opts.maxMessageBytes ?? 1024 * 1024;
     this.perSenderCap = opts.maxPendingPerSender ?? 100_000;
+    this.prekeyTtl = opts.prekeyTtlMs ?? 60 * 60_000;
     if (!Number.isInteger(this.perSenderCap) || this.perSenderCap < 1 || this.perSenderCap > 1_000_000) throw new TypeError('AgentChannel: maxPendingPerSender must be 1–1,000,000');
     if (!(this.defaultTtl >= 1_000 && this.defaultTtl <= this.maxTtl && this.maxTtl <= 24 * 60 * 60_000)) throw new TypeError('AgentChannel: invalid ttl settings');
     if (!(this.skew >= 0 && this.skew <= 10 * 60_000) || !(this.maxBytes >= 1_024 && this.maxBytes <= 64 * 1024 * 1024)) throw new TypeError('AgentChannel: invalid limits');
+    if (!Number.isInteger(this.prekeyTtl) || this.prekeyTtl < PREKEY_MIN_TTL_MS || this.prekeyTtl > PREKEY_MAX_TTL_MS) throw new TypeError('AgentChannel: prekeyTtlMs must be between 5 minutes and 24 hours');
     const own = this.directory.lookup(this.agentId);
     if (!own || own.keyId !== keyIdOf(k.signing.publicKey)) throw new Error('AgentChannel: the directory has no current card for this agent\'s signing key');
   }
 
-  /** Seal `payload` for `to`. Encrypts when asked or when the channel requires encryption. */
+  /**
+   * Create a new prekey, keep its secret, and publish it to this channel's
+   * directory. Give the returned record to other directories that send to
+   * this agent ({@link AgentDirectory.publishPrekey}); `SwarmTransport` does
+   * that automatically. Older prekeys stay usable until they expire, and
+   * their secrets are deleted shortly after.
+   */
+  rotatePrekey(): SignedAgentPrekey {
+    const now = this.now();
+    this.prunePrekeys(now);
+    // Bounds the cost of unauthenticated prekey requests while publishing keeps failing.
+    if (now < this.rotateRetryAt) throw new Error('AgentChannel.rotatePrekey: publishing failed recently; retry later');
+    if (this.prekeySecrets.size >= MAX_LIVE_PREKEYS) throw new Error('AgentChannel.rotatePrekey: too many live prekeys; wait for older ones to expire');
+    const seed = new Uint8Array(randomBytes(KEM_SECRET_BYTES));
+    const { publicKey, secretKey } = kem().keygen(seed);
+    seed.fill(0);
+    const issuedAt = Math.max(now, (this.current?.prekey.issuedAt ?? -Infinity) + 1);
+    const prekey: AgentPrekey = {
+      v: 'nai-agent-prekey-v1',
+      agentId: this.agentId,
+      kemKeyId: prekeyIdOf(publicKey),
+      kemPublicKey: b64(publicKey),
+      issuedAt,
+      expiresAt: issuedAt + this.prekeyTtl,
+    };
+    const { alg, keyId, signature } = signWith(prekey, this.keys.signing, `agent ${this.agentId}`);
+    const signed: SignedAgentPrekey = { prekey, alg, keyId, signature };
+    try {
+      this.directory.publishPrekey(signed);
+    } catch (err) {
+      secretKey.fill(0);
+      this.rotateRetryAt = now + 5_000;
+      throw err;
+    }
+    this.rotateRetryAt = 0;
+    // Senders may use a prekey until it expires; its message can arrive up to maxTtl (plus skew) later.
+    this.prekeySecrets.set(prekey.kemKeyId, { secretKey, retireAt: prekey.expiresAt + this.maxTtl + this.skew });
+    this.current = signed;
+    this.schedulePrune();
+    this.emit({ type: 'prekey-rotated', at: now, agentId: this.agentId, kemKeyId: prekey.kemKeyId });
+    return signed;
+  }
+
+  /**
+   * Erase every prekey secret now and stop the erase timer. Call when the
+   * agent shuts down; messages sealed to its prekeys can no longer be opened.
+   */
+  close(): void {
+    if (this.pruneTimer) clearTimeout(this.pruneTimer);
+    this.pruneTimer = null;
+    for (const entry of this.prekeySecrets.values()) entry.secretKey.fill(0);
+    this.prekeySecrets.clear();
+    this.current = null;
+  }
+
+  /** This agent's current prekey, rotating first when there is none or half its lifetime has passed. */
+  currentPrekey(): SignedAgentPrekey {
+    this.prunePrekeys(this.now());
+    const c = this.current;
+    if (!c || c.prekey.expiresAt - this.now() <= (c.prekey.expiresAt - c.prekey.issuedAt) / 2) return this.rotatePrekey();
+    return c;
+  }
+
+  /** Seal `payload` for `to`. Encrypted unless `encrypt: false` is passed and the channel allows plaintext. */
   seal(to: string, payload: unknown, opts: { kind?: string; ttlMs?: number; encrypt?: boolean } = {}): SignedAgentMessage {
     if (typeof to !== 'string' || !AGENT.test(to)) throw new TypeError('AgentChannel.seal: invalid recipient');
     const kind = opts.kind ?? 'message';
@@ -365,18 +572,23 @@ export class AgentChannel {
     }
     if (hasProtoKey(JSON.parse(plain))) throw new TypeError('AgentChannel.seal: payload contains a __proto__ key');
     const issuedAt = this.now();
+    this.prunePrekeys(issuedAt);
     const header = { v: 'nai-msg-v1' as const, id: randomBytes(16).toString('hex'), from: this.agentId, to, kind, issuedAt, expiresAt: issuedAt + ttl };
+    const encrypt = opts.encrypt !== false || this.mustEncrypt();
     let body: AgentMessageBody;
-    if (opts.encrypt === true || this.opts.requireEncryption === true) {
+    if (encrypt) {
       const recipient = this.directory.lookup(to);
-      if (!recipient?.kemPublicKey) throw new Error(`AgentChannel.seal: no key-exchange key for ${to} in the directory`);
+      // Never fall back to plaintext: a recipient without a key-exchange key is refused.
+      if (!recipient?.kemPublicKey) throw new Error(`AgentChannel.seal: no key-exchange key for ${to} in the directory (pass encrypt: false to send plaintext)`);
+      if (this.opts.requireForwardSecrecy === true && !recipient.kemKeyId) throw new Error(`AgentChannel.seal: no current prekey for ${to} (requireForwardSecrecy)`);
+      const kemKeyId = recipient.kemKeyId;
       const { cipherText, sharedSecret } = kem().encapsulate(recipient.kemPublicKey);
-      const key = messageKey(sharedSecret, cipherText, header);
+      const key = messageKey(sharedSecret, cipherText, header, kemKeyId);
       const iv = randomBytes(12);
       const cipher = createCipheriv('aes-256-gcm', key, iv);
       cipher.setAAD(Buffer.from(canonicalHash(header), 'hex'));
       const ct = Buffer.concat([cipher.update(plain, 'utf8'), cipher.final()]);
-      body = { enc: AGENT_MESSAGE_ENCRYPTION, kem: b64(cipherText), iv: b64(iv), ct: b64(ct), tag: b64(cipher.getAuthTag()) };
+      body = { enc: AGENT_MESSAGE_ENCRYPTION, kem: b64(cipherText), iv: b64(iv), ct: b64(ct), tag: b64(cipher.getAuthTag()), ...(kemKeyId ? { kemKeyId } : {}) };
     } else {
       body = { enc: 'none', payload: JSON.parse(plain) as unknown };
     }
@@ -384,6 +596,11 @@ export class AgentChannel {
     const { alg, keyId, signature } = signWith(message, this.keys.signing, `agent ${this.agentId}`);
     const sealed: SignedAgentMessage = { ...message, alg, keyId, signature };
     if (Buffer.byteLength(JSON.stringify(sealed)) > this.maxBytes) throw new AgentMessageError('too-large', 'message exceeds maxMessageBytes');
+    if (!encrypt) {
+      const asi = this.asiConfig();
+      if (isAsiActive(asi)) asiViolation(asi, { kind: 'crypto', agentId: this.agentId, reason: 'plaintext agent message sent', details: { to, kind, id: header.id } });
+      this.emit({ type: 'plaintext-sent', at: issuedAt, agentId: to, messageId: header.id, kind });
+    }
     return sealed;
   }
 
@@ -421,16 +638,27 @@ export class AgentChannel {
     if (this.seen.size >= 1_000_000) throw new AgentMessageError('replay', 'too many messages in flight');
 
     let payload: unknown;
+    let kemKeyId: string | undefined;
     const encrypted = m.body.enc !== 'none';
     if (m.body.enc === 'none') {
-      if (this.opts.requireEncryption === true) throw new AgentMessageError('encryption-required', 'plaintext messages are refused on this channel');
+      if (this.opts.requireEncryption === true || this.opts.requireForwardSecrecy === true) throw new AgentMessageError('encryption-required', 'plaintext messages are refused on this channel');
+      const asi = this.asiConfig();
+      if (isAsiActive(asi) && asiViolation(asi, { kind: 'crypto', agentId: m.from, reason: 'plaintext agent message received', details: { to: m.to, kind: m.kind, id: m.id } })) {
+        throw new AgentMessageError('encryption-required', 'plaintext messages are refused under ASI strict mode');
+      }
       payload = m.body.payload;
     } else if (m.body.enc === AGENT_MESSAGE_ENCRYPTION) {
       const b = m.body;
+      if (b.kemKeyId !== undefined && (typeof b.kemKeyId !== 'string' || !PREKEY_ID.test(b.kemKeyId))) throw new AgentMessageError('malformed', 'kemKeyId is malformed');
+      kemKeyId = b.kemKeyId;
+      if (!kemKeyId && this.opts.requireForwardSecrecy === true) throw new AgentMessageError('forward-secrecy-required', 'messages encrypted to the long-term key are refused on this channel');
+      const secretKey = kemKeyId ? this.prekeySecret(kemKeyId, now) : this.keys.kemSecretKey;
+      if (!secretKey) throw new AgentMessageError('decrypt-failed', 'message is encrypted to an unknown or retired prekey');
       const header = { v: m.v, id: m.id, from: m.from, to: m.to, kind: m.kind, issuedAt: m.issuedAt, expiresAt: m.expiresAt };
       try {
-        const sharedSecret = kem().decapsulate(unb64(b.kem, KEM_CIPHERTEXT_BYTES, 'kem'), this.keys.kemSecretKey);
-        const decipher = createDecipheriv('aes-256-gcm', messageKey(sharedSecret, unb64(b.kem, KEM_CIPHERTEXT_BYTES, 'kem'), header), unb64(b.iv, 12, 'iv'));
+        const kemCt = unb64(b.kem, KEM_CIPHERTEXT_BYTES, 'kem');
+        const sharedSecret = kem().decapsulate(kemCt, secretKey);
+        const decipher = createDecipheriv('aes-256-gcm', messageKey(sharedSecret, kemCt, header, kemKeyId), unb64(b.iv, 12, 'iv'));
         decipher.setAAD(Buffer.from(canonicalHash(header), 'hex'));
         decipher.setAuthTag(Buffer.from(unb64(b.tag, 16, 'tag')));
         if (typeof b.ct !== 'string' || !B64URL.test(b.ct)) throw new Error('bad ciphertext');
@@ -454,7 +682,59 @@ export class AgentChannel {
       if (reason) throw new AgentMessageError('filtered', String(reason).slice(0, 256));
     }
     this.remember(seenKey, m.from, m.expiresAt + this.skew);
-    return { id: m.id, from: m.from, to: m.to, kind: m.kind, issuedAt: m.issuedAt, payload, encrypted };
+    if (!encrypted) this.emit({ type: 'plaintext-received', at: now, agentId: m.from, messageId: m.id, kind: m.kind });
+    return { id: m.id, from: m.from, to: m.to, kind: m.kind, issuedAt: m.issuedAt, payload, encrypted, ...(kemKeyId ? { kemKeyId } : {}) };
+  }
+
+  private asiConfig(): AsiStrictConfig {
+    return this.opts.asi ?? getAsiConfig();
+  }
+
+  /** Whether every message must be encrypted (channel policy or ASI enforce mode). */
+  private mustEncrypt(): boolean {
+    return this.opts.requireEncryption === true || this.opts.requireForwardSecrecy === true || isAsiEnforcing(this.asiConfig());
+  }
+
+  private emit(event: AgentChannelEvent): void {
+    try {
+      this.opts.onEvent?.(event);
+    } catch {
+      // Reporting must never change the outcome of a send or receive.
+    }
+  }
+
+  /** Secret of a live prekey, or `undefined` once it was retired (its secret is then already erased). */
+  private prekeySecret(kemKeyId: string, now: number): Uint8Array | undefined {
+    this.prunePrekeys(now);
+    return this.prekeySecrets.get(kemKeyId)?.secretKey;
+  }
+
+  /** Erase and forget prekey secrets past their grace window (best effort: the runtime may hold copies). */
+  private prunePrekeys(now: number): void {
+    let changed = false;
+    for (const [id, entry] of this.prekeySecrets) {
+      if (entry.retireAt >= now) continue;
+      entry.secretKey.fill(0);
+      this.prekeySecrets.delete(id);
+      changed = true;
+    }
+    if (changed || (!this.pruneTimer && this.prekeySecrets.size > 0)) this.schedulePrune();
+  }
+
+  /** Arm one timer for the earliest retirement, so idle agents still erase prekey secrets on time. */
+  private schedulePrune(): void {
+    if (this.pruneTimer) clearTimeout(this.pruneTimer);
+    this.pruneTimer = null;
+    let earliest = Infinity;
+    for (const entry of this.prekeySecrets.values()) earliest = Math.min(earliest, entry.retireAt);
+    if (earliest === Infinity) return;
+    // At least 1 s apart, so an injected clock that lags real time cannot cause a busy loop.
+    const delay = Math.min(Math.max(earliest - this.now() + 1, 1_000), 2_147_483_647);
+    this.pruneTimer = setTimeout(() => {
+      this.pruneTimer = null;
+      this.prunePrekeys(this.now());
+    }, delay);
+    this.pruneTimer.unref?.();
   }
 
   private remember(key: string, from: string, until: number): void {
@@ -493,6 +773,13 @@ export class AgentChannel {
   }
 }
 
-function messageKey(sharedSecret: Uint8Array, kemCipherText: Uint8Array, header: object): Buffer {
-  return Buffer.from(hkdfSync('sha256', sharedSecret, kemCipherText, Buffer.from(`nai-msg-v1\0${canonicalJson(header)}`, 'utf8'), 32));
+/**
+ * AES key for one message: HKDF-SHA256 over the KEM shared secret, salted with
+ * the KEM ciphertext, bound to the signed header (sender, recipient, id, time
+ * window) and, for prekey messages, the prekey id. Without a prekey the info
+ * string is unchanged from 7.3, so older recipients still decrypt.
+ */
+function messageKey(sharedSecret: Uint8Array, kemCipherText: Uint8Array, header: object, kemKeyId?: string): Buffer {
+  const info = `nai-msg-v1\0${canonicalJson(header)}${kemKeyId ? `\0prekey\0${kemKeyId}` : ''}`;
+  return Buffer.from(hkdfSync('sha256', sharedSecret, kemCipherText, Buffer.from(info, 'utf8'), 32));
 }

@@ -1,6 +1,6 @@
 # Architecture
 
-Network-AI v7.3.1 — TypeScript/Node.js multi-agent orchestrator with 32 adapters, 5,074 tests, 80+ modules.
+Network-AI v7.3.1 — TypeScript/Node.js multi-agent orchestrator with 32 adapters, 5,111 tests, 80+ modules.
 
 > **Two governance layers.** Policy engines govern *what an agent may do* before it acts (pre-wire tool gating). Network-AI adds the layer underneath — **model-interaction lifecycle governance**: when a frontier model returns a classifier refusal, the `GovernedModelGateway` audits it, falls over to another model, reprices the retry with fallback credit, hands off thinking blocks, and accounts the cost — one governed, budgeted, audited call. The two layers are complementary.
 
@@ -305,8 +305,8 @@ python scripts/context_manager.py update --section milestones --complete "Ship v
 | `ComparisonRunner` | `lib/comparison-runner.ts` | Side-by-side adapter comparison with scoring |
 | `CoverageReporter` | `lib/coverage-reporter.ts` | V8 coverage collection + threshold enforcement |
 | `JobQueue` / `FileJobStore` | `lib/job-queue.ts` | Persistent priority FIFO with crash recovery |
-| `SwarmTransportServer` | `lib/swarm-transport.ts` | JSON-RPC 2.0 over HTTP with HMAC auth, or per-agent signed (optionally encrypted) requests and responses via `AgentChannel` |
-| `AgentChannel` / `AgentDirectory` | `lib/agent-channel.ts` | Inter-agent messages signed by each agent's own hybrid post-quantum key, replay-protected, optionally encrypted (X25519 + ML-KEM-768); operator-signed agent key cards (OWASP ASI-07) |
+| `SwarmTransportServer` | `lib/swarm-transport.ts` | JSON-RPC 2.0 over HTTP with HMAC auth, or per-agent signed, encrypted requests and responses via `AgentChannel` (automatic prekey exchange) |
+| `AgentChannel` / `AgentDirectory` | `lib/agent-channel.ts` | Inter-agent messages signed by each agent's own hybrid post-quantum key, replay-protected, encrypted by default (X25519 + ML-KEM-768) with forward-secret prekeys; operator-signed agent key cards (OWASP ASI-07) |
 | `GoalDSL` | `lib/goal-dsl.ts` | YAML/JSON goal definitions + cycle detection |
 | `startPlayground` | `lib/playground.ts` | Interactive REPL sandbox with mock agents |
 | `createAdapterTestSuite` | `lib/adapter-test-harness.ts` | Parameterized adapter test battery |
@@ -429,9 +429,9 @@ Threat assumptions: the operator key, role secrets, snapshot secret, pipeline ke
 
 ## Adversarial Assurance, Post-Quantum Signatures, and Secure Messaging
 
-- **Post-quantum signatures** (`lib/pq-crypto.ts`): every public-key signature is hybrid Ed25519 + ML-DSA-65 (or SLH-DSA for long-lived keys); both halves must verify, and Ed25519-only keys are refused unless explicitly allowed during migration.
+- **Post-quantum signatures** (`lib/pq-crypto.ts`): every public-key signature is hybrid Ed25519 + ML-DSA-65 (or SLH-DSA for long-lived keys); both halves must verify, and Ed25519-only keys are refused unless explicitly allowed during migration (warned once per process, reported to ASI strict mode, and refused under `ASI_STRICT_MODE=enforce`). `EgressProxy({ requirePqTls: true })` reaches model providers only over hybrid `X25519MLKEM768` TLS.
 - **Adversarial assurance** (`lib/assurance/`, opt-in): `AssuranceGate` runs a veto chain (sentry detectors, quality validator, consensus across model families, a randomly drawn reviewer that is never the proposer) and signs a receipt; `LockedBlackboard({ assurance, identity })` then commits only with a valid receipt from a credential-authenticated proposer. Further checks plug into the chain: trust ledger with known-answer spot checks, commit-reveal cross-checks, staged commits with k-of-n approvals, plan-versus-action enforcement, and fact checking against sources. State that must survive restarts exposes `exportState()` / `restoreState()`.
-- **Secure agent-to-agent messaging** (`lib/agent-channel.ts`, opt-in): `AgentChannel` signs each message with the sending agent's own hybrid key, binds it to one recipient and a short window, accepts it once, and can encrypt it to the recipient (X25519 + ML-KEM-768, AES-256-GCM). `AgentDirectory` holds operator-signed agent key cards. `SwarmTransport` channel mode carries these signed (and optionally encrypted) requests and responses between hosts.
+- **Secure agent-to-agent messaging** (`lib/agent-channel.ts`, opt-in): `AgentChannel` signs each message with the sending agent's own hybrid key, binds it to one recipient and a short window, accepts it once, and encrypts it to the recipient by default (X25519 + ML-KEM-768, AES-256-GCM). Short-lived prekeys signed by each agent, erased soon after they expire, give forward secrecy. `AgentDirectory` holds operator-signed agent key cards and agents' prekeys. `SwarmTransport` channel mode carries these signed, encrypted requests and responses between hosts and exchanges prekeys automatically.
 
 ---
 

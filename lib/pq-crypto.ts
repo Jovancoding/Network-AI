@@ -14,7 +14,9 @@
  *   signature and halves cannot move between schemes.
  * - Ed25519-only keys are refused for signing and verifying unless the
  *   operator opts in with `NETWORK_AI_PQ_LEGACY=allow` (or
- *   {@link setPostQuantumPolicy}) during a migration window.
+ *   {@link setPostQuantumPolicy}) during a migration window. Each process
+ *   warns once when a legacy key is used, and `ASI_STRICT_MODE=enforce`
+ *   refuses legacy keys whatever the setting.
  *
  * The post-quantum halves come from `@noble/post-quantum` (pure JS, pinned
  * exactly), loaded on first use so code paths that never sign stay free of it.
@@ -23,6 +25,7 @@
  */
 
 import { createHash, createPrivateKey, createPublicKey, generateKeyPairSync, randomBytes, sign, verify, type KeyObject } from 'crypto';
+import { asiViolation, getAsiConfig, isAsiActive, isAsiEnforcing } from './asi/config';
 
 /** Classical algorithm id (legacy; refused by default). */
 export const ED25519_ALG = 'ed25519' as const;
@@ -117,16 +120,39 @@ export function setPostQuantumPolicy(policy: { allowLegacyEd25519: boolean | nul
   legacyOverride = v;
 }
 
-/** Whether Ed25519-only keys are currently accepted. */
+/**
+ * Whether Ed25519-only keys are currently accepted. Always `false` under
+ * `ASI_STRICT_MODE=enforce`, whatever the legacy setting says.
+ */
 export function legacyEd25519Allowed(): boolean {
-  if (legacyOverride !== null) return legacyOverride;
-  return process.env.NETWORK_AI_PQ_LEGACY === 'allow';
+  const allowed = legacyOverride !== null ? legacyOverride : process.env.NETWORK_AI_PQ_LEGACY === 'allow';
+  return allowed && !isAsiEnforcing();
+}
+
+let legacyWarned = false;
+
+/**
+ * Gate one use of an Ed25519-only key. When it is accepted, warn once per
+ * process and report the use to ASI strict mode (a `would-deny` event in audit mode).
+ */
+function admitLegacyKey(label: string): boolean {
+  if (!legacyEd25519Allowed()) return false;
+  const asi = getAsiConfig();
+  if (isAsiActive(asi)) asiViolation(asi, { kind: 'crypto', reason: 'Ed25519-only key used (not quantum-safe)', details: { label } });
+  if (!legacyWarned) {
+    legacyWarned = true;
+    process.emitWarning(
+      `${label} is an Ed25519-only key, accepted only because legacy keys are allowed (NETWORK_AI_PQ_LEGACY=allow). It is not quantum-safe: regenerate hybrid keys and turn legacy mode off.`,
+      { code: 'NAI_PQ_LEGACY' },
+    );
+  }
+  return true;
 }
 
 /** Thrown when an Ed25519-only key is used while legacy keys are refused. */
 export class LegacyKeyError extends TypeError {
   constructor(label: string) {
-    super(`${label} is an Ed25519-only key, which is not quantum-safe. Generate a hybrid Ed25519+ML-DSA-65 key (e.g. \`network-ai perpetual keygen\`), or set NETWORK_AI_PQ_LEGACY=allow during migration.`);
+    super(`${label} is an Ed25519-only key, which is not quantum-safe. Generate a hybrid Ed25519+ML-DSA-65 key (e.g. \`network-ai perpetual keygen\`), or set NETWORK_AI_PQ_LEGACY=allow during migration (never honoured under ASI_STRICT_MODE=enforce).`);
     this.name = 'LegacyKeyError';
   }
 }
@@ -285,7 +311,7 @@ export function keyIdOf(key: PublicKeyLike | PrivateKeyLike): string {
 export function ensureSigningKey(key: unknown, type: 'public' | 'private', label: string): asserts key is PublicKeyLike | PrivateKeyLike {
   if (type === 'public' ? isHybridPublicKey(key) : isHybridPrivateKey(key)) return;
   if (isEd25519(key, type)) {
-    if (!legacyEd25519Allowed()) throw new LegacyKeyError(label);
+    if (!admitLegacyKey(label)) throw new LegacyKeyError(label);
     return;
   }
   throw new TypeError(`${label} must be a hybrid post-quantum (Ed25519 + ML-DSA-65 or SLH-DSA) ${type} key`);
@@ -331,7 +357,7 @@ export function verifyBytes(data: Buffer, signature: Buffer, key: PublicKeyLike)
       const pqOk = s.load().verify(new Uint8Array(signature.subarray(ED_SIG_BYTES)), new Uint8Array(data), key.pq, { context: s.context });
       return edOk && pqOk;
     }
-    if (!isEd25519(key, 'public') || !legacyEd25519Allowed()) return false;
+    if (!isEd25519(key, 'public') || !admitLegacyKey('verification key')) return false;
     if (signature.length !== ED_SIG_BYTES) return false;
     return verify(null, data, key, signature);
   } catch {

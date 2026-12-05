@@ -12,12 +12,21 @@
  * Phase 1 is gateway-style (named routes to fixed upstreams). There is no
  * CONNECT tunnelling and no TLS interception.
  *
+ * With `requirePqTls`, every upstream connection must negotiate hybrid
+ * post-quantum key exchange (TLS 1.3, `X25519MLKEM768`), so recorded
+ * provider traffic cannot be decrypted later by a quantum attacker. The
+ * proxy refuses to start on a Node.js build that cannot offer it, or with a
+ * plain `http://` route, and never falls back to classical key exchange.
+ *
  * @module EgressProxy
  */
 
 import type { IncomingMessage, ServerResponse, Server } from 'http';
+import * as https from 'https';
+import * as zlib from 'zlib';
 import { isLoopbackHost } from '../http-guards';
 import { verifyLeaseWith } from './lease-guard';
+import { PQ_TLS_GROUP, postQuantumTlsSupported } from './pq-tls';
 import type { SignedLease } from './types';
 import type { PublicKeyLike } from '../pq-crypto';
 
@@ -72,6 +81,16 @@ export interface EgressProxyOptions {
   maxResponseBytes?: number;
   /** Upstream timeout (default 30 s) */
   timeoutMs?: number;
+  /**
+   * Require hybrid post-quantum TLS (TLS 1.3 + `X25519MLKEM768`) on every
+   * upstream connection (default false). The constructor throws when this
+   * Node.js build cannot offer it (needs OpenSSL 3.5+, e.g. Node 22.20+ / 24)
+   * or a route is not `https://`; an upstream that only does classical key
+   * exchange is refused (502), never used.
+   */
+  requirePqTls?: boolean;
+  /** Extra trusted CA certificates (PEM) for private upstreams; used with `requirePqTls` */
+  pqTlsCa?: string | Buffer;
   /** Decoy credentials (`TripwireSet`); any request carrying one is refused and never forwarded */
   tripwires?: { scan(value: unknown): readonly { label: string }[] };
   /** Called on every tripwire hit (wire to the authority as the proxy's own sentry identity) */
@@ -92,6 +111,8 @@ const DROP_REQUEST_HEADERS = new Set([
   'keep-alive', 'transfer-encoding', 'te', 'upgrade', 'trailer', 'content-length', LEASE_HEADER,
 ]);
 const DROP_RESPONSE_HEADERS = new Set(['set-cookie', 'connection', 'keep-alive', 'transfer-encoding', 'content-length', 'content-encoding']);
+/** Statuses whose response must not carry a body */
+const NULL_BODY_STATUS = new Set([204, 205, 304]);
 const ROUTE_NAME = /^[A-Za-z0-9_.:-]{1,128}$/;
 
 /** Lease-gated, credential-injecting forward gateway. */
@@ -109,10 +130,14 @@ export class EgressProxy {
     if (!Number.isInteger(k) || k < 1 || k > 16 || (k > 1 && (options.authorityPublicKeys?.length ?? 0) < k)) {
       throw new TypeError('EgressProxy: authorityThreshold must be between 1 and the number of authority keys');
     }
+    if (options.requirePqTls === true && !postQuantumTlsSupported()) {
+      throw new Error(`EgressProxy: requirePqTls needs a Node.js build that offers ${PQ_TLS_GROUP} (OpenSSL 3.5+; this one has ${process.versions.openssl})`);
+    }
     for (const route of options.routes) {
       if (!ROUTE_NAME.test(route.name)) throw new TypeError(`EgressProxy: invalid route name "${route.name}"`);
       const base = new URL(route.upstream);
       if (base.protocol !== 'https:' && base.protocol !== 'http:') throw new TypeError(`EgressProxy: route ${route.name} must use http(s)`);
+      if (options.requirePqTls === true && base.protocol !== 'https:') throw new TypeError(`EgressProxy: route ${route.name} must use https:// with requirePqTls`);
       if (route.credential && !/^[A-Za-z0-9-]{1,64}$/.test(route.credential.header)) {
         throw new TypeError(`EgressProxy: route ${route.name} has an invalid credential header`);
       }
@@ -205,17 +230,28 @@ export class EgressProxy {
     }
 
     let upstream: Response;
-    try {
-      upstream = await fetch(target, {
-        method,
-        headers,
-        body: body.length && method !== 'GET' && method !== 'HEAD' ? body : undefined,
-        redirect: 'manual',
-        signal: AbortSignal.timeout(this.options.timeoutMs ?? 30_000),
-      });
-    } catch {
-      this.emit({ outcome: 'error', ...ctx, reason: 'upstream unreachable' });
-      return this.deny(res, 502, 'upstream unreachable', ctx, false);
+    if (this.options.requirePqTls === true) {
+      const r = await this.forwardPq(target, method, headers, body.length && method !== 'GET' && method !== 'HEAD' ? body : undefined);
+      if (r === 'too-large') return this.deny(res, 502, 'upstream response too large', ctx);
+      if (r === 'bad-encoding') return this.deny(res, 502, 'upstream response encoding not supported', ctx);
+      if (typeof r === 'string') {
+        this.emit({ outcome: 'error', ...ctx, reason: r });
+        return this.deny(res, 502, 'upstream unreachable', ctx, false);
+      }
+      upstream = new Response(r.raw.length > 0 && !NULL_BODY_STATUS.has(r.status) ? new Uint8Array(r.raw) : null, { status: r.status, headers: r.headers });
+    } else {
+      try {
+        upstream = await fetch(target, {
+          method,
+          headers,
+          body: body.length && method !== 'GET' && method !== 'HEAD' ? body : undefined,
+          redirect: 'manual',
+          signal: AbortSignal.timeout(this.options.timeoutMs ?? 30_000),
+        });
+      } catch {
+        this.emit({ outcome: 'error', ...ctx, reason: 'upstream unreachable' });
+        return this.deny(res, 502, 'upstream unreachable', ctx, false);
+      }
     }
 
     const raw = Buffer.from(await upstream.arrayBuffer());
@@ -255,6 +291,79 @@ export class EgressProxy {
     } catch {
       // The request is already refused; alert delivery failures must not change that.
     }
+  }
+
+  /**
+   * Forward over TLS 1.3 offering only the hybrid post-quantum group: an
+   * upstream without ML-KEM fails the handshake instead of downgrading.
+   * Mirrors the `fetch` path: no redirects followed, timeout, response size
+   * limit (enforced while streaming), and gzip/deflate/br decoding.
+   */
+  private forwardPq(target: URL, method: string, headers: Record<string, string>, body: Buffer | undefined): Promise<
+    { status: number; headers: Record<string, string>; raw: Buffer } | 'too-large' | 'bad-encoding' | string
+  > {
+    const limit = this.options.maxResponseBytes ?? 10 * 1024 * 1024;
+    const timeoutMs = this.options.timeoutMs ?? 30_000;
+    return new Promise((resolve) => {
+      let settled = false;
+      const finish = (v: { status: number; headers: Record<string, string>; raw: Buffer } | string) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        resolve(v);
+      };
+      const outHeaders: Record<string, string> = { ...headers, 'accept-encoding': 'gzip, deflate, br' };
+      if (body) outHeaders['content-length'] = String(body.length);
+      const req = https.request(target, {
+        method,
+        headers: outHeaders,
+        ecdhCurve: PQ_TLS_GROUP,
+        minVersion: 'TLSv1.3',
+        ...(this.options.pqTlsCa ? { ca: this.options.pqTlsCa } : {}),
+        agent: false,
+      }, (up) => {
+        const chunks: Buffer[] = [];
+        let size = 0;
+        up.on('data', (chunk: Buffer) => {
+          size += chunk.length;
+          if (size > limit) {
+            req.destroy();
+            finish('too-large');
+            return;
+          }
+          chunks.push(chunk);
+        });
+        up.on('error', () => finish('upstream response failed'));
+        up.on('end', () => {
+          const status = up.statusCode ?? 0;
+          if (status < 200 || status > 599) return finish('upstream sent an invalid status');
+          let raw = Buffer.concat(chunks);
+          const encoding = String(up.headers['content-encoding'] ?? 'identity').trim().toLowerCase();
+          try {
+            if (encoding === 'gzip' || encoding === 'x-gzip') raw = zlib.gunzipSync(raw, { maxOutputLength: limit });
+            else if (encoding === 'deflate') raw = zlib.inflateSync(raw, { maxOutputLength: limit });
+            else if (encoding === 'br') raw = zlib.brotliDecompressSync(raw, { maxOutputLength: limit });
+            else if (encoding !== 'identity' && encoding !== '') return finish('bad-encoding');
+          } catch (err) {
+            return finish(err instanceof RangeError ? 'too-large' : 'bad-encoding');
+          }
+          const flat: Record<string, string> = {};
+          for (const [key, value] of Object.entries(up.headers)) {
+            if (value === undefined || key === 'set-cookie') continue;
+            flat[key] = Array.isArray(value) ? value.join(', ') : value;
+          }
+          finish({ status, headers: flat, raw });
+        });
+      });
+      const timer = setTimeout(() => {
+        req.destroy();
+        finish('upstream timed out');
+      }, timeoutMs);
+      req.on('error', (err: NodeJS.ErrnoException) => {
+        finish(/SSL|TLS|ALERT|HANDSHAKE/i.test(`${err.code ?? ''} ${err.message}`) ? `post-quantum TLS handshake failed (${err.code ?? 'error'})` : 'upstream unreachable');
+      });
+      req.end(body);
+    });
   }
 
   private async leaseActive(leaseId: string, runId: string): Promise<boolean> {

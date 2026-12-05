@@ -7,7 +7,7 @@
 [![CodeQL](https://github.com/Jovancoding/Network-AI/actions/workflows/codeql.yml/badge.svg)](https://github.com/Jovancoding/Network-AI/actions/workflows/codeql.yml)
 [![Release](https://img.shields.io/badge/release-v7.3.1-blue.svg)](https://github.com/Jovancoding/Network-AI/releases)
 [![npm](https://img.shields.io/npm/dw/network-ai.svg?label=npm%20downloads)](https://www.npmjs.com/package/network-ai)
-[![Tests](https://img.shields.io/badge/tests-5074%20passing-brightgreen.svg)](#testing)
+[![Tests](https://img.shields.io/badge/tests-5111%20passing-brightgreen.svg)](#testing)
 [![Adapters](https://img.shields.io/badge/frameworks-32%20supported-blueviolet.svg)](#adapter-system)
 [![License](https://img.shields.io/badge/license-MIT-brightgreen.svg)](LICENSE)
 [![Socket](https://socket.dev/api/badge/npm/package/network-ai)](https://socket.dev/npm/package/network-ai/overview)
@@ -100,7 +100,7 @@ Verify programmatically with `verifyOwaspCoverage()` (exported from `network-ai`
 | ASI-04 Supply Chain Risks | ✅ Covered | 2 pinned runtime deps + socket / clawhub / codeql gates + npm provenance |
 | ASI-05 Unsafe Code Execution | ✅ Covered | ShellExecutor `shell:false` argv + path guards |
 | ASI-06 Memory & Context Poisoning | ✅ Covered | LockedBlackboard + injection detection |
-| ASI-07 Insecure Inter-Agent Comms | ✅ Covered | `AgentChannel`: per-agent post-quantum-signed, replay-protected, optionally encrypted messages; signed agent directory; signed SwarmTransport requests and responses |
+| ASI-07 Insecure Inter-Agent Comms | ✅ Covered | `AgentChannel`: per-agent post-quantum-signed, replay-protected messages, encrypted by default with forward-secret prekeys; signed agent directory; signed, encrypted SwarmTransport requests and responses |
 | ASI-08 Cascading Failures | ✅ Covered | CircuitBreaker + budgets + RetryBudget |
 | ASI-09 Human-Agent Trust Exploitation | ✅ Covered | ApprovalGate + tamper-evident audit trail |
 | ASI-10 Rogue Agents | ✅ Covered | ComplianceMonitor + circuit-breaker kill switch |
@@ -207,7 +207,7 @@ const runtime = new AgentRuntime({ policy: { basePath: '.' }, lease: guard, guar
 
 ### 🔐 Post-quantum signatures (7.0.0+)
 
-Every signature checked with a public key — leases, policies, checkpoints, approvals, audit tree heads, ProofGate capabilities, AuthGuardian tokens — is a **hybrid of Ed25519 and ML-DSA-65** (NIST FIPS 204). Both halves must verify, so a forger has to break classical *and* lattice cryptography. Ed25519-only keys are refused unless you opt in with `NETWORK_AI_PQ_LEGACY=allow` during migration, and the halves are domain-separated so a hybrid signature cannot be downgraded. Symmetric primitives (AES-256-GCM, HMAC-SHA256) are already quantum-safe. Generate keys with `network-ai perpetual keygen <name>`; details in [THREAT_MODEL.md §3.8](THREAT_MODEL.md) and [docs/hardened-deployment.md](docs/hardened-deployment.md).
+Every signature checked with a public key — leases, policies, checkpoints, approvals, audit tree heads, ProofGate capabilities, AuthGuardian tokens — is a **hybrid of Ed25519 and ML-DSA-65** (NIST FIPS 204). Both halves must verify, so a forger has to break classical *and* lattice cryptography. Ed25519-only keys are refused unless you opt in with `NETWORK_AI_PQ_LEGACY=allow` during migration (each process then warns once, every use is reported to ASI strict mode, and `ASI_STRICT_MODE=enforce` refuses them regardless), and the halves are domain-separated so a hybrid signature cannot be downgraded. Symmetric primitives (AES-256-GCM, HMAC-SHA256) are already quantum-safe. For model-provider traffic, `EgressProxy({ requirePqTls: true })` only connects over hybrid `X25519MLKEM768` TLS. Generate keys with `network-ai perpetual keygen <name>`; details in [THREAT_MODEL.md §3.8](THREAT_MODEL.md) and [docs/hardened-deployment.md](docs/hardened-deployment.md).
 
 ### 🛂 Adversarial assurance — veto at commit (opt-in)
 
@@ -234,7 +234,7 @@ Further layers plug into the same chain: known-answer spot checks with a trust l
 
 ### ✉️ Secure agent-to-agent messages (opt-in)
 
-When agents talk to each other directly — across processes or hosts — `AgentChannel` makes every message signed by the sending agent's own post-quantum key, addressed to exactly one recipient, valid for a short window, and accepted once. Bodies can be encrypted to the recipient (X25519 + ML-KEM-768, AES-256-GCM), and a filter (for example a prompt-injection detector) checks every opened payload. Agent keys come from a directory that only accepts key cards signed by the operator or orchestrator.
+When agents talk to each other directly — across processes or hosts — `AgentChannel` makes every message signed by the sending agent's own post-quantum key, addressed to exactly one recipient, valid for a short window, and accepted once. Bodies are encrypted to the recipient by default (X25519 + ML-KEM-768, AES-256-GCM); with short-lived prekeys, stealing an agent's keys later does not decrypt recorded messages (forward secrecy). A filter (for example a prompt-injection detector) checks every opened payload. Agent keys come from a directory that only accepts key cards signed by the operator or orchestrator.
 
 ```typescript
 import { AgentDirectory, AgentChannel, generateAgentKeys, signAgentKeyCard, SwarmTransportClient } from 'network-ai';
@@ -244,11 +244,12 @@ const alice = generateAgentKeys('alice');                       // stays in alic
 directory.add(signAgentKeyCard(alice, orchestratorKey));        // orchestrator vouches for the key
 
 const channel = new AgentChannel({ keys: alice, directory });
-const msg = channel.seal('bob', { task: 'review PR 42' }, { encrypt: true });
+const msg = channel.seal('bob', { task: 'review PR 42' });     // encrypted by default ({ encrypt: false } to opt out)
 // bob: bobChannel.open(msg) → { from: 'alice', payload, encrypted: true }; tampering, replay, or spoofing throws
+// bob: bobChannel.rotatePrekey() → senders using this directory now get forward secrecy
 
-// Across hosts: signed (and optionally encrypted) requests and responses, no shared secret
-const client = new SwarmTransportClient({ url: 'https://bob:4000', channel, serverId: 'bob', encrypt: true });
+// Across hosts: signed, encrypted requests and responses with automatic prekey exchange, no shared secret
+const client = new SwarmTransportClient({ url: 'https://bob:4000', channel, serverId: 'bob' });
 ```
 
 ---
@@ -752,7 +753,7 @@ npm run test:pq                       # Post-quantum signatures (Ed25519 + ML-DS
 npm run test:assurance                # Adversarial assurance (veto chain at commit)
 ```
 
-**5,074 passing assertions across 49 test suites** (`npm run test:all`):
+**5,111 passing assertions across 49 test suites** (`npm run test:all`):
 
 | Suite | Assertions | Covers |
 |---|---|---|
@@ -794,13 +795,13 @@ npm run test:assurance                # Adversarial assurance (veto chain at com
 | `test-phase17.ts` | 15 | `ApprovalInbox` GHSA-m4jg-6w3q-gm86 fix: read-route auth gating, token validation, fail-closed default without a secret, CORS allowlist |
 | `test-phase18.ts` | 85 | `ClaudeHookBridge` observe/enforce gating, MCP elicitation channel + fail-closed approval callback, `A2AServer` agent card / tasks / auth / eviction |
 | `test-phase19.ts` | 78 | `ContextComposer` ranking/budget/pinning/staleness/layout, `estimateTokens`, `context_pack` + `blackboard_search` MCP tools (lexical + semantic modes) |
-| `test-phase20.ts` | 167 | Security regressions: `ClaudeHookBridge` full-target and all-field deny matching (GHSA-743h-jr5x-mpcr, GHSA-9p2w-prp8-5722), deny/allow regex validation + fail-closed hook exit code, `SandboxPolicy` canonicalized command matching (GHSA-9v4f-j8cv-fhxw), `DashboardServer` Origin/Host validation (GHSA-hr6v-mfxm-4438), MCP SSE loopback-only CORS (GHSA-4pvg-m42h-c3x2), per-instance orchestrator token + MCP server-held identity, `sanitizePath` segment-boundary containment (GHSA-5mm5-4mh4-6gm6), `FileJobStore` / `AgentVCR` name confinement (GHSA-v64j-mc7x-c7x7, GHSA-mfxv-jg44-xj48), `A2AServer` fail-closed auth (GHSA-qvf5-9prv-7r9c), `ApprovalInbox` / `SwarmTransportServer` fail-closed auth with replay protection, `ControlPlane` / `WorkTreeDashboard` Host/Origin checks, `AgentChannel` secure agent messaging (spoofing, tampering, replay, misdelivery, encryption, signed transport requests and responses) |
+| `test-phase20.ts` | 192 | Security regressions: `ClaudeHookBridge` full-target and all-field deny matching (GHSA-743h-jr5x-mpcr, GHSA-9p2w-prp8-5722), deny/allow regex validation + fail-closed hook exit code, `SandboxPolicy` canonicalized command matching (GHSA-9v4f-j8cv-fhxw), `DashboardServer` Origin/Host validation (GHSA-hr6v-mfxm-4438), MCP SSE loopback-only CORS (GHSA-4pvg-m42h-c3x2), per-instance orchestrator token + MCP server-held identity, `sanitizePath` segment-boundary containment (GHSA-5mm5-4mh4-6gm6), `FileJobStore` / `AgentVCR` name confinement (GHSA-v64j-mc7x-c7x7, GHSA-mfxv-jg44-xj48), `A2AServer` fail-closed auth (GHSA-qvf5-9prv-7r9c), `ApprovalInbox` / `SwarmTransportServer` fail-closed auth with replay protection, `ControlPlane` / `WorkTreeDashboard` Host/Origin checks, `AgentChannel` secure agent messaging (spoofing, tampering, replay, misdelivery, encryption, signed transport requests and responses), encryption by default, ASI audit/enforce handling of plaintext, forward-secret prekeys (signing, rotation, erasure, revocation), transport prekey exchange and server-restart recovery |
 | `test-asi.ts` | 153 | ASI Strict Mode: config parsing/tightening, `ProofGate`, `ConsensusEngine`, auditor receipts, `HaltCoordinator`, trust tiers, cognitive caps, canaries, hash-chained export |
 | `test-perpetual.ts` | 169 | Perpetual Runtime: signing, `LeaseAuthority` (renewal, stop conditions, revoke/pause/tighten, HTTP API, durable signed state: restart keeps revocations, latch, pause, spend; tampered, missing, foreign, rolled-back state starts latched; reboot keeps state; competing rotation latches), `LeaseGuard` dead-man switch, `EgressProxy`, integration hooks, key/route files, out-of-process CLI authority and operator controls |
 | `test-perpetual-safety.ts` | 152 | Perpetual Runtime: `GuardedPaths` (I2), sandbox runner, sentry detectors + quorum + authenticated identities, `ImprovementPipeline` tiers/receipts, verified snapshots + `SelfHealer`, `BudgetBalancer` (I3), egress financial limits |
 | `test-perpetual-phase5.ts` | 323 | Perpetual Runtime Phase 5: high-risk policies, signers + `--signer-cmd`, human checkpoints, tripwires, posture gate + `doctor`, hardened Node (real permission-model run), k-of-n authorities (I4), vsock relay + microVM runners + spool, attestation (drill 3), capability evaluations, Merkle audit + witness + claims, pure core property tests, Lean model + certificates |
 | `test-perpetual-fuzz.ts` | 44 | Seeded fuzzing of every control door: authority router, egress proxy, relay frames, lease/policy/checkpoint/eval verification, co-signing, Merkle proofs, routes, sandbox requests, tripwire manifests, snapshots |
-| `test-pq-crypto.ts` | 110 | Post-quantum: hybrid Ed25519 + ML-DSA-65 / SLH-DSA tamper/stripping/mixing attacks, legacy Ed25519 gate, strict PEM parsing, known-answer key derivation (cross-checked against independent FIPS 204 and FIPS 205 implementations), split HSM signing, key rotation (proof of possession, chains, authority switch), PQ TLS key-exchange check against live local servers, downgrade attempts on perpetual artifacts, `post-quantum-keys` posture check |
+| `test-pq-crypto.ts` | 122 | Post-quantum: hybrid Ed25519 + ML-DSA-65 / SLH-DSA tamper/stripping/mixing attacks, legacy Ed25519 gate, strict PEM parsing, known-answer key derivation (cross-checked against independent FIPS 204 and FIPS 205 implementations), split HSM signing, key rotation (proof of possession, chains, authority switch), PQ TLS key-exchange check against live local servers, downgrade attempts on perpetual artifacts, `post-quantum-keys` posture check, legacy-key warning and ASI audit/enforce, `EgressProxy` `requirePqTls` against live local TLS upstreams (no downgrade, scrubbing, decoding, size limit) |
 | `test-assurance.ts` | 263 | Adversarial assurance: veto-chain receipts (binding, tamper, expiry, untrusted gate, required checks), fail-closed checks, random reviewer never the proposer, no-bypass blackboard (direct writes refused, replayed and borrowed receipts refused), prompt injection and canaries planted in shared state, same-model echo chamber rejected by consensus, known-answer spot checks and trust ledger (saboteur quarantined, AuthGuardian trust capped), vendor-diverse consensus (family stacking, disguised family names), commit-reveal cross-checks (copying, equivocation, silence), staged commits (hold, latched veto, k-of-n approvals, observe mode), plan-versus-action enforcement, red-team run of the full chain on a real blackboard, fact checking and citations, TPM-anchored audit, Shirudo attestation (unloaded shields, foreign TPM, replay), shielded sandboxes, and shield governance (self-approval, changed source, latched refusal), and quarantines, revocations, used authorizations, and vetoes restored after a restart |
 | `test-skill-scripts.ts` | 66 | ClawHub Python skill scripts run against a throwaway project: reads, writes, deletes, renames, and mkdir through a linked `data/`, `data/<env>/`, or `pending_changes/` are refused by every script, and hard-linked state files are never written; pending files never resolved or followed (real symlinks on Linux CI; junctions and non-regular entries everywhere), containment by path components |
 | `test-plugin-pins.ts` | 19 | Launchers and run instructions pin `network-ai@<version>`; manifest versions match `package.json`; no floating tags, no `npx` in npm scripts |
