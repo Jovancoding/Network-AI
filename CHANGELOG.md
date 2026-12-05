@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [7.4.0] - 2026-12-05
+
 ### Changed
 - **Agent messages are encrypted by default** (`AgentChannel`, `SwarmTransportClient`). `seal()` encrypts to the recipient (X25519 + ML-KEM-768, AES-256-GCM) unless the caller passes `encrypt: false`, and a recipient without a key-exchange key is refused instead of being sent plaintext. `SwarmTransportClient` with a `channel` encrypts unless `encrypt: false`. Received plaintext is still accepted, so 7.3 senders keep working during an upgrade, and is reported through the new `onEvent` callback; `requireEncryption` or `ASI_STRICT_MODE=enforce` refuses it (enforce also ignores `encrypt: false`). The message format is unchanged and 7.3 recipients open 7.4 messages.
 - **Legacy Ed25519-only keys are warned about and audited, and refused under enforce.** When `NETWORK_AI_PQ_LEGACY=allow` (or `setPostQuantumPolicy`) lets a legacy key through, the process emits one `NAI_PQ_LEGACY` warning and reports each use to ASI strict mode (`would-deny` in audit mode). `ASI_STRICT_MODE=enforce` refuses legacy keys whatever the setting, and `legacyEd25519Allowed()` returns `false` there.
