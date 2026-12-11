@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [7.4.1] - 2026-12-11
+
+Reported 2026-12-09, fixed and released 2026-12-11 (2 days, inside the 30-day target). The 48-hour acknowledgement target was missed for these reports.
+
 ### Security
 - **Dashboards need a secret off loopback** ([GHSA-wxq3-qcg9-f8w2](https://github.com/Jovancoding/Network-AI/security/advisories/GHSA-wxq3-qcg9-f8w2), Medium, CWE-306) — `ControlPlane`, `DashboardServer`, and `WorkTreeDashboard` had no authentication, so binding a non-loopback address let any network peer read the blackboard snapshot, pending changes, task tree, and logs. They now take a `secret` (16+ characters) and refuse a non-loopback bind without one. With a secret, every page, API call, and WebSocket handshake needs `Authorization: Bearer <secret>` or a session cookie (`HttpOnly`, `SameSite=Strict`) from `/login` — sign in with the secret in a form, or open a single-use, five-minute link from `createLoginUrl()`; the secret itself never goes in a URL. Failed sign-ins are rate-limited; the pages return to `/login` when a session expires. `network-ai-dashboard` gains `--host` and reads the secret from `NETWORK_AI_DASHBOARD_SECRET`. Loopback without a secret works as before.
 - **Bounded WebSocket frames** ([GHSA-vcpg-f7j9-7hrc](https://github.com/Jovancoding/Network-AI/security/advisories/GHSA-vcpg-f7j9-7hrc), Medium, CWE-770 / CWE-400) — the dashboards' WebSocket handlers buffered incoming chunks until a frame completed, accepted declared lengths up to 4 GiB, and had no payload or client cap, so one client could exhaust memory and stall the event loop. The three copies are replaced by one shared reader in the new `lib/server-guards.ts`: frames over 64 KiB are refused as soon as the header arrives, as are unmasked client frames, fragmented messages, and lengths using the high 32 bits; every frame in a chunk is handled (a second frame in the same chunk used to be dropped); clients (`maxClients`, default 64) and messages per connection are capped.
