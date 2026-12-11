@@ -37,7 +37,9 @@ import type { IdentityRegisteringBlackboard } from './lib/mcp-bridge';
 import type { ClaudeHookInput } from './lib/claude-hooks';
 import { SandboxPolicy } from './lib/agent-runtime';
 import { randomBytes } from 'crypto';
+import * as net from 'net';
 import type { AddressInfo } from 'net';
+import { WsFrameReader, WsProtocolError } from './lib/server-guards';
 import { InputSanitizer, SecurityError } from './security';
 import { FileJobStore, JobQueue } from './lib/job-queue';
 import type { JobRecord } from './lib/job-queue';
@@ -1060,6 +1062,242 @@ async function testDashboardsRejectRebindingAndCrossSiteWs() {
 }
 
 // ---------------------------------------------------------------------------
+// GHSA-wxq3-qcg9-f8w2 / GHSA-vcpg-f7j9-7hrc / GHSA-mv6j-6w7m-f6w2
+// ---------------------------------------------------------------------------
+
+/** Masked client frame, as a browser sends it. */
+function clientFrame(payload: Buffer | string, opcode = 0x01, fin = true): Buffer {
+  const body = typeof payload === 'string' ? Buffer.from(payload) : payload;
+  const mask = randomBytes(4);
+  const len = body.length;
+  const header = len < 126 ? Buffer.from([(fin ? 0x80 : 0) | opcode, 0x80 | len])
+    : Buffer.concat([Buffer.from([(fin ? 0x80 : 0) | opcode, 0x80 | 126]), Buffer.from([len >> 8, len & 0xff])]);
+  const masked = Buffer.from(body.map((b, i) => b ^ mask[i & 3]));
+  return Buffer.concat([header, mask, masked]);
+}
+
+/** Open a raw WebSocket; resolves after the 101 with the socket and everything received so far. */
+function wsOpen(port: number, extra: Record<string, string> = {}): Promise<{ socket: net.Socket; data: () => string; closed: () => boolean } | { status: number }> {
+  return new Promise((resolve, reject) => {
+    const socket = net.connect(port, '127.0.0.1');
+    let raw = '';
+    let done = false;
+    let closed = false;
+    const headers = { ...wsHeaders(port), ...extra };
+    socket.on('connect', () => {
+      socket.write(`GET / HTTP/1.1\r\n${Object.entries(headers).map(([k, v]) => `${k}: ${v}`).join('\r\n')}\r\n\r\n`);
+    });
+    socket.on('data', (d: Buffer) => {
+      raw += d.toString('latin1');
+      if (done) return;
+      const end = raw.indexOf('\r\n\r\n');
+      if (end < 0) return;
+      done = true;
+      const status = Number(/^HTTP\/1\.1 (\d+)/.exec(raw)?.[1] ?? 0);
+      if (status !== 101) { socket.destroy(); resolve({ status }); return; }
+      resolve({ socket, data: () => raw.slice(end + 4), closed: () => closed });
+    });
+    socket.on('close', () => { closed = true; if (!done) resolve({ status: 0 }); });
+    socket.on('error', (e) => { if (!done) reject(e); });
+  });
+}
+
+function httpReq(port: number, reqPath: string, opts: { method?: string; headers?: Record<string, string>; body?: string } = {}): Promise<{ status: number; headers: http.IncomingHttpHeaders; body: string }> {
+  return new Promise((resolve, reject) => {
+    const req = http.request({ host: '127.0.0.1', port, path: reqPath, method: opts.method ?? 'GET', headers: { Host: `127.0.0.1:${port}`, ...(opts.headers ?? {}) } }, (res) => {
+      let body = '';
+      res.on('data', (d: Buffer) => { body += d.toString(); });
+      res.on('end', () => resolve({ status: res.statusCode ?? 0, headers: res.headers, body }));
+    });
+    req.on('error', reject);
+    req.end(opts.body);
+  });
+}
+
+const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
+
+async function testGhsaWxq3DashboardsRequireSecret() {
+  header('GHSA-wxq3-qcg9-f8w2 — dashboards need a secret off loopback, and enforce it');
+  const tree = new WorkTree('root', 'secret-project');
+  const topo = new TopologyTracker();
+  topo.addAgent({ id: 'secret-agent', role: 'worker' });
+
+  // The reported PoC: a non-loopback bind with no secret served everything to anyone. It is now refused.
+  for (const [label, make] of [
+    ['ControlPlane', () => new ControlPlane({ port: 0, host: '0.0.0.0' })],
+    ['DashboardServer', () => new DashboardServer(topo, { port: 0, host: '0.0.0.0' })],
+    ['WorkTreeDashboard', () => new WorkTreeDashboard(tree, { port: 0, host: '0.0.0.0' })],
+  ] as const) {
+    let msg = '';
+    try { await make().start(); } catch (e) { msg = String(e); }
+    assert(/refusing to bind 0\.0\.0\.0 without a secret/.test(msg), `${label}: a non-loopback bind without a secret is refused`, msg);
+  }
+  let shortSecret = '';
+  try { new ControlPlane({ secret: 'short' }); } catch (e) { shortSecret = String(e); }
+  assert(/16/.test(shortSecret), 'a secret shorter than 16 characters is refused');
+
+  const secret = randomBytes(24).toString('hex');
+  const cp = new ControlPlane({ port: 0, secret });
+  cp.addWorkspace('lab', { tree });
+  await cp.start();
+  const port = Number(new URL(cp.url).port);
+  try {
+    const api = await httpReq(port, '/api/workspaces');
+    assert(api.status === 401 && !api.body.includes('lab'), 'API without credentials: 401, no data');
+    const page = await httpReq(port, '/');
+    assert(page.status === 303 && page.headers.location === '/login', 'the page without a session redirects to /login');
+    const noAuthWs = await wsOpen(port);
+    assert('status' in noAuthWs && noAuthWs.status === 401, 'WebSocket handshake without credentials: 401 (the PoC returned 101 and the snapshot)');
+    const wrong = await httpReq(port, '/api/workspaces', { headers: { Authorization: `Bearer ${randomBytes(24).toString('hex')}` } });
+    assert(wrong.status === 401, 'a wrong bearer secret is refused');
+    const bearer = await httpReq(port, '/api/workspaces', { headers: { Authorization: `Bearer ${secret}` } });
+    assert(bearer.status === 200 && bearer.body.includes('lab'), 'API clients with Authorization: Bearer <secret> are served');
+
+    const url = new URL(cp.createLoginUrl());
+    assert(!url.href.includes(secret), 'the sign-in link never contains the secret');
+    const login = await httpReq(port, `${url.pathname}${url.search}`);
+    const cookie = String(login.headers['set-cookie'] ?? '');
+    assert(login.status === 303 && login.headers.location === '/' && /HttpOnly/.test(cookie) && /SameSite=Strict/.test(cookie), 'a sign-in link gives an HttpOnly, SameSite=Strict session cookie and drops the token from the URL', cookie);
+    const reused = await httpReq(port, `${url.pathname}${url.search}`);
+    assert(reused.status === 401 && !reused.headers['set-cookie'], 'a sign-in link works only once');
+    const session = cookie.split(';')[0];
+    const withCookie = await httpReq(port, '/api/workspaces', { headers: { Cookie: session } });
+    assert(withCookie.status === 200, 'the session cookie authorizes API calls');
+    const ws = await wsOpen(port, { Cookie: session, Origin: `http://127.0.0.1:${port}` });
+    assert(!('status' in ws), 'the session cookie authorizes the WebSocket handshake (as the browser sends it)');
+    if (!('status' in ws)) {
+      ws.socket.write(clientFrame(JSON.stringify({ action: 'select', workspace: 'lab' })));
+      await sleep(150);
+      assert(ws.data().includes('workspace_snapshot'), 'a signed-in browser receives the workspace snapshot');
+      ws.socket.destroy();
+    }
+    const forged = await httpReq(port, '/api/workspaces', { headers: { Cookie: `nai_session_${port}=${randomBytes(32).toString('base64url')}` } });
+    assert(forged.status === 401, 'a made-up session cookie is refused');
+
+    const badForm = await httpReq(port, '/login', { method: 'POST', headers: { 'Content-Type': 'application/x-www-form-urlencoded' }, body: 'secret=wrong-secret-value-123' });
+    assert(badForm.status === 401 && !badForm.headers['set-cookie'], 'the login form refuses a wrong secret');
+    const goodForm = await httpReq(port, '/login', { method: 'POST', headers: { 'Content-Type': 'application/x-www-form-urlencoded' }, body: `secret=${encodeURIComponent(secret)}` });
+    assert(goodForm.status === 303 && /HttpOnly/.test(String(goodForm.headers['set-cookie'])), 'the login form accepts the secret and starts a session');
+  } finally {
+    await cp.stop();
+  }
+  let localOk = false;
+  const local = new WorkTreeDashboard(tree, { port: 0 });
+  try { await local.start(); localOk = (await httpReq(Number(new URL(local.url).port), '/api/snapshot')).status === 200; } finally { await local.stop(); }
+  assert(localOk, 'loopback without a secret works as before');
+}
+
+async function testGhsaVcpgBoundedWebSocketFrames() {
+  header('GHSA-vcpg-f7j9-7hrc — WebSocket frames are bounded; coalesced frames are all handled');
+  const reader = () => new WsFrameReader();
+  const code = (fn: () => unknown): number | string => { try { fn(); return 'accepted'; } catch (e) { return e instanceof WsProtocolError ? e.closeCode : String(e); } };
+  // The PoC header: binary, masked, 64-bit length form with low 32 bits 0xF0000000 (~4 GiB).
+  const poc = Buffer.from([0x82, 0xff, 0, 0, 0, 0, 0xf0, 0, 0, 0]);
+  assert(code(() => reader().push(poc)) === 1009, 'the reported ~4 GiB frame is refused as soon as its header arrives');
+  assert(code(() => reader().push(Buffer.from([0x82, 0xff, 0, 0, 0, 1, 0, 0, 0, 0]))) === 1009, 'a length using the high 32 bits is refused (was silently truncated)');
+  assert(code(() => reader().push(Buffer.from([0x81, 0x05, 0x68, 0x65, 0x6c, 0x6c, 0x6f]))) === 1002, 'unmasked client frames are refused');
+  assert(code(() => reader().push(clientFrame('part', 0x01, false))) === 1003, 'fragmented messages are refused');
+  const two = reader().push(Buffer.concat([clientFrame('{"a":1}'), clientFrame('{"b":2}')]));
+  assert(two.length === 2 && two[1].payload.toString() === '{"b":2}', 'two frames in one chunk are both returned (the second used to be dropped)');
+  const split = reader();
+  const f = clientFrame('{"split":true}');
+  assert(split.push(f.subarray(0, 5)).length === 0 && split.push(f.subarray(5))[0]?.payload.toString() === '{"split":true}', 'a frame split across chunks is reassembled');
+
+  const tree = new WorkTree('root', 'proj');
+  const cp = new ControlPlane({ port: 0, maxClients: 2 });
+  cp.addWorkspace('lab', { tree });
+  await cp.start();
+  const port = Number(new URL(cp.url).port);
+  try {
+    const before = process.memoryUsage().external;
+    const flood = await wsOpen(port);
+    if (!('status' in flood)) {
+      flood.socket.write(Buffer.concat([poc, randomBytes(4)]));
+      flood.socket.write(Buffer.alloc(1024 * 1024));
+      await sleep(200);
+      assert(flood.closed() && cp.clientCount() === 0, 'live: the server closes a connection that declares a huge frame instead of buffering it');
+    } else fail('live: flood handshake', 'upgrade refused');
+    assert(process.memoryUsage().external - before < 16 * 1024 * 1024, 'live: memory does not grow with the declared frame size');
+
+    const ok = await wsOpen(port);
+    if (!('status' in ok)) {
+      ok.socket.write(Buffer.concat([clientFrame('{"action":"select","workspace":"lab"}'), clientFrame('{"action":"select","workspace":"lab"}')]));
+      await sleep(150);
+      assert((ok.data().match(/workspace_snapshot/g) ?? []).length >= 2, 'live: two commands sent together both get answers');
+      const second = await wsOpen(port);
+      const third = await wsOpen(port);
+      assert(!('status' in second) && 'status' in third && third.status === 503, 'live: connections beyond maxClients are refused (503)');
+      if (!('status' in second)) second.socket.destroy();
+      ok.socket.destroy();
+    } else fail('live: handshake', 'upgrade refused');
+  } finally {
+    await cp.stop();
+  }
+}
+
+function testGhsaMv6jConstantTimeMcpSecret() {
+  header('GHSA-mv6j-6w7m-f6w2 — MCP transports check the bearer secret in constant time');
+  const secret = randomBytes(24).toString('hex');
+  const bridge = { handleRPC: async () => ({ jsonrpc: '2.0' as const, id: null, result: {} }), name: 'test' };
+  const servers: [string, { _isAuthorized(req: unknown): boolean }][] = [
+    ['McpSseServer', new McpSseServer(bridge, { secret, heartbeatMs: 0 }) as unknown as { _isAuthorized(req: unknown): boolean }],
+    ['McpStreamableServer', new McpStreamableServer(bridge as never, { secret }) as unknown as { _isAuthorized(req: unknown): boolean }],
+  ];
+  for (const [label, s] of servers) {
+    const req = (auth?: string) => ({ headers: auth === undefined ? {} : { authorization: auth } });
+    assert(s._isAuthorized(req(`Bearer ${secret}`)) && s._isAuthorized(req(`bearer ${secret}`)), `${label}: the right secret is accepted`);
+    assert(!s._isAuthorized(req(`Bearer ${secret.slice(0, -1)}x`)) && !s._isAuthorized(req(`Bearer ${secret}x`)) && !s._isAuthorized(req()) && !s._isAuthorized(req('Basic abc')), `${label}: wrong, longer, missing, and non-bearer credentials are refused`);
+  }
+  // Variant guard: no server in lib/ compares a secret with === / == any more.
+  const offenders: string[] = [];
+  const walk = (dir: string) => {
+    for (const e of fs.readdirSync(dir, { withFileTypes: true })) {
+      const p = path.join(dir, e.name);
+      if (e.isDirectory()) walk(p);
+      else if (e.name.endsWith('.ts')) {
+        fs.readFileSync(p, 'utf8').split('\n').forEach((line, i) => {
+          if (/[!=]==?\s*(this\.)?_?(opts\.|_opts\.|config\.)?(secret|sharedSecret)\b(?![\s.]*(length|trim))/.test(line) && !/typeof|undefined|null|''/.test(line)) offenders.push(`${path.relative(__dirname, p)}:${i + 1}`);
+        });
+      }
+    }
+  };
+  walk(path.join(__dirname, 'lib'));
+  assert(offenders.length === 0, 'no secret is compared with === or == anywhere in lib/', offenders.join(', '));
+}
+
+async function testMalformedTargetsDoNotCrashDashboards() {
+  header('Dashboards answer malformed request targets with 400 instead of crashing (review finding)');
+  const tree = new WorkTree('root', 'proj');
+  const topo = new TopologyTracker();
+  const secret = randomBytes(24).toString('hex');
+  const servers: [string, { start(): Promise<void>; stop(): Promise<void>; url: string }, string][] = [
+    ['ControlPlane', new ControlPlane({ port: 0 }), '/api/health'],
+    ['DashboardServer', new DashboardServer(topo, { port: 0, secret }), '/api/health'],
+    ['WorkTreeDashboard', new WorkTreeDashboard(tree, { port: 0 }), '/api/health'],
+  ];
+  for (const [label, srv, health] of servers) {
+    await srv.start();
+    const port = Number(new URL(srv.url).port);
+    try {
+      const results: number[] = [];
+      for (const target of ['//%5B', '//[', '//%', 'http://[', '*']) {
+        results.push(await new Promise<number>((resolve) => {
+          const s = net.connect(port, '127.0.0.1', () => s.write(`GET ${target} HTTP/1.1\r\nHost: 127.0.0.1:${port}\r\nConnection: close\r\n\r\n`));
+          let raw = '';
+          s.on('data', (d: Buffer) => { raw += d.toString('latin1'); });
+          s.on('close', () => resolve(Number(/^HTTP\/1\.1 (\d+)/.exec(raw)?.[1] ?? 0)));
+          s.on('error', () => resolve(0));
+        }));
+      }
+      const alive = await httpReq(port, health, { headers: label === 'DashboardServer' ? { Authorization: `Bearer ${secret}` } : {} });
+      assert(results.every((s) => s === 400) && alive.status === 200, `${label}: //%5B and other malformed targets get 400 and the server keeps running`, `${results.join(',')} then ${alive.status}`);
+    } finally {
+      await srv.stop();
+    }
+  }
+}
+
+// ---------------------------------------------------------------------------
 // Runner
 // ---------------------------------------------------------------------------
 
@@ -1097,6 +1335,10 @@ async function main() {
   await testSwarmTransportAuth();
   await testAgentChannel();
   await testDashboardsRejectRebindingAndCrossSiteWs();
+  await testGhsaWxq3DashboardsRequireSecret();
+  await testGhsaVcpgBoundedWebSocketFrames();
+  testGhsaMv6jConstantTimeMcpSecret();
+  await testMalformedTargetsDoNotCrashDashboards();
 
   process.stdout.write(`\n${passed + failed} checks — ${passed} passed, ${failed} failed\n`);
   if (failed > 0) {

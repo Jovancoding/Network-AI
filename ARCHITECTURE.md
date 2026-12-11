@@ -1,6 +1,6 @@
 # Architecture
 
-Network-AI v7.4.0 — TypeScript/Node.js multi-agent orchestrator with 32 adapters, 5,111 tests, 80+ modules.
+Network-AI v7.4.0 — TypeScript/Node.js multi-agent orchestrator with 32 adapters, 5,148 tests, 80+ modules.
 
 > **Two governance layers.** Policy engines govern *what an agent may do* before it acts (pre-wire tool gating). Network-AI adds the layer underneath — **model-interaction lifecycle governance**: when a frontier model returns a classifier refusal, the `GovernedModelGateway` audits it, falls over to another model, reprices the retry with fallback credit, hands off thinking blocks, and accounts the cost — one governed, budgeted, audited call. The two layers are complementary.
 
@@ -324,7 +324,8 @@ python scripts/context_manager.py update --section milestones --complete "Ship v
 | `ConfigWatcher` | `lib/config-watcher.ts` | Live config reload |
 | `CostGovernor` | `lib/cost-governor.ts` | Cost budget enforcement |
 | `CostHeatmap` | `lib/cost-heatmap.ts` | Agent cost visualization |
-| `DashboardServer` | `lib/dashboard-server.ts` | Web dashboard |
+| `DashboardServer` | `lib/dashboard-server.ts` | Web dashboard (secret required off loopback; bearer or `/login` session) |
+| `ServerGuards` | `lib/server-guards.ts` | Shared server checks: constant-time secrets, bounded WebSocket frames, message-rate caps, dashboard sign-in |
 | `DryRun` | `lib/dry-run.ts` | Simulation mode |
 | `EventBus` | `lib/event-bus.ts` | Typed pub/sub events |
 | `Explainability` | `lib/explainability.ts` | Decision audit trails |

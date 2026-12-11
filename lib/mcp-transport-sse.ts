@@ -44,6 +44,7 @@ import type { MCPToolDefinition, BlackboardToolResult } from './mcp-blackboard-t
 import type { ProofGate } from './asi/proof-gate';
 import type { FormalProof } from './asi/types';
 import { PACKAGE_VERSION } from './package-version';
+import { bearerToken, matchesSecret, secretDigest } from './server-guards';
 
 // Lazy-loaded network modules — deferred so that importing this file does not
 // pull in node:http / node:https unless the SSE transport is actually used.
@@ -380,10 +381,8 @@ export class McpSseServer {
    */
   private _isAuthorized(req: http.IncomingMessage): boolean {
     if (!this._opts.secret) return false; // fail closed — no secret → deny all
-    const authHeader = req.headers['authorization'];
-    if (typeof authHeader !== 'string') return false;
-    const parts = authHeader.split(' ');
-    return parts[0]?.toLowerCase() === 'bearer' && parts[1] === this._opts.secret;
+    // Constant-time comparison of SHA-256 digests (GHSA-mv6j-6w7m-f6w2).
+    return matchesSecret(bearerToken(req), secretDigest(this._opts.secret));
   }
 
   private _unauthorized(res: http.ServerResponse): void {

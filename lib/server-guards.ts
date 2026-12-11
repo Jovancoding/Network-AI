@@ -1,0 +1,436 @@
+/**
+ * Shared guards for Network-AI's HTTP and WebSocket servers.
+ *
+ * One implementation of each boundary check, so a fix reaches every server
+ * that uses it (the 2026 advisories all hit a copy that a fix had missed):
+ *
+ * - **Secrets** — {@link secretDigest} / {@link matchesSecret} compare
+ *   SHA-256 digests with `timingSafeEqual` (GHSA-mv6j-6w7m-f6w2).
+ * - **WebSocket frames** — {@link WsFrameReader} bounds every frame and the
+ *   bytes buffered per connection, requires client masking, refuses the
+ *   unused high half of 64-bit lengths, and returns every frame a chunk
+ *   holds (GHSA-vcpg-f7j9-7hrc). {@link WsMessageRate} caps messages per
+ *   connection.
+ * - **Dashboard sign-in** — {@link DashboardAuth}: a non-loopback bind needs
+ *   a secret; non-browser clients send `Authorization: Bearer <secret>`,
+ *   browsers sign in through a single-use link or a login form and receive
+ *   an `HttpOnly; SameSite=Strict` session cookie that the WebSocket
+ *   handshake carries (GHSA-wxq3-qcg9-f8w2).
+ *
+ * @module ServerGuards
+ */
+
+import { createHash, randomBytes, timingSafeEqual } from 'crypto';
+import type { IncomingMessage, ServerResponse } from 'http';
+import { isLoopbackHost } from './http-guards';
+
+// ── Secrets ──────────────────────────────────────────────────────────────────
+
+/** SHA-256 of a secret; compare digests, never raw strings, so length and content leak no timing. */
+export function secretDigest(value: string): Buffer {
+  return createHash('sha256').update(value, 'utf8').digest();
+}
+
+/** Constant-time check of `candidate` against a {@link secretDigest}. Fails closed on missing input. */
+export function matchesSecret(candidate: string | null | undefined, digest: Buffer | null | undefined): boolean {
+  if (typeof candidate !== 'string' || candidate.length === 0 || !digest || digest.length !== 32) return false;
+  return timingSafeEqual(secretDigest(candidate), digest);
+}
+
+/** Token from an `Authorization: Bearer <token>` header, or `null`. */
+export function bearerToken(req: IncomingMessage): string | null {
+  const header = req.headers['authorization'];
+  if (typeof header !== 'string' || header.length > 4096) return null;
+  const m = /^Bearer[ \t]+(\S+)[ \t]*$/i.exec(header);
+  return m ? m[1] : null;
+}
+
+/**
+ * Split a request target into path and query without `new URL` (which throws
+ * on targets like `//%5B` and would let the target choose a host). Returns
+ * `null` for anything but an origin-form target (`/path?query`, one leading
+ * slash, at most 8 KiB) — answer 400.
+ */
+export function parseRequestTarget(target: string | undefined): { path: string; query: URLSearchParams } | null {
+  const raw = target ?? '/';
+  if (raw.length > 8192 || raw[0] !== '/' || raw[1] === '/') return null;
+  const q = raw.indexOf('?');
+  const path = q < 0 ? raw : raw.slice(0, q);
+  const hash = path.indexOf('#');
+  return { path: hash < 0 ? path : path.slice(0, hash), query: new URLSearchParams(q < 0 ? '' : raw.slice(q + 1)) };
+}
+
+// ── WebSocket frames (RFC 6455, server side) ─────────────────────────────────
+
+const WS_GUID = '258EAFA5-E914-47DA-95CA-C5AB0DC85B11';
+
+/** `Sec-WebSocket-Accept` value for a client key. */
+export function websocketAcceptKey(key: string): string {
+  return createHash('sha1').update(key + WS_GUID).digest('base64');
+}
+
+/** Encode an unmasked server frame (`opcode` 0x1 text by default). */
+export function encodeWsFrame(data: string | Buffer, opcode = 0x01): Buffer {
+  const payload = typeof data === 'string' ? Buffer.from(data, 'utf8') : data;
+  const len = payload.length;
+  let header: Buffer;
+  if (len < 126) {
+    header = Buffer.alloc(2);
+    header[1] = len;
+  } else if (len < 65536) {
+    header = Buffer.alloc(4);
+    header[1] = 126;
+    header.writeUInt16BE(len, 2);
+  } else {
+    header = Buffer.alloc(10);
+    header[1] = 127;
+    header.writeUInt32BE(Math.floor(len / 0x1_0000_0000), 2);
+    header.writeUInt32BE(len >>> 0, 6);
+  }
+  header[0] = 0x80 | (opcode & 0x0f);
+  return Buffer.concat([header, payload]);
+}
+
+/** Close frame with a status code (RFC 6455 §7.4). */
+export function encodeWsClose(code = 1000): Buffer {
+  const body = Buffer.alloc(2);
+  body.writeUInt16BE(code, 0);
+  return encodeWsFrame(body, 0x08);
+}
+
+/** One complete client frame. */
+export interface WsFrame {
+  /** 0x1 text, 0x2 binary, 0x8 close, 0x9 ping, 0xA pong */
+  opcode: number;
+  payload: Buffer;
+}
+
+/** A client broke the protocol or a limit; close the connection with {@link closeCode}. */
+export class WsProtocolError extends Error {
+  constructor(readonly closeCode: number, message: string) {
+    super(message);
+    this.name = 'WsProtocolError';
+  }
+}
+
+/** Limits for {@link WsFrameReader}. */
+export interface WsFrameReaderOptions {
+  /** Largest payload accepted (default 64 KiB; the dashboards only receive short JSON commands) */
+  maxFrameBytes?: number;
+}
+
+/**
+ * Incremental, bounded reader for client-to-server WebSocket frames.
+ *
+ * A frame's declared length is checked as soon as its header arrives, so a
+ * connection never buffers more than one maximum-size frame plus a header.
+ * Fragmented messages and extensions are refused (no extension is ever
+ * negotiated, and browsers send short messages whole).
+ */
+export class WsFrameReader {
+  private buf: Buffer = Buffer.alloc(0);
+  private readonly maxFrame: number;
+
+  constructor(opts: WsFrameReaderOptions = {}) {
+    this.maxFrame = opts.maxFrameBytes ?? 64 * 1024;
+    if (!Number.isInteger(this.maxFrame) || this.maxFrame < 125 || this.maxFrame > 16 * 1024 * 1024) {
+      throw new TypeError('WsFrameReader: maxFrameBytes must be between 125 and 16 MiB');
+    }
+  }
+
+  /**
+   * Add received bytes and return every frame now complete (possibly none).
+   * @throws WsProtocolError on a protocol violation or an oversized frame.
+   */
+  push(chunk: Buffer): WsFrame[] {
+    this.buf = this.buf.length === 0 ? chunk : Buffer.concat([this.buf, chunk]);
+    const frames: WsFrame[] = [];
+    for (;;) {
+      const frame = this.next();
+      if (!frame) break;
+      frames.push(frame);
+    }
+    return frames;
+  }
+
+  private next(): WsFrame | null {
+    const b = this.buf;
+    if (b.length < 2) return null;
+    const fin = (b[0] & 0x80) !== 0;
+    const opcode = b[0] & 0x0f;
+    if ((b[0] & 0x70) !== 0) throw new WsProtocolError(1002, 'reserved bits set');
+    if (![0x01, 0x02, 0x08, 0x09, 0x0a].includes(opcode)) throw new WsProtocolError(1002, `unsupported opcode ${opcode}`);
+    if (!fin) throw new WsProtocolError(1003, 'fragmented messages are not accepted');
+    if ((b[1] & 0x80) === 0) throw new WsProtocolError(1002, 'client frames must be masked');
+    let len = b[1] & 0x7f;
+    let offset = 2;
+    if (len === 126) {
+      if (b.length < 4) return null;
+      len = b.readUInt16BE(2);
+      offset = 4;
+    } else if (len === 127) {
+      if (b.length < 10) return null;
+      if (b.readUInt32BE(2) !== 0) throw new WsProtocolError(1009, 'frame too large');
+      len = b.readUInt32BE(6);
+      offset = 10;
+    }
+    if (opcode >= 0x08 && len > 125) throw new WsProtocolError(1002, 'control frame too large');
+    if (len > this.maxFrame) throw new WsProtocolError(1009, 'frame too large');
+    if (b.length < offset + 4 + len) return null;
+    const mask = b.subarray(offset, offset + 4);
+    const start = offset + 4;
+    const payload = Buffer.allocUnsafe(len);
+    for (let i = 0; i < len; i++) payload[i] = b[start + i] ^ mask[i & 3];
+    this.buf = b.subarray(start + len);
+    return { opcode, payload };
+  }
+}
+
+/** Sliding-window cap on messages per connection. */
+export class WsMessageRate {
+  private readonly times: number[] = [];
+
+  constructor(private readonly maxMessages = 100, private readonly windowMs = 10_000, private readonly now: () => number = Date.now) {}
+
+  /** Record one message; `false` when the connection is over its limit. */
+  allow(): boolean {
+    const t = this.now();
+    while (this.times.length > 0 && t - this.times[0] >= this.windowMs) this.times.shift();
+    if (this.times.length >= this.maxMessages) return false;
+    this.times.push(t);
+    return true;
+  }
+}
+
+// ── Dashboard sign-in ────────────────────────────────────────────────────────
+
+/** Options for {@link DashboardAuth}. */
+export interface DashboardAuthOptions {
+  /** Shared secret (at least 16 characters). Without it the dashboard binds loopback only and needs no sign-in. */
+  secret?: string;
+  /** Name of the server, for error messages */
+  serverName: string;
+  /** Session lifetime (default 12 h) */
+  sessionTtlMs?: number;
+  /** Add `Secure` to the session cookie (set when the dashboard is served over HTTPS) */
+  secureCookie?: boolean;
+  now?: () => number;
+}
+
+const MAX_SESSIONS = 256;
+const MAX_LOGIN_TOKENS = 32;
+const MAX_FAILED_LOGINS_PER_MINUTE = 20;
+const SECURITY_HEADERS = {
+  'Cache-Control': 'no-store',
+  'Referrer-Policy': 'no-referrer',
+  'X-Content-Type-Options': 'nosniff',
+  'X-Frame-Options': 'DENY',
+} as const;
+
+function cookieValue(req: IncomingMessage, name: string): string | null {
+  const header = req.headers['cookie'];
+  if (typeof header !== 'string' || header.length > 8192) return null;
+  for (const part of header.split(';')) {
+    const i = part.indexOf('=');
+    if (i > 0 && part.slice(0, i).trim() === name) return part.slice(i + 1).trim();
+  }
+  return null;
+}
+
+function escapeHtml(s: string): string {
+  return s.replace(/[&<>"']/g, (c) => `&#${c.charCodeAt(0)};`);
+}
+
+/**
+ * Sign-in for the browser dashboards (`ControlPlane`, `DashboardServer`,
+ * `WorkTreeDashboard`).
+ *
+ * Without a secret, {@link assertBindAllowed} refuses any non-loopback bind
+ * and requests need no credentials (unchanged loopback behaviour). With a
+ * secret, every page, API call, and WebSocket handshake needs either
+ * `Authorization: Bearer <secret>` or a session cookie obtained at
+ * `/login` — with the secret in a form, or with a single-use link from
+ * {@link createLoginToken} (the secret itself never goes in a URL).
+ */
+export class DashboardAuth {
+  /** Whether sign-in is required */
+  readonly enabled: boolean;
+  private readonly digest: Buffer | null;
+  private readonly sessions = new Map<string, number>();
+  private readonly loginTokens = new Map<string, number>();
+  private readonly failedLogins: number[] = [];
+  private readonly ttl: number;
+  private readonly now: () => number;
+  private cookieName = 'nai_session';
+
+  constructor(private readonly opts: DashboardAuthOptions) {
+    const s = opts.secret;
+    if (s !== undefined && (typeof s !== 'string' || s.length < 16 || s.length > 1024)) {
+      throw new TypeError(`${opts.serverName}: secret must be 16–1024 characters`);
+    }
+    this.enabled = typeof s === 'string';
+    this.digest = this.enabled ? secretDigest(s as string) : null;
+    this.ttl = opts.sessionTtlMs ?? 12 * 60 * 60_000;
+    if (!Number.isInteger(this.ttl) || this.ttl < 60_000 || this.ttl > 30 * 24 * 60 * 60_000) {
+      throw new TypeError(`${opts.serverName}: sessionTtlMs must be between 1 minute and 30 days`);
+    }
+    this.now = opts.now ?? Date.now;
+  }
+
+  /**
+   * Refuse a non-loopback bind without a secret (GHSA-wxq3-qcg9-f8w2).
+   * @throws Error naming the server and the fix.
+   */
+  assertBindAllowed(host: string): void {
+    if (!this.enabled && !isLoopbackHost(host)) {
+      throw new Error(`${this.opts.serverName}: refusing to bind ${host} without a secret. Set the secret option (or bind 127.0.0.1); without one anyone who can reach the port reads the dashboard data.`);
+    }
+  }
+
+  /** Name the session cookie after the bound port, so dashboards on one host do not collide. */
+  bindPort(port: number): void {
+    this.cookieName = `nai_session_${port}`;
+  }
+
+  /**
+   * Create a single-use sign-in token (default lifetime 5 minutes). Open
+   * `/login?token=<token>` in a browser to receive a session cookie.
+   * @throws Error when sign-in is not enabled.
+   */
+  createLoginToken(ttlMs = 5 * 60_000): string {
+    if (!this.enabled) throw new Error(`${this.opts.serverName}: no secret configured; sign-in is not needed`);
+    if (!Number.isInteger(ttlMs) || ttlMs < 10_000 || ttlMs > 60 * 60_000) throw new TypeError('login token lifetime must be between 10 s and 1 h');
+    this.prune();
+    if (this.loginTokens.size >= MAX_LOGIN_TOKENS) this.loginTokens.delete(this.loginTokens.keys().next().value as string);
+    const token = randomBytes(32).toString('base64url');
+    this.loginTokens.set(secretDigest(token).toString('hex'), this.now() + ttlMs);
+    return token;
+  }
+
+  /** Whether `req` carries the secret or a live session. Always true when sign-in is disabled. */
+  isAuthorized(req: IncomingMessage): boolean {
+    if (!this.enabled) return true;
+    if (matchesSecret(bearerToken(req), this.digest)) return true;
+    const session = cookieValue(req, this.cookieName);
+    if (!session || session.length > 128) return false;
+    const key = secretDigest(session).toString('hex');
+    const expires = this.sessions.get(key);
+    if (expires === undefined) return false;
+    if (expires <= this.now()) {
+      this.sessions.delete(key);
+      return false;
+    }
+    return true;
+  }
+
+  /**
+   * Serve `/login` and `/logout`. Returns `true` when the request was one of
+   * them (the response is then handled, possibly asynchronously).
+   */
+  handleLogin(req: IncomingMessage, res: ServerResponse, path: string, query: URLSearchParams): boolean {
+    if (!this.enabled || (path !== '/login' && path !== '/logout')) return false;
+    if (path === '/logout') {
+      res.writeHead(303, { ...SECURITY_HEADERS, Location: '/login', 'Set-Cookie': `${this.cookieName}=; HttpOnly; SameSite=Strict; Path=/; Max-Age=0` }).end();
+      return true;
+    }
+    const method = (req.method ?? 'GET').toUpperCase();
+    if (method === 'GET') {
+      const token = query.get('token');
+      if (token === null) {
+        this.loginPage(res, 200);
+        return true;
+      }
+      const key = token.length <= 128 ? secretDigest(token).toString('hex') : '';
+      const expires = this.loginTokens.get(key);
+      this.loginTokens.delete(key);
+      if (expires === undefined || expires <= this.now()) {
+        this.loginPage(res, 401, 'This sign-in link is invalid, expired, or already used.');
+        return true;
+      }
+      this.startSession(res);
+      return true;
+    }
+    if (method !== 'POST') {
+      res.writeHead(405, { ...SECURITY_HEADERS, Allow: 'GET, POST' }).end();
+      return true;
+    }
+    if (this.tooManyFailures()) {
+      res.writeHead(429, { ...SECURITY_HEADERS, 'Content-Type': 'text/plain', 'Retry-After': '60' }).end('Too many failed sign-in attempts; try again in a minute.');
+      req.resume();
+      return true;
+    }
+    const chunks: Buffer[] = [];
+    let size = 0;
+    let aborted = false;
+    req.on('data', (c: Buffer) => {
+      size += c.length;
+      if (size > 4096) {
+        aborted = true;
+        res.writeHead(413, { ...SECURITY_HEADERS, Connection: 'close' }).end();
+        req.destroy();
+        return;
+      }
+      chunks.push(c);
+    });
+    req.on('end', () => {
+      if (aborted) return;
+      const secret = new URLSearchParams(Buffer.concat(chunks).toString('utf8')).get('secret');
+      if (!matchesSecret(secret, this.digest)) {
+        this.failedLogins.push(this.now());
+        this.loginPage(res, 401, 'Wrong secret.');
+        return;
+      }
+      this.startSession(res);
+    });
+    return true;
+  }
+
+  /** Answer an unauthenticated request: browsers go to `/login`, API clients get 401. */
+  reject(req: IncomingMessage, res: ServerResponse, path: string): void {
+    const wantsHtml = (path === '/' || path === '/index.html') && (req.method ?? 'GET').toUpperCase() === 'GET';
+    if (wantsHtml) {
+      res.writeHead(303, { ...SECURITY_HEADERS, Location: '/login' }).end();
+      return;
+    }
+    res.writeHead(401, { ...SECURITY_HEADERS, 'Content-Type': 'application/json', 'WWW-Authenticate': 'Bearer realm="network-ai"' });
+    res.end(JSON.stringify({ error: 'Unauthorized', message: 'Sign in at /login or send Authorization: Bearer <secret>' }));
+  }
+
+  private startSession(res: ServerResponse): void {
+    this.prune();
+    if (this.sessions.size >= MAX_SESSIONS) this.sessions.delete(this.sessions.keys().next().value as string);
+    const session = randomBytes(32).toString('base64url');
+    this.sessions.set(secretDigest(session).toString('hex'), this.now() + this.ttl);
+    const cookie = `${this.cookieName}=${session}; HttpOnly; SameSite=Strict; Path=/; Max-Age=${Math.floor(this.ttl / 1000)}${this.opts.secureCookie ? '; Secure' : ''}`;
+    res.writeHead(303, { ...SECURITY_HEADERS, Location: '/', 'Set-Cookie': cookie }).end();
+  }
+
+  private loginPage(res: ServerResponse, status: number, error?: string): void {
+    const html = `<!doctype html><html><head><meta charset="utf-8"><title>Network-AI sign-in</title>`
+      + `<style>body{font-family:system-ui,sans-serif;background:#0f172a;color:#e2e8f0;display:flex;align-items:center;justify-content:center;height:100vh;margin:0}`
+      + `form{background:#1e293b;padding:2rem;border-radius:8px;min-width:280px}input,button{width:100%;box-sizing:border-box;padding:.6rem;margin-top:.6rem;border-radius:4px;border:1px solid #334155}`
+      + `button{background:#2563eb;color:#fff;border:0;cursor:pointer}.e{color:#f87171}</style></head><body>`
+      + `<form method="post" action="/login"><strong>${escapeHtml(this.opts.serverName)}</strong>`
+      + (error ? `<p class="e">${escapeHtml(error)}</p>` : '')
+      + `<input type="password" name="secret" placeholder="Dashboard secret" autocomplete="current-password" required autofocus>`
+      + `<button type="submit">Sign in</button></form></body></html>`;
+    res.writeHead(status, {
+      ...SECURITY_HEADERS,
+      'Content-Type': 'text/html; charset=utf-8',
+      'Content-Security-Policy': "default-src 'none'; style-src 'unsafe-inline'; form-action 'self'; frame-ancestors 'none'",
+    });
+    res.end(html);
+  }
+
+  private tooManyFailures(): boolean {
+    const t = this.now();
+    while (this.failedLogins.length > 0 && t - this.failedLogins[0] >= 60_000) this.failedLogins.shift();
+    return this.failedLogins.length >= MAX_FAILED_LOGINS_PER_MINUTE;
+  }
+
+  private prune(): void {
+    const t = this.now();
+    for (const [k, exp] of this.sessions) if (exp <= t) this.sessions.delete(k);
+    for (const [k, exp] of this.loginTokens) if (exp <= t) this.loginTokens.delete(k);
+  }
+}

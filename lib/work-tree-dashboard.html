@@ -404,7 +404,12 @@
     var port = '__WS_PORT__';
     ws = new WebSocket('ws://' + location.hostname + ':' + port);
     ws.onopen = function() { wsDot.classList.add('connected'); wsLabel.textContent = 'Connected'; };
-    ws.onclose = function() { wsDot.classList.remove('connected'); wsLabel.textContent = 'Reconnecting…'; setTimeout(connect, 2000); };
+    ws.onclose = function() {
+      wsDot.classList.remove('connected'); wsLabel.textContent = 'Reconnecting…';
+      fetch('/api/health').then(function(r) {
+        if (r.status === 401) { location.href = '/login'; } else { setTimeout(connect, 2000); }
+      }).catch(function() { setTimeout(connect, 2000); });
+    };
     ws.onmessage = function(event) {
       try { handleMessage(JSON.parse(event.data)); }
       catch(e) { console.error('WS parse error:', e); }

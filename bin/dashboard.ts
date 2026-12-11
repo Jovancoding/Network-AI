@@ -2,8 +2,13 @@
 /**
  * Dashboard CLI entry point
  *
- * Launches the live agent topology dashboard on localhost.
- * Usage: npx -y -p network-ai@7.4.0 network-ai-dashboard [--port 4820]
+ * Launches the live agent topology dashboard (loopback by default).
+ * Usage: npx -y -p network-ai@7.4.0 network-ai-dashboard [--port 4820] [--host 127.0.0.1] [--demo]
+ *
+ * Binding any other address needs a sign-in secret in
+ * NETWORK_AI_DASHBOARD_SECRET (16+ characters; never pass secrets as
+ * arguments — other users can read them from the process list). The CLI then
+ * prints a single-use sign-in link for the browser.
  *
  * @module DashboardCLI
  */
@@ -13,6 +18,7 @@ import { DashboardServer } from '../lib/dashboard-server';
 
 const args = process.argv.slice(2);
 let port = 4820;
+let host = '127.0.0.1';
 
 for (let i = 0; i < args.length; i++) {
   if (args[i] === '--port' && args[i + 1]) {
@@ -21,11 +27,15 @@ for (let i = 0; i < args.length; i++) {
       port = p;
     }
     i++;
+  } else if (args[i] === '--host' && args[i + 1]) {
+    host = args[i + 1];
+    i++;
   }
 }
 
+const secret = process.env['NETWORK_AI_DASHBOARD_SECRET'] || undefined;
 const tracker = new TopologyTracker();
-const dashboard = new DashboardServer(tracker, { port });
+const dashboard = new DashboardServer(tracker, { port, host, secret });
 
 async function main(): Promise<void> {
   await dashboard.start();
@@ -34,12 +44,14 @@ async function main(): Promise<void> {
   ╔══════════════════════════════════════════════════════╗
   ║  Network-AI Live Agent Topology Dashboard            ║
   ║                                                      ║
-  ║  Dashboard: http://127.0.0.1:${String(port).padEnd(5)}                  ║
-  ║  WebSocket: ws://127.0.0.1:${String(port).padEnd(5)}                   ║
-  ║                                                      ║
   ║  Press Ctrl+C to stop                                ║
   ╚══════════════════════════════════════════════════════╝
+  Dashboard: ${dashboard.url}
   `);
+  if (secret) {
+    console.log(`  Sign in (single use, 5 minutes): ${dashboard.createLoginUrl()}`);
+    console.log('  Or open /login and enter the secret. API clients: Authorization: Bearer <secret>\n');
+  }
 
   // Demo: spawn some agents to show the dashboard working
   // In real usage, the orchestrator feeds real events

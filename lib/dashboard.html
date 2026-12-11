@@ -1141,7 +1141,9 @@
       connected = false;
       var pill = document.getElementById('statusPill');
       pill.classList.add('disconnected'); pill.querySelector('span').textContent = 'Disconnected';
-      setTimeout(connect, 2000);
+      fetch('/api/health').then(function(r) {
+        if (r.status === 401) { location.href = '/login'; } else { setTimeout(connect, 2000); }
+      }).catch(function() { setTimeout(connect, 2000); });
     };
     ws.onerror = function() { ws.close(); };
     ws.onmessage = function(evt) {

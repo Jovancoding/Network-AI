@@ -7,6 +7,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Security
+- **Dashboards need a secret off loopback** ([GHSA-wxq3-qcg9-f8w2](https://github.com/Jovancoding/Network-AI/security/advisories/GHSA-wxq3-qcg9-f8w2), Medium, CWE-306) — `ControlPlane`, `DashboardServer`, and `WorkTreeDashboard` had no authentication, so binding a non-loopback address let any network peer read the blackboard snapshot, pending changes, task tree, and logs. They now take a `secret` (16+ characters) and refuse a non-loopback bind without one. With a secret, every page, API call, and WebSocket handshake needs `Authorization: Bearer <secret>` or a session cookie (`HttpOnly`, `SameSite=Strict`) from `/login` — sign in with the secret in a form, or open a single-use, five-minute link from `createLoginUrl()`; the secret itself never goes in a URL. Failed sign-ins are rate-limited; the pages return to `/login` when a session expires. `network-ai-dashboard` gains `--host` and reads the secret from `NETWORK_AI_DASHBOARD_SECRET`. Loopback without a secret works as before.
+- **Bounded WebSocket frames** ([GHSA-vcpg-f7j9-7hrc](https://github.com/Jovancoding/Network-AI/security/advisories/GHSA-vcpg-f7j9-7hrc), Medium, CWE-770 / CWE-400) — the dashboards' WebSocket handlers buffered incoming chunks until a frame completed, accepted declared lengths up to 4 GiB, and had no payload or client cap, so one client could exhaust memory and stall the event loop. The three copies are replaced by one shared reader in the new `lib/server-guards.ts`: frames over 64 KiB are refused as soon as the header arrives, as are unmasked client frames, fragmented messages, and lengths using the high 32 bits; every frame in a chunk is handled (a second frame in the same chunk used to be dropped); clients (`maxClients`, default 64) and messages per connection are capped.
+- **Constant-time MCP secret check** ([GHSA-mv6j-6w7m-f6w2](https://github.com/Jovancoding/Network-AI/security/advisories/GHSA-mv6j-6w7m-f6w2), Low, CWE-208) — `McpSseServer` and `McpStreamableServer` compared the bearer secret with `===`; they now compare SHA-256 digests with `timingSafeEqual`, and a test fails on any `===` / `==` comparison of a secret in `lib/`.
+- Variants searched for all three: every network server, every request and socket reader, and every secret comparison in `lib/`; no other instance found. All three reported by Gal3m and mrostamipoor.
+
+### Fixed
+- The dashboards now send WebSocket pings; before, no ping was ever sent, so every browser client was dropped after about a minute and had to reconnect.
+
+### Added
+- `SECURITY.md` researcher programme: scope, safe harbour, and a hall of fame; release notes report time to acknowledge and to patch.
+
 ## [7.4.0] - 2026-12-05
 
 ### Changed

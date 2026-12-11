@@ -190,8 +190,11 @@ or hijack another agent's goal.
 └─────────────────────────────────────────────────────────────┘
 ```
 
-**Boundary 1 — MCP network interface**: Bearer token enforced by `McpSseServer`. Empty
-secret is a hard startup error. All calls are logged.
+**Boundary 1 — MCP network interface**: Bearer token enforced by `McpSseServer` (compared
+in constant time). Empty secret is a hard startup error. All calls are logged. The
+dashboards (`ControlPlane`, `DashboardServer`, `WorkTreeDashboard`) refuse a non-loopback
+bind without a secret and then require a bearer token or a `/login` session; their
+WebSocket frames are size-bounded (`lib/server-guards.ts`).
 
 **Boundary 2 — Agent → Blackboard**: Mediated by `AuthGuardian`; weighted scoring gate.
 Agents cannot write directly to `data/`; they must go through `LockedBlackboard`.

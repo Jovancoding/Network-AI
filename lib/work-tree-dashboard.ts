@@ -14,13 +14,13 @@
  */
 
 import { createServer, IncomingMessage, ServerResponse } from 'http';
-import { createHash } from 'crypto';
 import { EventEmitter } from 'events';
 import { readFileSync } from 'fs';
 import { join } from 'path';
 import type { Socket } from 'net';
 import type { WorkTree, WorkNode, WorkTreeStats, WorkTreeSnapshot } from './work-tree';
 import { isAllowedHostHeader, isAllowedOriginHeader, type HostGuardConfig } from './http-guards';
+import { DashboardAuth, parseRequestTarget, WsFrameReader, WsMessageRate, WsProtocolError, encodeWsClose, encodeWsFrame, websocketAcceptKey } from './server-guards';
 
 // ============================================================================
 // TYPES
@@ -43,12 +43,24 @@ export interface WorkTreeDashboardOptions {
    * own origin is always allowed; other browser origins are rejected.
    */
   allowedOrigins?: string[];
+  /**
+   * Sign-in secret (16+ characters). Required to bind a non-loopback address
+   * (GHSA-wxq3-qcg9-f8w2). With it, pages, API calls, and the WebSocket need
+   * `Authorization: Bearer <secret>` or a session from `/login` (secret in
+   * the form, or a single-use link from {@link WorkTreeDashboard.createLoginUrl}).
+   */
+  secret?: string;
+  /** Add `Secure` to the session cookie (when served over HTTPS behind a proxy) */
+  secureCookie?: boolean;
+  /** Most concurrent WebSocket clients (default 64) */
+  maxClients?: number;
 }
 
 /** Connected WebSocket client */
 interface WSClient {
   id: string;
   send: (data: string) => void;
+  ping: () => void;
   close: () => void;
   alive: boolean;
 }
@@ -85,73 +97,6 @@ export interface SystemHealth {
   status: 'healthy' | 'warning' | 'critical';
   summary: string;
   diagnostics: SystemDiagnostic[];
-}
-
-// ============================================================================
-// WEBSOCKET HELPERS (RFC 6455 minimal — same as dashboard-server)
-// ============================================================================
-
-const WS_GUID = '258EAFA5-E914-47DA-95CA-C5AB0DC85B11';
-
-function computeAcceptKey(key: string): string {
-  return createHash('sha1').update(key + WS_GUID).digest('base64');
-}
-
-function encodeWSFrame(data: string): Buffer {
-  const payload = Buffer.from(data, 'utf8');
-  const len = payload.length;
-
-  let header: Buffer;
-  if (len < 126) {
-    header = Buffer.alloc(2);
-    header[0] = 0x81;
-    header[1] = len;
-  } else if (len < 65536) {
-    header = Buffer.alloc(4);
-    header[0] = 0x81;
-    header[1] = 126;
-    header.writeUInt16BE(len, 2);
-  } else {
-    header = Buffer.alloc(10);
-    header[0] = 0x81;
-    header[1] = 127;
-    header.writeUInt32BE(0, 2);
-    header.writeUInt32BE(len, 6);
-  }
-
-  return Buffer.concat([header, payload]);
-}
-
-function decodeWSFrame(buf: Buffer): { opcode: number; payload: Buffer } | null {
-  if (buf.length < 2) return null;
-  const opcode = buf[0] & 0x0f;
-  const masked = (buf[1] & 0x80) !== 0;
-  let payloadLen = buf[1] & 0x7f;
-  let offset = 2;
-
-  if (payloadLen === 126) {
-    if (buf.length < 4) return null;
-    payloadLen = buf.readUInt16BE(2);
-    offset = 4;
-  } else if (payloadLen === 127) {
-    if (buf.length < 10) return null;
-    payloadLen = buf.readUInt32BE(6);
-    offset = 10;
-  }
-
-  if (masked) {
-    if (buf.length < offset + 4 + payloadLen) return null;
-    const mask = buf.subarray(offset, offset + 4);
-    offset += 4;
-    const payload = Buffer.alloc(payloadLen);
-    for (let i = 0; i < payloadLen; i++) {
-      payload[i] = buf[offset + i] ^ mask[i % 4];
-    }
-    return { opcode, payload };
-  }
-
-  if (buf.length < offset + payloadLen) return null;
-  return { opcode, payload: buf.subarray(offset, offset + payloadLen) };
 }
 
 // ============================================================================
@@ -193,6 +138,8 @@ export class WorkTreeDashboard extends EventEmitter {
   private agentLogs: Map<string, AgentLogEntry[]> = new Map();
   private orchestratorLogs: AgentLogEntry[] = [];
   private orchestratorAgent: string | null = null;
+  private readonly auth: DashboardAuth;
+  private readonly maxClients: number;
 
   constructor(tree: WorkTree, options?: WorkTreeDashboardOptions) {
     super();
@@ -201,12 +148,17 @@ export class WorkTreeDashboard extends EventEmitter {
     this.host = options?.host ?? '127.0.0.1';
     this.allowedHosts = (options?.allowedHosts ?? []).map(h => h.toLowerCase());
     this.allowedOrigins = options?.allowedOrigins ?? [];
+    this.auth = new DashboardAuth({ secret: options?.secret, secureCookie: options?.secureCookie, serverName: 'WorkTree dashboard' });
+    this.maxClients = options?.maxClients ?? 64;
+    if (!Number.isInteger(this.maxClients) || this.maxClients < 1 || this.maxClients > 10_000) throw new TypeError('WorkTreeDashboard: maxClients must be 1–10,000');
   }
 
   /**
    * Start the dashboard server.
+   * @throws Error when binding a non-loopback address without a secret.
    */
   async start(): Promise<void> {
+    this.auth.assertBindAllowed(this.host);
     return new Promise((resolve, reject) => {
       const server = createServer((req, res) => this.handleHTTP(req, res));
 
@@ -223,6 +175,7 @@ export class WorkTreeDashboard extends EventEmitter {
         this.server = server;
         const address = server.address();
         if (address && typeof address === 'object') this.port = address.port;
+        this.auth.bindPort(this.port);
         this.subscribeToTree();
 
         // Ping clients every 30s
@@ -267,6 +220,15 @@ export class WorkTreeDashboard extends EventEmitter {
   /** The URL the dashboard is serving on. */
   get url(): string {
     return `http://${this.host}:${this.port}`;
+  }
+
+  /**
+   * Single-use sign-in link for a browser (default lifetime 5 minutes). Open
+   * it once to receive a session cookie; the secret never appears in a URL.
+   * @throws Error when no secret is configured.
+   */
+  createLoginUrl(ttlMs?: number): string {
+    return `${this.url}/login?token=${this.auth.createLoginToken(ttlMs)}`;
   }
 
   /**
@@ -360,11 +322,23 @@ export class WorkTreeDashboard extends EventEmitter {
   }
 
   private handleHTTP(req: IncomingMessage, res: ServerResponse): void {
-    const url = req.url ?? '/';
+    const parsed = parseRequestTarget(req.url);
+    if (!parsed) {
+      res.writeHead(400, { 'Content-Type': 'text/plain' });
+      res.end('Bad Request');
+      return;
+    }
+    const url = parsed.path;
 
     if (!isAllowedHostHeader(req, this.guardConfig())) {
       res.writeHead(403, { 'Content-Type': 'text/plain' });
       res.end('Forbidden: unrecognized Host header');
+      return;
+    }
+
+    if (this.auth.handleLogin(req, res, url, parsed.query)) return;
+    if (!this.auth.isAuthorized(req)) {
+      this.auth.reject(req, res, url);
       return;
     }
 
@@ -421,8 +395,16 @@ export class WorkTreeDashboard extends EventEmitter {
       socket.end('HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n');
       return;
     }
+    if (!this.auth.isAuthorized(req)) {
+      socket.end('HTTP/1.1 401 Unauthorized\r\nWWW-Authenticate: Bearer realm="network-ai"\r\nConnection: close\r\n\r\n');
+      return;
+    }
+    if (this.clients.size >= this.maxClients) {
+      socket.end('HTTP/1.1 503 Service Unavailable\r\nConnection: close\r\n\r\n');
+      return;
+    }
 
-    const acceptKey = computeAcceptKey(key);
+    const acceptKey = websocketAcceptKey(key);
     const headers = [
       'HTTP/1.1 101 Switching Protocols',
       'Upgrade: websocket',
@@ -437,14 +419,14 @@ export class WorkTreeDashboard extends EventEmitter {
     const client: WSClient = {
       id: clientId,
       send: (data: string) => {
-        try { socket.write(encodeWSFrame(data)); } catch { /* disconnected */ }
+        try { socket.write(encodeWsFrame(data)); } catch { /* disconnected */ }
+      },
+      ping: () => {
+        try { socket.write(encodeWsFrame(Buffer.alloc(0), 0x09)); } catch { /* disconnected */ }
       },
       close: () => {
         try {
-          const closeFrame = Buffer.alloc(2);
-          closeFrame[0] = 0x88;
-          closeFrame[1] = 0x00;
-          socket.write(closeFrame);
+          socket.write(encodeWsClose());
           socket.end();
         } catch { /* already closed */ }
       },
@@ -457,33 +439,51 @@ export class WorkTreeDashboard extends EventEmitter {
     // Send initial snapshot
     this.sendSnapshot(client);
 
-    // Handle incoming messages
-    let buffer = Buffer.alloc(0);
+    // Bounded reader: oversized frames, unmasked frames, and floods close the connection (GHSA-vcpg-f7j9-7hrc).
+    const reader = new WsFrameReader();
+    const rate = new WsMessageRate();
+    const drop = (code: number) => {
+      this.clients.delete(clientId);
+      try { socket.end(encodeWsClose(code)); } catch { /* closed */ }
+      socket.destroy();
+      this.emit('client:disconnected', clientId);
+    };
     socket.on('data', (chunk: Buffer) => {
-      buffer = Buffer.concat([buffer, chunk]);
-      const frame = decodeWSFrame(buffer);
-      if (!frame) return;
-      buffer = Buffer.alloc(0);
-
-      if (frame.opcode === 0x08) {
-        this.clients.delete(clientId);
-        socket.end();
-        this.emit('client:disconnected', clientId);
+      let frames;
+      try {
+        frames = reader.push(chunk);
+      } catch (err) {
+        drop(err instanceof WsProtocolError ? err.closeCode : 1002);
         return;
       }
+      for (const frame of frames) {
+        if (!rate.allow()) { drop(1008); return; }
 
-      if (frame.opcode === 0x0a) {
-        client.alive = true;
-        return;
-      }
+        if (frame.opcode === 0x08) {
+          this.clients.delete(clientId);
+          socket.end(encodeWsClose());
+          this.emit('client:disconnected', clientId);
+          return;
+        }
 
-      if (frame.opcode === 0x01) {
-        try {
-          const msg = JSON.parse(frame.payload.toString('utf8'));
-          if (msg.action === 'snapshot') {
-            this.sendSnapshot(client);
-          }
-        } catch { /* ignore malformed */ }
+        if (frame.opcode === 0x09) {
+          try { socket.write(encodeWsFrame(frame.payload, 0x0a)); } catch { /* closed */ }
+          continue;
+        }
+
+        if (frame.opcode === 0x0a) {
+          client.alive = true;
+          continue;
+        }
+
+        if (frame.opcode === 0x01) {
+          try {
+            const msg = JSON.parse(frame.payload.toString('utf8'));
+            if (msg && msg.action === 'snapshot') {
+              this.sendSnapshot(client);
+            }
+          } catch { /* ignore malformed */ }
+        }
       }
     });
 
@@ -719,6 +719,7 @@ export class WorkTreeDashboard extends EventEmitter {
         continue;
       }
       client.alive = false;
+      client.ping();
     }
   }
 }

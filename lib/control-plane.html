@@ -439,7 +439,7 @@ function connect() {
   var port = '__WS_PORT__';
   ws = new WebSocket('ws://'+location.hostname+':'+port);
   ws.onopen = function(){ wsDot.classList.add('connected'); wsLabelEl.textContent='Connected'; };
-  ws.onclose = function(){ wsDot.classList.remove('connected'); wsLabelEl.textContent='Reconnecting…'; setTimeout(connect,2000); };
+  ws.onclose = function(){ wsDot.classList.remove('connected'); wsLabelEl.textContent='Reconnecting…'; fetch('/api/health').then(function(r){ if(r.status===401){ location.href='/login'; } else { setTimeout(connect,2000); } }).catch(function(){ setTimeout(connect,2000); }); };
   ws.onmessage = function(e){ try{handleMsg(JSON.parse(e.data));}catch(err){console.error('WS parse:',err);} };
 }
 
