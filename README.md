@@ -7,7 +7,7 @@
 [![CodeQL](https://github.com/Jovancoding/Network-AI/actions/workflows/codeql.yml/badge.svg)](https://github.com/Jovancoding/Network-AI/actions/workflows/codeql.yml)
 [![Release](https://img.shields.io/badge/release-v8.0.0-blue.svg)](https://github.com/Jovancoding/Network-AI/releases)
 [![npm](https://img.shields.io/npm/dw/network-ai.svg?label=npm%20downloads)](https://www.npmjs.com/package/network-ai)
-[![Tests](https://img.shields.io/badge/tests-5703%20passing-brightgreen.svg)](#testing)
+[![Tests](https://img.shields.io/badge/tests-5704%20passing-brightgreen.svg)](#testing)
 [![Adapters](https://img.shields.io/badge/frameworks-32%20supported-blueviolet.svg)](#adapter-system)
 [![License](https://img.shields.io/badge/license-MIT-brightgreen.svg)](LICENSE)
 [![Socket](https://socket.dev/api/badge/npm/package/network-ai)](https://socket.dev/npm/package/network-ai/overview)
@@ -773,7 +773,7 @@ npm run test:owasp                    # OWASP Agentic Top 10 evidence checks
 npm run owasp:evidence                # Regenerate docs/owasp-evidence.md
 ```
 
-**5,703 passing assertions across 54 test suites** (`npm run test:all`):
+**5,704 passing assertions across 54 test suites** (`npm run test:all`):
 
 | Suite | Assertions | Covers |
 |---|---|---|
@@ -827,7 +827,7 @@ npm run owasp:evidence                # Regenerate docs/owasp-evidence.md
 | `test-skill-scripts.ts` | 66 | ClawHub Python skill scripts run against a throwaway project: reads, writes, deletes, renames, and mkdir through a linked `data/`, `data/<env>/`, or `pending_changes/` are refused by every script, and hard-linked state files are never written; pending files never resolved or followed (real symlinks on Linux CI; junctions and non-regular entries everywhere), containment by path components |
 | `test-server-conformance.ts` | 70 | Every server in `lib/` found from source and attacked the same way: non-loopback bind without a secret, wrong credentials, oversized body (413), malformed targets and `Host` (4xx, no crash), Host/Origin checks, timeouts, connection caps, vsock relay frame and connection limits; a server missing from the table fails the suite |
 | `test-plugin-pins.ts` | 19 | Launchers and run instructions pin `network-ai@<version>`; manifest versions match `package.json`; no floating tags, no `npx` in npm scripts |
-| `test-defence.ts` | 195 | Active defence: `BlastRadiusGovernor` at every choke point, capability handles, quarantine, tool pinning + result scanning + MCP server allowlist, detection rules, SIEM sink, incident evidence bundles, off-host replication, threat-intel sweep |
+| `test-defence.ts` | 196 | Active defence: `BlastRadiusGovernor` at every choke point, capability handles, quarantine, tool pinning + result scanning + MCP server allowlist, detection rules, SIEM sink, incident evidence bundles, off-host replication, threat-intel sweep |
 | `test-adversarial.ts` | 49 | Compromised-agent attacks: manipulating other agents (impersonation, replay, re-addressing, injected messages, revoked agents), evading permissions (stolen or guessed capability handles, flooding, forged or revoked leases, bypass flags in nested arguments, MCP allowlist bypasses), modifying its own governance (guarded-path tricks, self-approval, agent-signed policy, loosening limits) |
 | `test-owasp.ts` | 33 | OWASP Agentic Top 10 evidence: every risk cites at least 3 real tests, every cited test exists in a registered suite, `docs/owasp-evidence.md` shows them all passing |
 | `test.ts` | 39 | Core orchestrator smoke tests |

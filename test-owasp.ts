@@ -51,7 +51,7 @@ for (const c of OWASP_AGENTIC_TOP10_2026) {
     if (!src) { problems.push(`${e.suite} does not exist`); continue; }
     if (!runner.includes(`'${e.suite}'`)) problems.push(`${e.suite} is not run by run-tests.ts`);
     if (![`'${e.test}'`, `"${e.test}"`, `\`${e.test}\``].some((q) => src.includes(q))) problems.push(`"${e.test}" not found in ${e.suite}`);
-    const row = `| ${e.test.replace(/\|/g, '\\|')} | \`${e.suite}\` | pass |`;
+    const row = `| ${e.test.replace(/\\/g, '\\\\').replace(/\|/g, '\\|')} | \`${e.suite}\` | pass |`;
     if (!doc.includes(row)) problems.push(`docs/owasp-evidence.md does not show "${e.test}" passing (run npm run owasp:evidence)`);
   }
   assert(problems.length === 0, `${c.id}: evidence tests exist, run, and are documented as passing`, problems.join('; '));

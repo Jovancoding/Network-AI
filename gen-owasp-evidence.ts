@@ -44,7 +44,7 @@ function commit(): string {
 }
 
 function md(s: string): string {
-  return s.replace(/\|/g, '\\|');
+  return s.replace(/\\/g, '\\\\').replace(/\|/g, '\\|');
 }
 
 function main() {

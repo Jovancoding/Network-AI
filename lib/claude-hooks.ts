@@ -164,12 +164,21 @@ export const PERMISSION_BYPASS_FLAGS: readonly RegExp[] = [
 ];
 
 /**
- * A known coding-agent CLI in command position (start of a command, after a
- * shell separator, or after a prefix such as `env`, `sudo`, `xargs`, `npx`,
- * or variable assignments).
+ * A known coding-agent CLI at the start of one command segment (optionally
+ * after a prefix such as `env`, `sudo`, `xargs`, `npx`, or variable
+ * assignments). Applied per segment by {@link launchesCodingAgent}, anchored,
+ * so matching stays linear in the input length.
  */
 const CODING_AGENT_COMMAND_RE =
-  /(?:^|[;&|(`\n]|\$\()\s*(?:(?:\w+=[^\s;&|()`]*|sudo|env|exec|nohup|time|command|xargs|npx|bunx|pnpx|-[^\s;&|()`]+)\s+)*(?:[^\s;&|()`]*[\\/])?(?:claude|codex|gemini|qwen|opencode|cursor-agent)(?:\.exe|\.cmd)?(?=\s|$|[;&|)`])/i;
+  /^\s*(?:(?:\w+=[^\s;&|()`]*|sudo|env|exec|nohup|time|command|xargs|npx|bunx|pnpx|-[^\s;&|()`]+)\s+)*(?:[^\s;&|()`]*[\\/])?(?:claude|codex|gemini|qwen|opencode|cursor-agent)(?:\.exe|\.cmd)?(?=\s|$|[)])/i;
+
+/** Shell separators that start a new command: `;`, `&`, `|`, `(`, backtick, newline. */
+const COMMAND_SEPARATOR_RE = /[;&|(`\n]/;
+
+/** Whether any command in `value` (split at shell separators) starts with a coding-agent CLI. */
+function launchesCodingAgent(value: string): boolean {
+  return value.split(COMMAND_SEPARATOR_RE).some((segment) => CODING_AGENT_COMMAND_RE.test(segment));
+}
 
 /** Shell constructs whose result cannot be known from the command text. */
 const SHELL_EXPANSION_RE = /[$`{]|<\(|\beval\b|\bxargs\b/;
@@ -187,7 +196,7 @@ function stripShellQuoting(value: string): string {
  */
 function launchesUngovernedAgent(value: string): boolean {
   if (matchesAny(PERMISSION_BYPASS_FLAGS, [value, stripShellQuoting(value)])) return true;
-  return CODING_AGENT_COMMAND_RE.test(value) && SHELL_EXPANSION_RE.test(value);
+  return launchesCodingAgent(value) && SHELL_EXPANSION_RE.test(value);
 }
 
 // ============================================================================

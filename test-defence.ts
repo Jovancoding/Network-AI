@@ -162,7 +162,7 @@ function testGovernor() {
   const breaches: BlastRadiusBreach[] = [];
   const gov = new BlastRadiusGovernor({ limits: { actionsPerMinute: 3, distinctSecrets: 1 }, perAgent: { trusted: { actionsPerMinute: 10 } }, onBreach: (b) => breaches.push(b), now: () => t });
   const a = { agentId: 'worker', kind: 'tool' as const };
-  assert(gov.check(a).allowed && gov.check(a).allowed && gov.check(a).allowed, 'actions under the velocity cap are allowed');
+  assert([gov.check(a), gov.check(a), gov.check(a)].every((r) => r.allowed), 'actions under the velocity cap are allowed');
   const v = gov.check(a);
   assert(!v.allowed && /actionsPerMinute/.test(v.reason ?? ''), 'the action over the cap is refused (enforce)');
   assert(breaches.length === 1 && breaches[0].limit === 'actionsPerMinute', 'one breach is reported');
@@ -548,7 +548,9 @@ async function testBypassFlags() {
   assert(await decision('claude -p "fix the build"') === 'allow' && await decision('grep -n $PATTERN lib/claude-hooks.ts') === 'allow', 'ordinary agent use and mentions of agent names are unaffected');
   const started = Date.now();
   await decision(';a=x '.repeat(12_000) + ';-'.repeat(2_000));
+  await decision('\n'.repeat(50_000) + '$x');
   assert(Date.now() - started < 2_000, 'the bypass check stays fast on adversarial input');
+  assert(await decision('echo $(codex ${F}lo exec x)') === 'deny' && await decision('true &&\n  /usr/bin/claude $ARGS') === 'deny', 'agents launched inside $( … ) or after a newline are still found');
   let nested: Record<string, unknown> = { v: 'x' };
   for (let i = 0; i < 40; i++) nested = { n: nested };
   assert(await decision(nested) === 'deny', 'input too deeply nested to inspect is denied');

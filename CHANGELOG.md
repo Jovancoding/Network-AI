@@ -62,6 +62,7 @@ Completes the Phase 11–15 security roadmap. Read [MIGRATION-8.0.md](MIGRATION-
 - Found by the Phase 15 security review, fixed before release:
   - The lease supervisor read lease files with a plain read, so an agent that can write its lease path could replace it with a FIFO or a symlink to `/dev/zero` and stall the supervisor (stopping every halt), or point it at a root-only file and have its contents echoed into the halt reason. Lease, runs, and heartbeat files are now opened without following symlinks and without blocking, must be regular files under a size cap, and errors never include file content. A lease check that throws halts the run instead of aborting the tick.
   - Composite attestation bound every device slot to the same nonce, so one GPU's evidence could be copied into every slot. Each slot `i` now attests to `deviceNonce(nonce, i)`, device verifiers must report a `deviceId`, identities must be distinct across slots, and a requirement can pin accepted identities per slot (`deviceIds`).
+- CodeQL findings fixed before release: the coding-agent launch check in `ClaudeHookBridge` used an unanchored regex that backtracked quadratically on inputs with many newlines (about 7 s for 50,000), letting one hook call stall the bridge; it now splits the command at shell separators and matches each segment anchored. The cgroup parent check no longer uses a backtracking trailing-slash regex, and the OWASP evidence table escapes backslashes as well as pipes.
 
 ## [7.4.2] - 2026-12-12
 

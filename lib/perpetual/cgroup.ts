@@ -59,11 +59,17 @@ export interface CgroupLeafOptions {
   sleep?: (ms: number) => Promise<void>;
 }
 
+function trimTrailingSlashes(p: string): string {
+  let end = p.length;
+  while (end > 0 && p.charCodeAt(end - 1) === 0x2f) end--;
+  return p.slice(0, end);
+}
+
 /** Validate a cgroup parent directory. */
 export function checkCgroupParent(parent: string, allowAnyRoot = false): string {
-  if (typeof parent !== 'string' || !parent.startsWith('/') || /[\0\r\n\\]/.test(parent)) throw new TypeError('cgroup parent must be an absolute POSIX path');
-  const norm = posix.normalize(parent).replace(/\/+$/, '') || '/';
-  if (norm !== parent.replace(/\/+$/, '')) throw new TypeError('cgroup parent must be normalised (no "." or ".." segments)');
+  if (typeof parent !== 'string' || !parent.startsWith('/') || parent.length > 4096 || /[\0\r\n\\]/.test(parent)) throw new TypeError('cgroup parent must be an absolute POSIX path');
+  const norm = trimTrailingSlashes(posix.normalize(parent)) || '/';
+  if (norm !== trimTrailingSlashes(parent)) throw new TypeError('cgroup parent must be normalised (no "." or ".." segments)');
   if (!allowAnyRoot && norm !== CGROUP_ROOT && !norm.startsWith(`${CGROUP_ROOT}/`)) throw new TypeError(`cgroup parent must be under ${CGROUP_ROOT}`);
   return norm;
 }
@@ -228,7 +234,7 @@ export async function haltCgroup(leaf: CgroupLeaf, options: HaltCgroupOptions = 
   }
   const deadline = Date.now() + (options.killTimeoutMs ?? 10_000);
   for (;;) {
-    let populated = true;
+    let populated: boolean;
     try { populated = leaf.populated(); } catch (err) { errors.push(`populated: ${msg(err)}`); break; }
     if (!populated) { r.ok = true; break; }
     if (Date.now() >= deadline) break;
