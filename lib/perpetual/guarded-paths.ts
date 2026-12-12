@@ -13,6 +13,7 @@
 
 import { randomBytes } from 'crypto';
 import { isAbsolute, relative, resolve, sep } from 'path';
+import { InputSanitizer } from '../../security';
 import { canonicalHash } from '../asi/canonical';
 import { ensureKey, keyIdOf, signWith, toSigner, verifyCanonical, type SigningKey } from './signing';
 import type { GuardedCheck } from './types';
@@ -151,10 +152,9 @@ export class GuardedMatcher {
   private relativePath(p: string): string | null {
     if (typeof p !== 'string' || p.length === 0 || p.includes('\0')) return null;
     const abs = isAbsolute(p) ? resolve(p) : resolve(this.root, p);
+    if (!InputSanitizer.isPathInside(this.root, abs)) return null;
     const rel = relative(this.root, abs);
-    if (rel === '') return '';
-    if (rel.startsWith('..') || isAbsolute(rel)) return null;
-    return rel.split(sep).join('/');
+    return rel === '' ? '' : rel.split(sep).join('/');
   }
 
   private fold(s: string): string {

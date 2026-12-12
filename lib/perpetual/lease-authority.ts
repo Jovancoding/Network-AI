@@ -17,6 +17,7 @@
 import { createHash, randomBytes, timingSafeEqual } from 'crypto';
 import type { IncomingMessage, ServerResponse, Server } from 'http';
 import { isLoopbackHost } from '../http-guards';
+import { bearerToken, createHardenedServer, parseJsonObject, parseRequestTarget, readRequestBody, RequestBodyTooLargeError } from '../server-guards';
 import {
   ensureKey,
   isHighRiskPolicy,
@@ -829,9 +830,9 @@ export class LeaseAuthority {
     const failures = new Map<string, number[]>();
 
     const roleOf = (req: IncomingMessage): Caller | null => {
-      const header = req.headers.authorization;
-      if (typeof header !== 'string' || !header.startsWith('Bearer ')) return null;
-      const provided = sha256(header.slice(7));
+      const token = bearerToken(req);
+      if (token === null) return null;
+      const provided = sha256(token);
       let found: Caller | null = null;
       for (const d of digests) if (timingSafeEqual(provided, d.digest) && !found) found = { role: d.role, identity: d.identity };
       return found;
@@ -851,8 +852,7 @@ export class LeaseAuthority {
     if (!isLoopbackHost(host) && opts.allowRemote !== true) {
       throw new Error('LeaseAuthority: refusing to bind a non-loopback host without allowRemote: true');
     }
-    const http = require('http') as typeof import('http');
-    const server = http.createServer(this.httpHandler(secrets));
+    const server = createHardenedServer(this.httpHandler(secrets));
     server.listen(port, host);
     return server;
   }
@@ -863,7 +863,9 @@ export class LeaseAuthority {
     roleOf: (req: IncomingMessage) => Caller | null,
     failures: Map<string, number[]>,
   ): Promise<void> {
-    const url = new URL(req.url ?? '/', 'http://authority.local');
+    const target = parseRequestTarget(req.url);
+    if (!target) return void send(res, 400, { error: 'bad request' });
+    const url = { pathname: target.path, searchParams: target.query };
     if (req.method === 'GET' && url.pathname === '/v1/public-key') {
       send(res, 200, { keyId: this.authorityKey.keyId, alg: algOf(this.publicKey), publicKeyPem: exportPublicKeyPem(this.publicKey) });
       return;
@@ -924,6 +926,7 @@ export class LeaseAuthority {
       if (req.method === 'POST' && p === '/v1/checkpoint') return void send(res, 200, { ok: true, ...this.checkpoint(body as unknown as SignedCheckpoint, role) });
       send(res, 404, { error: 'not found' });
     } catch (err) {
+      if (err instanceof RequestBodyTooLargeError) return void send(res, 413, { error: err.message });
       const message = err instanceof Error ? err.message : 'bad request';
       send(res, message.startsWith('role ') ? 403 : 400, { error: message });
     }
@@ -1226,30 +1229,8 @@ function send(res: ServerResponse, status: number, body: unknown): void {
   res.writeHead(status, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store', ...(early ? { Connection: 'close' } : {}) }).end(JSON.stringify(body));
 }
 
-function readJson(req: IncomingMessage, limit: number): Promise<Record<string, unknown>> {
-  return new Promise((resolve, reject) => {
-    let size = 0;
-    const chunks: Buffer[] = [];
-    req.on('data', (chunk: Buffer) => {
-      size += chunk.length;
-      if (size > limit) {
-        reject(new Error('request body too large'));
-        req.destroy();
-        return;
-      }
-      chunks.push(chunk);
-    });
-    req.on('end', () => {
-      try {
-        const parsed: unknown = chunks.length ? JSON.parse(Buffer.concat(chunks).toString('utf8')) : {};
-        if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) throw new Error('body must be a JSON object');
-        resolve(parsed as Record<string, unknown>);
-      } catch (err) {
-        reject(err instanceof Error ? err : new Error('invalid JSON'));
-      }
-    });
-    req.on('error', reject);
-  });
+async function readJson(req: IncomingMessage, limit: number): Promise<Record<string, unknown>> {
+  return parseJsonObject((await readRequestBody(req, limit)).toString('utf8'), { allowEmpty: true });
 }
 
 function str(body: Record<string, unknown>, key: string): string {

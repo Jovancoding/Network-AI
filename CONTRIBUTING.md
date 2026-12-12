@@ -16,7 +16,7 @@ Unsolicited PRs without a linked, approved issue will be closed.
 
 ### Code Quality
 
-- All 5,148 existing tests must pass (`npm run test:all`) — CI runs every suite on Node 20, 22, and 24 for each pull request
+- All 5,237 existing tests must pass (`npm run test:all`) — CI runs every suite on Node 20, 22, and 24 for each pull request
 - Zero TypeScript compile errors (`npm run typecheck`)
 - New features must include tests with >90% branch coverage
 - Follow existing code style and patterns
@@ -29,6 +29,8 @@ Unsolicited PRs without a linked, approved issue will be closed.
 - Input validation required on all public API entry points
 - Path traversal and injection protections where applicable
 - New network listeners bind loopback by default and fail closed without a secret
+- New HTTP servers use `lib/server-guards.ts` — `createHardenedServer`, `assertAuthenticatedBind`, `parseRequestTarget`, `readRequestBody`, `parseJsonObject`, `bearerToken` / `matchesSecret` — and get a row in `test-server-conformance.ts`, which fails for a server it does not know. Paths are contained with `InputSanitizer.isPathInside` / `sanitizePath`; secrets, tokens, and MACs are compared with `matchesSecret` or `timingSafeEqual`, never `===`. Do not write another parser for a format that already has one
+- **Security fixes search for variants.** Before a fix is merged, search the codebase for the same pattern (same API misuse, same missing check, same parser) and list in the PR what you searched and what you found; fix or file every instance. Add a test that fails on the pattern where one can be written
 - New signatures use hybrid post-quantum keys (`generateSigningKeyPair()`, `lib/pq-crypto.ts`); never add Ed25519-only signing
 - Changes to `lib/asi/`, `lib/perpetual/`, or `lib/assurance/` must keep the control invariants intact — configuration can only be tightened at runtime, the external stop works without agent cooperation, agents never modify their own limits, spending stays inside operator-signed ceilings, and verification fails closed — and must add regression tests for each invariant they touch
 
@@ -44,7 +46,7 @@ Unsolicited PRs without a linked, approved issue will be closed.
 2. Implement your change with tests
 3. Run the full test suite:
    ```bash
-   npm run test:all   # 5,148 tests across 49 suites
+   npm run test:all   # 5,237 tests across 50 suites
    npm run typecheck
    ```
 4. Open a PR referencing the approved issue
@@ -84,7 +86,7 @@ Requires Node.js 20.19 or newer (the post-quantum library is loaded with `requir
 git clone https://github.com/Jovancoding/Network-AI.git
 cd Network-AI
 npm install
-npm run test:all  # Run all 5,148 tests (49 suites)
+npm run test:all  # Run all 5,237 tests (50 suites)
 npm run test:phase4  # Phase 4 behavioral control plane tests only
 npx ts-node test-perpetual.ts         # Perpetual Runtime: leases, durable authority state, egress, CLI
 npx ts-node test-perpetual-safety.ts  # Perpetual Runtime: guarded paths, sandbox, sentries, pipeline, budget

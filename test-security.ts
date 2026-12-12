@@ -222,6 +222,17 @@ async function testInputSanitizer() {
       fail('Path traversal attack blocked');
     }
   }
+
+  log('\n  [SHIELD] Testing canonical path containment...', 'blue');
+  const base = process.cwd();
+  const sib = base + '-evil';
+  const containment: Array<[string, boolean]> = [
+    ['.', true], ['sub/file.txt', true], ['..foo', true],
+    ['../x', false], ['..', false], [sib, false], ['sub\0x', false],
+  ];
+  const wrong = containment.filter(([t, want]) => InputSanitizer.isPathInside(base, t) !== want);
+  if (wrong.length === 0) pass('isPathInside: segment-based containment (sibling prefix, .., NUL)');
+  else fail(`isPathInside wrong for: ${wrong.map(([t]) => JSON.stringify(t)).join(', ')}`);
 }
 
 // ============================================================================

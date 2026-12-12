@@ -17,10 +17,10 @@
  */
 
 import { EventEmitter } from 'events';
-import { createServer, IncomingMessage, ServerResponse, Server } from 'http';
-import { createHash, randomBytes, timingSafeEqual } from 'crypto';
+import { IncomingMessage, ServerResponse, Server } from 'http';
+import { randomBytes } from 'crypto';
 import type { ApprovalRequest, ApprovalDecision, ApprovalCallback } from './agent-runtime';
-import { isLoopbackHost } from './http-guards';
+import { assertAuthenticatedBind, bearerToken, createHardenedServer, matchesSecret, parseJsonObject, parseRequestTarget, readRequestBody, RequestBodyTooLargeError, secretDigest } from './server-guards';
 
 // ============================================================================
 // TYPES
@@ -149,7 +149,7 @@ export class ApprovalInbox extends EventEmitter {
     this.maxHistory = options.maxHistory ?? 1000;
     this.pathPrefix = (options.pathPrefix ?? '/approvals').replace(/\/$/, '');
     this.secret = typeof options.secret === 'string' && options.secret.trim() !== '' ? options.secret : null;
-    this.secretDigest = this.secret === null ? null : createHash('sha256').update(this.secret, 'utf8').digest();
+    this.secretDigest = this.secret === null ? null : secretDigest(this.secret);
     this.allowUnauthenticated = options.allowUnauthenticated === true;
     this.allowedOrigins = options.allowedOrigins && options.allowedOrigins.length > 0
       ? options.allowedOrigins
@@ -293,8 +293,13 @@ export class ApprovalInbox extends EventEmitter {
       );
     }
     return (req: IncomingMessage, res: ServerResponse) => {
-      const url = new URL(req.url ?? '/', `http://${req.headers.host ?? 'localhost'}`);
-      const path = url.pathname;
+      // Shared parser: never throws, never lets the target or Host header choose a host.
+      const target = parseRequestTarget(req.url);
+      if (!target) {
+        this.sendJson(res, 400, { error: 'Bad request' });
+        return;
+      }
+      const path = target.path;
 
       // CORS headers — only emitted when the request's Origin is on the
       // configured allowlist. No allowlist configured => no CORS header at
@@ -320,7 +325,7 @@ export class ApprovalInbox extends EventEmitter {
       }
       const subPath = path.slice(this.pathPrefix.length) || '/';
 
-      this.routeRequest(req, res, subPath, url, corsOrigin);
+      this.routeRequest(req, res, subPath, target.query, corsOrigin);
     };
   }
 
@@ -345,13 +350,8 @@ export class ApprovalInbox extends EventEmitter {
    */
   startServer(port: number, hostname = '127.0.0.1'): Server {
     const handler = this.httpHandler();
-    if (this.secret === null && !isLoopbackHost(hostname)) {
-      throw new Error(
-        `ApprovalInbox: refusing to bind ${hostname} without a secret. `
-        + 'Unauthenticated mode is loopback-only; configure options.secret to expose the inbox.'
-      );
-    }
-    const server = createServer(handler);
+    assertAuthenticatedBind('ApprovalInbox', hostname, this.secret !== null, 'Unauthenticated mode is loopback-only; configure options.secret to expose the inbox.');
+    const server = createHardenedServer(handler);
     server.listen(port, hostname);
     return server;
   }
@@ -438,14 +438,14 @@ export class ApprovalInbox extends EventEmitter {
     }
   }
 
-  private routeRequest(req: IncomingMessage, res: ServerResponse, subPath: string, url: URL, corsOrigin: string | null): void {
+  private routeRequest(req: IncomingMessage, res: ServerResponse, subPath: string, query: URLSearchParams, corsOrigin: string | null): void {
     // Every route is gated (GHSA-m4jg-6w3q-gm86). A missing secret only gets
     // here under explicit allowUnauthenticated (loopback-only).
     if (!this.checkAuth(req, res)) return;
 
     // GET / — list
     if (subPath === '/' && req.method === 'GET') {
-      const status = (url.searchParams.get('status') ?? 'pending') as ApprovalStatus | 'all';
+      const status = (query.get('status') ?? 'pending') as ApprovalStatus | 'all';
       this.sendJson(res, 200, this.list(status));
       return;
     }
@@ -474,9 +474,7 @@ export class ApprovalInbox extends EventEmitter {
         } else {
           this.sendJson(res, 200, entry);
         }
-      }).catch(() => {
-        this.sendJson(res, 400, { error: 'Invalid request body' });
-      });
+      }).catch((err: unknown) => this.bodyError(res, err));
       return;
     }
 
@@ -492,9 +490,7 @@ export class ApprovalInbox extends EventEmitter {
         } else {
           this.sendJson(res, 200, entry);
         }
-      }).catch(() => {
-        this.sendJson(res, 400, { error: 'Invalid request body' });
-      });
+      }).catch((err: unknown) => this.bodyError(res, err));
       return;
     }
 
@@ -525,13 +521,12 @@ export class ApprovalInbox extends EventEmitter {
    */
   private checkAuth(req: IncomingMessage, res: ServerResponse): boolean {
     if (this.secretDigest === null) return true; // only reachable under explicit allowUnauthenticated
-    const authHeader = req.headers['authorization'];
-    if (typeof authHeader !== 'string' || !authHeader.startsWith('Bearer ')) {
+    const token = bearerToken(req);
+    if (token === null) {
       this.sendJson(res, 401, { error: 'Authorization: Bearer <token> required' });
       return false;
     }
-    const provided = createHash('sha256').update(authHeader.slice(7), 'utf8').digest();
-    if (!timingSafeEqual(provided, this.secretDigest)) {
+    if (!matchesSecret(token, this.secretDigest)) {
       this.sendJson(res, 403, { error: 'Forbidden' });
       return false;
     }
@@ -547,37 +542,17 @@ export class ApprovalInbox extends EventEmitter {
     res.end(body);
   }
 
-  private readBody(req: IncomingMessage): Promise<Record<string, unknown>> {
-    return new Promise((resolve, reject) => {
-      const chunks: Buffer[] = [];
-      let size = 0;
-      const maxSize = 16_384; // 16KB max
+  private async readBody(req: IncomingMessage): Promise<Record<string, unknown>> {
+    return parseJsonObject((await readRequestBody(req, 16_384)).toString('utf8'), { allowEmpty: true });
+  }
 
-      req.on('data', (chunk: Buffer) => {
-        size += chunk.length;
-        if (size > maxSize) {
-          req.destroy();
-          reject(new Error('Request body too large'));
-          return;
-        }
-        chunks.push(chunk);
-      });
-
-      req.on('end', () => {
-        try {
-          const raw = Buffer.concat(chunks).toString('utf-8');
-          const parsed: unknown = raw.length > 0 ? JSON.parse(raw) : {};
-          if (typeof parsed !== 'object' || parsed === null || Array.isArray(parsed)) {
-            reject(new Error('Body must be a JSON object'));
-          } else {
-            resolve(parsed as Record<string, unknown>);
-          }
-        } catch {
-          reject(new Error('Invalid JSON'));
-        }
-      });
-
-      req.on('error', reject);
-    });
+  /** 413 for an oversized body (closing the connection), 400 for anything else. */
+  private bodyError(res: ServerResponse, err: unknown): void {
+    if (res.headersSent) return;
+    if (err instanceof RequestBodyTooLargeError) {
+      res.writeHead(413, { 'Content-Type': 'application/json', Connection: 'close' }).end(JSON.stringify({ error: err.message }));
+      return;
+    }
+    this.sendJson(res, 400, { error: 'Invalid request body' });
   }
 }

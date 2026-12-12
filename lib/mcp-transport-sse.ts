@@ -44,7 +44,7 @@ import type { MCPToolDefinition, BlackboardToolResult } from './mcp-blackboard-t
 import type { ProofGate } from './asi/proof-gate';
 import type { FormalProof } from './asi/types';
 import { PACKAGE_VERSION } from './package-version';
-import { bearerToken, matchesSecret, secretDigest } from './server-guards';
+import { bearerToken, createHardenedServer, matchesSecret, parseJsonObject, parseRequestTarget, readRequestBody, RequestBodyTooLargeError, secretDigest } from './server-guards';
 
 // Lazy-loaded network modules — deferred so that importing this file does not
 // pull in node:http / node:https unless the SSE transport is actually used.
@@ -323,7 +323,7 @@ export class McpSseServer {
         'For stdio mode (Claude Desktop / Cursor / Glama) use --stdio instead.'
       ));
     }
-    this._server = requireHttp().createServer((req, res) => this._handleRequest(req, res));
+    this._server = createHardenedServer((req, res) => this._handleRequest(req, res));
     // Warn when binding to a non-loopback address — defence-in-depth notice
     if (!this._isLoopbackBind()) {
       process.stderr.write(
@@ -395,17 +395,14 @@ export class McpSseServer {
   // --------------------------------------------------------------------------
 
   private _handleRequest(req: http.IncomingMessage, res: http.ServerResponse): void {
-    const base = `http://${req.headers.host ?? `localhost:${this._opts.port}`}`;
-    let parsed: URL;
-    try {
-      parsed = new URL(req.url ?? '/', base);
-    } catch {
+    const parsed = parseRequestTarget(req.url);
+    if (!parsed) {
       res.writeHead(400);
       res.end('Bad request');
       return;
     }
 
-    const path = parsed.pathname;
+    const path = parsed.path;
 
     // CORS — reflect localhost origins only on a loopback bind; on any other
     // bind a localhost Origin no longer implies same-host (GHSA-4pvg-m42h-c3x2).
@@ -468,24 +465,10 @@ export class McpSseServer {
   }
 
   private _handlePost(req: http.IncomingMessage, res: http.ServerResponse): void {
-    let body = '';
-    const MAX_BODY = 4 * 1024 * 1024; // 4 MB
-    let bodySize = 0;
-
-    req.on('data', (chunk: Buffer) => {
-      bodySize += chunk.length;
-      if (bodySize > MAX_BODY) {
-        res.writeHead(413, { 'Content-Type': 'application/json' });
-        res.end(JSON.stringify({ error: 'Request body too large' }));
-        req.destroy();
-        return;
-      }
-      body += chunk.toString();
-    });
-
-    req.on('end', async () => {
+    // Shared size-capped reader and JSON-object parser (lib/server-guards.ts).
+    void readRequestBody(req, 4 * 1024 * 1024).then(async (raw) => {
       try {
-        const rpc = JSON.parse(body) as McpJsonRpcRequest;
+        const rpc = parseJsonObject(raw.toString('utf8')) as unknown as McpJsonRpcRequest;
         const response = await this._bridge.handleRPC(rpc);
         res.writeHead(200, { 'Content-Type': 'application/json' });
         res.end(JSON.stringify(response));
@@ -503,6 +486,11 @@ export class McpSseServer {
           error: { code: McpErrorCode.ParseError, message: `Parse error: ${errMsg}` },
         }));
       }
+    }, (err: unknown) => {
+      if (res.headersSent) return;
+      const tooLarge = err instanceof RequestBodyTooLargeError;
+      res.writeHead(tooLarge ? 413 : 400, { 'Content-Type': 'application/json', ...(tooLarge ? { Connection: 'close' } : {}) });
+      res.end(JSON.stringify({ error: tooLarge ? 'Request body too large' : 'Bad request' }));
     });
 
     req.on('error', () => {

@@ -54,6 +54,7 @@ import type { AsiEvent } from './lib/asi/types';
 import { ControlPlane } from './lib/control-plane';
 import { WorkTreeDashboard } from './lib/work-tree-dashboard';
 import { WorkTree } from './lib/work-tree';
+import { SharedBlackboard } from './lib/shared-blackboard';
 
 // ---------------------------------------------------------------------------
 // Harness
@@ -655,7 +656,9 @@ async function testGhsaQvf5A2AFailsClosed() {
   try {
     assert(await send() === 401, 'no Authorization header → 401');
     assert(await send(`Bearer ${secret}x`) === 401, 'longer wrong token → 401 (length-independent compare)');
-    assert(await send(`bearer ${secret}`) === 401, 'wrong scheme casing → 401');
+    assert(await send(`bearer ${secret.slice(0, -1)}x`) === 401, 'a wrong token is refused whatever the scheme casing');
+    assert(await send(`Basic ${secret}`) === 401, 'a non-bearer scheme is refused');
+    assert(await send(`bearer ${secret}`) === 200, 'the scheme name is case-insensitive (RFC 9110 §11.1), the token is not');
     assert(await send(`Bearer ${secret}`) === 200, 'correct token → 200');
   } finally {
     await new Promise<void>((res) => server.close(() => res()));
@@ -734,7 +737,7 @@ async function testSwarmTransportAuth() {
     assert((await post({ ...sent, meta: { ...sent.meta, signature: undefined } })).error?.code === -32003, 'unsigned request rejected');
     const { sourceNode: _drop, ...noSource } = sent.meta;
     assert((await post({ ...sent, meta: noSource })).error?.code === -32002, 'omitting sourceNode is rejected at authentication');
-    assert((await post(null)).error?.code === -32003, 'non-object body rejected before any envelope branch');
+    assert((await post(null)).error?.code === -32700, 'non-object body rejected at parsing, before any envelope branch');
 
     let foreignCode: unknown;
     try { await new SwarmTransportClient({ url, sharedSecret: secret, nodeId: 'node-b' }).call('run', {}); } catch (e) { foreignCode = (e as Record<string, unknown>).code; }
@@ -1248,7 +1251,13 @@ function testGhsaMv6jConstantTimeMcpSecret() {
     assert(s._isAuthorized(req(`Bearer ${secret}`)) && s._isAuthorized(req(`bearer ${secret}`)), `${label}: the right secret is accepted`);
     assert(!s._isAuthorized(req(`Bearer ${secret.slice(0, -1)}x`)) && !s._isAuthorized(req(`Bearer ${secret}x`)) && !s._isAuthorized(req()) && !s._isAuthorized(req('Basic abc')), `${label}: wrong, longer, missing, and non-bearer credentials are refused`);
   }
-  // Variant guard: no server in lib/ compares a secret with === / == any more.
+  // Variant guard: nothing in lib/ compares a secret, token, password, API key,
+  // or credential with === / == (7.4.2 widened this after it missed
+  // SharedBlackboard's `token === registeredToken`). Type, null, and length
+  // checks are allowed.
+  const SECRETISH = /(?:\b[\w.]*(?:secret|token|password|passwd|apikey|api_key|credential)\w*\s*[!=]==?(?!=)\s*[\w.'"`]|[!=]==?\s*[\w.]*(?:secret|token|password|passwd|apikey|api_key|credential)\w*\b)/i;
+  const NOT_A_SECRET = /typeof|undefined|\bnull\b|''|""|\.length|\.size|\btokens?(Used|Count|Budget|Estimate|Limit)|max\w*Tokens|total\w*Tokens|tokenCount|Tokens\b|\bkind\b|\btype\b|\.startsWith|=== 'Bearer|\bmode\b/i;
+  assert(SECRETISH.test('return token === registeredToken;') && !NOT_A_SECRET.test('return token === registeredToken;'), 'secret-comparison scan catches the SharedBlackboard variant');
   const offenders: string[] = [];
   const walk = (dir: string) => {
     for (const e of fs.readdirSync(dir, { withFileTypes: true })) {
@@ -1256,13 +1265,24 @@ function testGhsaMv6jConstantTimeMcpSecret() {
       if (e.isDirectory()) walk(p);
       else if (e.name.endsWith('.ts')) {
         fs.readFileSync(p, 'utf8').split('\n').forEach((line, i) => {
-          if (/[!=]==?\s*(this\.)?_?(opts\.|_opts\.|config\.)?(secret|sharedSecret)\b(?![\s.]*(length|trim))/.test(line) && !/typeof|undefined|null|''/.test(line)) offenders.push(`${path.relative(__dirname, p)}:${i + 1}`);
+          if (/^\s*\*/.test(line)) return;
+          const code = line.replace(/\/\/.*$/, '');
+          if (SECRETISH.test(code) && !NOT_A_SECRET.test(code)) offenders.push(`${path.relative(__dirname, p)}:${i + 1}`);
         });
       }
     }
   };
   walk(path.join(__dirname, 'lib'));
-  assert(offenders.length === 0, 'no secret is compared with === or == anywhere in lib/', offenders.join(', '));
+  assert(offenders.length === 0, 'no secret, token, or credential is compared with === or == anywhere in lib/', offenders.join(', '));
+
+  const bb = new SharedBlackboard(fs.mkdtempSync(path.join(os.tmpdir(), 'nai-sbb-')));
+  const agentToken = randomBytes(16).toString('hex');
+  bb.registerAgent('agent-a', agentToken, ['*']);
+  let wrongRefused = false;
+  try { bb.write('k', 1, 'agent-a', undefined, agentToken.slice(0, -1) + 'x'); } catch { wrongRefused = true; }
+  let rightAccepted = true;
+  try { bb.write('k', 2, 'agent-a', undefined, agentToken); } catch { rightAccepted = false; }
+  assert(wrongRefused && rightAccepted, 'SharedBlackboard: agent tokens are checked by digest (right accepted, wrong refused)');
 }
 
 async function testMalformedTargetsDoNotCrashDashboards() {

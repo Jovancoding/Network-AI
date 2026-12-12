@@ -7,6 +7,25 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Security
+- **`ApprovalInbox` no longer crashes on a malformed request** — it parsed the request with `new URL(req.url, 'http://' + Host)`, which throws on targets such as `//%5B` or an invalid `Host` header; the exception escaped the handler and ended the process, before any authentication. Malformed targets now get 400. Found by variant analysis of the 7.4.1 dashboard fix.
+- **One hardened boundary for every server.** All HTTP servers in `lib/` (dashboards, MCP SSE and Streamable HTTP, A2A, approval inbox, swarm transport, lease authority, egress proxy) are now built by `createHardenedServer`: 10 s to send headers, 30 s per request, 5 s keep-alive idle, at most 256 connections, and only the first 100 headers parsed, so slow or idle clients can no longer hold connections open. Request bodies go through one bounded reader (413 with `Connection: close`, checked against `Content-Length` before reading) and one JSON parser (objects only, at most 64 levels, no `__proto__` key at any depth); request targets through one parser (400, never a crash); unauthenticated non-loopback binds are refused in one place.
+- **Constant-time agent tokens** — `SharedBlackboard` compared agent tokens with `===`; it now stores SHA-256 digests and compares with `timingSafeEqual`. Audit-log MAC verification is constant-time too. The source scan that guards against this now covers tokens, passwords, API keys, and credentials, not only variables named `secret`.
+- **Durable blackboard commits.** The WAL record, the new blackboard file, and its directory are flushed to disk (`fsync`) before a commit returns, so an acknowledged commit survives power loss, and every blackboard write is now an atomic replace (the sweep path wrote in place). `durability: 'none'`, `NETWORK_AI_FSYNC=0`, or `NETWORK_AI_MINIMAL=1` turn flushing off.
+- **Network filesystems are detected.** The blackboard's exclusive-create lock does not give mutual exclusion across hosts on NFS or SMB; `LockedBlackboard` now warns when its directory is on one (UNC paths on Windows, `statfs` type on Linux), and `networkFilesystem: 'refuse'` makes it throw. `detectNetworkFilesystem()` is exported.
+- **Variant analysis is recorded and required** — `THREAT_MODEL.md` §7 lists each pattern searched after the 7.4.1 advisories; `CONTRIBUTING.md` and the PR template require security fixes to list the variants searched.
+
+### Fixed
+- MCP SSE and Streamable HTTP transports corrupted multi-byte UTF-8 characters split across network chunks.
+- The `Bearer` scheme is matched case-insensitively (RFC 9110) by every server.
+- A JSON-RPC body that is valid JSON but not an object gets a parse error (-32700) from the swarm transport.
+
+### Added
+- `InputSanitizer.isPathInside(base, target)` — the one segment-based path-containment check, now used by `EnvironmentManager`, `LeaseGuard`, `GuardedPaths`, and `TripwireSet`.
+- `test-server-conformance.ts` (`npm run test:conformance`) — finds every server in `lib/` from source and runs the same attacks against each: open bind, wrong credentials, oversized body, malformed targets and `Host`, Host/Origin checks for browser-facing servers, timeouts, connection caps. A new server without a row fails the suite.
+- Fuzz campaigns for `WsFrameReader` (arbitrary bytes and valid frames split anywhere), `parseRequestTarget`, `parseJsonObject`, and `isPathInside`.
+- `LockedBlackboardOptions.durability` and `networkFilesystem`.
+
 ## [7.4.1] - 2026-12-11
 
 Reported 2026-12-09, fixed and released 2026-12-11 (2 days, inside the 30-day target). The 48-hour acknowledgement target was missed for these reports.

@@ -16,6 +16,7 @@
 import { randomBytes, randomInt } from 'crypto';
 import * as fs from 'fs';
 import * as path from 'path';
+import { InputSanitizer } from '../../security';
 import type { SentryDetector, SentryObservation } from './sentry';
 
 /** Shapes decoy credentials can imitate. */
@@ -125,8 +126,7 @@ export class TripwireSet {
     const written: string[] = [];
     for (const [rel, file] of this.files) {
       const target = path.resolve(root, rel);
-      const back = path.relative(root, target);
-      if (back.startsWith('..') || path.isAbsolute(back)) throw new Error(`TripwireSet: ${rel} escapes ${root}`);
+      if (!InputSanitizer.isPathInside(root, target)) throw new Error(`TripwireSet: ${rel} escapes ${root}`);
       fs.mkdirSync(path.dirname(target), { recursive: true });
       fs.writeFileSync(target, file.content, { flag: 'wx', mode: 0o600 });
       written.push(target);

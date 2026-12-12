@@ -13,14 +13,14 @@
  * @version 1.0.0
  */
 
-import { createServer, IncomingMessage, ServerResponse } from 'http';
+import { IncomingMessage, ServerResponse } from 'http';
 import { EventEmitter } from 'events';
 import { readFileSync } from 'fs';
 import { join } from 'path';
 import type { Socket } from 'net';
 import type { WorkTree, WorkNode, WorkTreeStats, WorkTreeSnapshot } from './work-tree';
 import { isAllowedHostHeader, isAllowedOriginHeader, type HostGuardConfig } from './http-guards';
-import { DashboardAuth, parseRequestTarget, WsFrameReader, WsMessageRate, WsProtocolError, encodeWsClose, encodeWsFrame, websocketAcceptKey } from './server-guards';
+import { createHardenedServer, DashboardAuth, parseRequestTarget, WsFrameReader, WsMessageRate, WsProtocolError, encodeWsClose, encodeWsFrame, websocketAcceptKey } from './server-guards';
 
 // ============================================================================
 // TYPES
@@ -129,7 +129,7 @@ export class WorkTreeDashboard extends EventEmitter {
   private readonly host: string;
   private readonly allowedHosts: string[];
   private readonly allowedOrigins: string[];
-  private server: ReturnType<typeof createServer> | null = null;
+  private server: ReturnType<typeof createHardenedServer> | null = null;
   private clients: Map<string, WSClient> = new Map();
   private pingInterval: ReturnType<typeof setInterval> | null = null;
   private eventHandlers: Array<{ event: string; handler: (...args: unknown[]) => void }> = [];
@@ -160,7 +160,7 @@ export class WorkTreeDashboard extends EventEmitter {
   async start(): Promise<void> {
     this.auth.assertBindAllowed(this.host);
     return new Promise((resolve, reject) => {
-      const server = createServer((req, res) => this.handleHTTP(req, res));
+      const server = createHardenedServer((req, res) => this.handleHTTP(req, res));
 
       server.on('upgrade', (req, socket) => {
         this.handleUpgrade(req, socket as Socket);

@@ -194,14 +194,22 @@ or hijack another agent's goal.
 in constant time). Empty secret is a hard startup error. All calls are logged. The
 dashboards (`ControlPlane`, `DashboardServer`, `WorkTreeDashboard`) refuse a non-loopback
 bind without a secret and then require a bearer token or a `/login` session; their
-WebSocket frames are size-bounded (`lib/server-guards.ts`).
+WebSocket frames are size-bounded (`lib/server-guards.ts`). Every HTTP server in `lib/`
+is built on the same guards — header, request, and idle timeouts, a connection cap,
+bounded bodies (413), one JSON parser (objects only, depth-limited, no `__proto__`), one
+request-target parser (malformed targets get 400, never a crash), and loopback-only
+unauthenticated binds — and `test-server-conformance.ts` runs the same attacks against
+each one.
 
 **Boundary 2 — Agent → Blackboard**: Mediated by `AuthGuardian`; weighted scoring gate.
 Agents cannot write directly to `data/`; they must go through `LockedBlackboard`.
 
 **Boundary 3 — Filesystem**: `data/` directory. The operator owns permissions on this
-directory. Network-AI applies path traversal protections (resolved-path boundary checks)
-but does not manage OS-level permissions.
+directory. Network-AI applies path traversal protections (one segment-based check,
+`InputSanitizer.isPathInside`) but does not manage OS-level permissions. Blackboard
+commits are flushed to disk (WAL, then file, then directory) before they are
+acknowledged. The lock file is not reliable on network filesystems; `LockedBlackboard`
+warns (or, with `networkFilesystem: 'refuse'`, refuses) when its directory is on NFS or SMB.
 
 **Boundary 4 — Python scripts**: Scripts in `scripts/` run as a child process or
 standalone. They validate `NETWORK_AI_ENV` routing and apply HMAC signing to grant
@@ -272,6 +280,27 @@ operators must address them at the infrastructure layer:
 | Lower-only budget ceilings, approved sources only | `lib/perpetual/budget-balancer.ts` | Adversary 3.6 |
 | Per-agent signed, replay-protected inter-agent messages, encrypted by default with forward-secret prekeys; signed agent directory | `lib/agent-channel.ts`, `lib/swarm-transport.ts` | Adversary 3.2, 3.9 |
 | Durable signed lease-authority state (restart cannot undo a stop) | `lib/perpetual/authority-state.ts` | Adversary 3.6 |
+| Shared hardened HTTP servers, bounded bodies, canonical parsers; conformance test over every server | `lib/server-guards.ts`, `test-server-conformance.ts` | Adversary 3.1 |
+| Durable blackboard commits (fsync) and network-filesystem lock detection | `lib/locked-blackboard.ts` | Adversary 3.5, crash consistency |
+
+---
+
+## 7. Variant Analysis
+
+Every fixed vulnerability is treated as a pattern: we search the whole codebase for the
+same mistake and add a test that fails if it comes back. Searches after the 7.4.1
+advisories (GHSA-wxq3-qcg9-f8w2, GHSA-vcpg-f7j9-7hrc, GHSA-mv6j-6w7m-f6w2):
+
+| Pattern | Searched | Found and fixed | Guard |
+|---------|----------|-----------------|-------|
+| Server reachable off loopback without authentication | All 11 HTTP/socket servers in `lib/` | None beyond the dashboards fixed in 7.4.1 | `test-server-conformance.ts` (open bind refused, wrong credentials refused) |
+| Unbounded input (body, frame, headers, slow clients) | Every request, socket, and frame reader | Servers without header/request timeouts or a connection cap; MCP transports split multi-byte characters across chunks | Shared `createHardenedServer` / `readRequestBody`; conformance test |
+| Crash on a malformed request target (`new URL(req.url)`) | Every `new URL` on request input | `ApprovalInbox` crashed before authentication on `GET //%5B` or a bad `Host` (released in 7.4.1) | `parseRequestTarget`; conformance and fuzz tests |
+| Secret compared with `===` | Every comparison of a secret, token, password, API key, MAC, or credential | `SharedBlackboard` agent tokens; audit-log MAC verification (offline) | Widened source scan in `test-phase20.ts` |
+| Duplicate parsers that can disagree | Bearer headers, JSON bodies, path containment, command lines | Per-server JSON body readers, bearer-header parsers, and four path-containment checks merged into one each | Fuzz campaigns in `test-perpetual-fuzz.ts` |
+| Acknowledged write not on disk | Blackboard WAL and file writes | WAL and blackboard were not flushed; one write path was not atomic | `durability: 'fsync'` default; `test-phase11.ts` |
+
+Contributors list the variants they searched in each security PR (`CONTRIBUTING.md`).
 
 ---
 

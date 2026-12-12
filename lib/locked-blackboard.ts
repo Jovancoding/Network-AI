@@ -27,7 +27,9 @@ import {
   openSync,
   closeSync,
   writeSync,
-  readdirSync
+  readdirSync,
+  fsyncSync,
+  statfsSync
 } from 'fs';
 import { join, dirname, resolve } from 'path';
 import { randomUUID, createHash } from 'crypto';
@@ -82,6 +84,20 @@ export interface LockedBlackboardOptions {
    */
   disableWal?: boolean;
   /**
+   * `'fsync'` (default): the WAL record and the new blackboard file are
+   * flushed to stable storage (file, then its directory) before a commit
+   * returns, so an acknowledged commit survives power loss. `'none'` leaves
+   * flushing to the OS: faster, but the last commits can be lost on a crash.
+   * `NETWORK_AI_MINIMAL=1` or `NETWORK_AI_FSYNC=0` select `'none'`.
+   */
+  durability?: 'fsync' | 'none';
+  /**
+   * What to do when the data directory is on a network filesystem (NFS,
+   * SMB/CIFS, AFS, Coda), where the exclusive-create lock file is not
+   * reliable across hosts: `'warn'` (default) logs once, `'refuse'` throws.
+   */
+  networkFilesystem?: 'warn' | 'refuse';
+  /**
    * ASI strict mode: changes proposed by agents at or below
    * `config.requireReceiptAtOrBelow` commit only with a signed receipt from a
    * designated auditor. Inert unless strict mode is on.
@@ -104,6 +120,49 @@ export interface LockedBlackboardOptions {
    * plans rely on cannot be a free-text claim.
    */
   identity?: AgentAuthenticator;
+}
+
+/** Linux `statfs` magic numbers of filesystems where `O_EXCL` lock files are not reliable across hosts. */
+const NETWORK_FS_MAGIC: ReadonlyMap<number, string> = new Map([
+  [0x6969, 'nfs'],
+  [0x517b, 'smb'],
+  [0xfe534d42, 'smb2'],
+  [0xff534d42, 'cifs'],
+  [0x5346414f, 'afs'],
+  [0x73757245, 'coda'],
+]);
+
+/**
+ * Name of the network filesystem holding `path` (`'nfs'`, `'smb'`, ...), or
+ * `null` when it is local or cannot be told. Detects UNC paths on Windows and
+ * `statfs` filesystem types on Linux; mapped Windows drives and macOS mounts
+ * are not detected.
+ */
+export function detectNetworkFilesystem(path: string): string | null {
+  const abs = resolve(path);
+  if (process.platform === 'win32') {
+    return /^\\\\\?\\UNC\\/i.test(abs) || /^\\\\(?![?.]\\)/.test(abs) ? 'smb' : null;
+  }
+  if (process.platform !== 'linux') return null;
+  try {
+    return NETWORK_FS_MAGIC.get(Number(statfsSync(abs).type) >>> 0) ?? null;
+  } catch {
+    return null;
+  }
+}
+
+/** Flush a directory entry change (create/rename) to disk. Windows has no directory fsync; NTFS journals metadata. */
+function fsyncDirectory(dir: string): void {
+  if (process.platform === 'win32') return;
+  let fd: number | undefined;
+  try {
+    fd = openSync(dir, 'r');
+    fsyncSync(fd);
+  } catch {
+    // Some filesystems refuse fsync on a directory; the file itself was flushed.
+  } finally {
+    if (fd !== undefined) closeSync(fd);
+  }
 }
 
 /** Verifies an agent credential and returns the authenticated agent id, or `null`. */
@@ -488,6 +547,9 @@ export class LockedBlackboard {
   private walOpCounter = 0;
   private sweepTimer: ReturnType<typeof setInterval> | null = null;
   private disableWal = false;
+  private durable = true;
+  private networkFilesystem: 'warn' | 'refuse' = 'warn';
+  private walDirSynced = false;
   private asi: (LockedBlackboardAsiOptions & { config: AsiStrictConfig }) | undefined;
   private lease: LeaseCheck | undefined;
   private guarded: GuardedCheck | undefined;
@@ -504,12 +566,14 @@ export class LockedBlackboard {
     //   new LockedBlackboard(path, options)
     let env: string | undefined;
     let asi: LockedBlackboardAsiOptions | undefined;
-    if (auditLoggerOrOptions && typeof auditLoggerOrOptions === 'object' && ('conflictResolution' in auditLoggerOrOptions || 'throttleMs' in auditLoggerOrOptions || 'env' in auditLoggerOrOptions || 'disableWal' in auditLoggerOrOptions || 'asi' in auditLoggerOrOptions || 'lease' in auditLoggerOrOptions || 'guarded' in auditLoggerOrOptions || 'assurance' in auditLoggerOrOptions || 'identity' in auditLoggerOrOptions)) {
+    if (auditLoggerOrOptions && typeof auditLoggerOrOptions === 'object' && ('conflictResolution' in auditLoggerOrOptions || 'throttleMs' in auditLoggerOrOptions || 'env' in auditLoggerOrOptions || 'disableWal' in auditLoggerOrOptions || 'asi' in auditLoggerOrOptions || 'lease' in auditLoggerOrOptions || 'guarded' in auditLoggerOrOptions || 'assurance' in auditLoggerOrOptions || 'identity' in auditLoggerOrOptions || 'durability' in auditLoggerOrOptions || 'networkFilesystem' in auditLoggerOrOptions)) {
       const opts = auditLoggerOrOptions as LockedBlackboardOptions;
       this.conflictResolution = opts.conflictResolution ?? 'first-commit-wins';
       this.throttleMs = opts.throttleMs ?? 0;
       env = opts.env;
       this.disableWal = opts.disableWal ?? false;
+      this.durable = (opts.durability ?? 'fsync') === 'fsync';
+      this.networkFilesystem = opts.networkFilesystem ?? 'warn';
       asi = opts.asi;
       this.lease = opts.lease;
       this.guarded = opts.guarded;
@@ -521,6 +585,8 @@ export class LockedBlackboard {
       this.throttleMs = options?.throttleMs ?? 0;
       env = options?.env;
       this.disableWal = options?.disableWal ?? false;
+      this.durable = (options?.durability ?? 'fsync') === 'fsync';
+      this.networkFilesystem = options?.networkFilesystem ?? 'warn';
       asi = options?.asi;
       this.lease = options?.lease;
       this.guarded = options?.guarded;
@@ -543,6 +609,11 @@ export class LockedBlackboard {
     // Respect NETWORK_AI_MINIMAL env var for CI/test fast startup
     if (process.env['NETWORK_AI_MINIMAL'] === '1') {
       this.disableWal = true;
+      this.durable = false;
+    }
+    if (process.env['NETWORK_AI_FSYNC'] === '0') this.durable = false;
+    if (this.networkFilesystem !== 'warn' && this.networkFilesystem !== 'refuse') {
+      throw new TypeError("LockedBlackboard: networkFilesystem must be 'warn' or 'refuse'");
     }
 
     // Fall back to NETWORK_AI_ENV environment variable when env not supplied
@@ -579,6 +650,12 @@ export class LockedBlackboard {
     }
     if (!existsSync(this.pendingDir)) {
       mkdirSync(this.pendingDir, { recursive: true, mode: 0o700 });
+    }
+    const networkFs = detectNetworkFilesystem(dirname(this.lockPath));
+    if (networkFs) {
+      const msg = `LockedBlackboard: ${dirname(this.lockPath)} is on a network filesystem (${networkFs}); the lock file does not give mutual exclusion across hosts`;
+      if (this.networkFilesystem === 'refuse') throw new Error(`${msg}. Use a local directory or a shared backend (e.g. Redis).`);
+      log.warn(`${msg}. Run a single writer host or use a shared backend.`);
     }
 
     // Initialize blackboard file if needed
@@ -617,10 +694,25 @@ Content Hash: ${this.computeHash('')}
 ## Execution History
 <!-- Chronological log of completed tasks -->
 `;
-    // Atomic write: tmp + rename prevents partial writes on initial creation.
+    this.replaceBlackboardFile(content);
+  }
+
+  /**
+   * Replace the blackboard file atomically: temp file, flushed when durable,
+   * renamed over the old file, then the directory flushed so the rename itself
+   * survives a crash. A crash at any point leaves the old or the new file whole.
+   */
+  private replaceBlackboardFile(content: string): void {
     const tmpPath = `${this.blackboardPath}.tmp`;
-    writeFileSync(tmpPath, content, { encoding: 'utf-8', mode: 0o600 });
+    const fd = openSync(tmpPath, 'w', 0o600);
+    try {
+      writeFileSync(fd, content, 'utf-8');
+      if (this.durable) fsyncSync(fd);
+    } finally {
+      closeSync(fd);
+    }
     renameSync(tmpPath, this.blackboardPath);
+    if (this.durable) fsyncDirectory(dirname(this.blackboardPath));
   }
 
   private computeHash(content: string): string {
@@ -741,7 +833,7 @@ ${cacheContent}
 ## Execution History
 <!-- Chronological log of completed tasks -->
 `;
-      writeFileSync(this.blackboardPath, content, { encoding: 'utf-8', mode: 0o600 });
+      this.replaceBlackboardFile(content);
     } finally {
       this.lock.release();
     }
@@ -1349,12 +1441,9 @@ ${cacheContent}
 ## Execution History
 <!-- Chronological log of completed tasks -->
 `;
-    // Write to a temp file then rename atomically to prevent a crash mid-write
-    // from leaving a truncated/corrupt blackboard (which would lose committed data
-    // if the WAL was already compacted).
-    const tmpPath = `${this.blackboardPath}.tmp`;
-    writeFileSync(tmpPath, content, { encoding: 'utf-8', mode: 0o600 });
-    renameSync(tmpPath, this.blackboardPath);
+    // Atomic replace so a crash mid-write cannot leave a truncated blackboard
+    // (which would lose committed data if the WAL was already compacted).
+    this.replaceBlackboardFile(content);
   }
 
   // ==========================================================================
@@ -1639,14 +1728,25 @@ ${cacheContent}
   // ==========================================================================
 
   /**
-   * Append a WAL record for crash recovery.
+   * Append a WAL record for crash recovery, flushed to stable storage before
+   * returning when durable (the commit is acknowledged only after this).
    * Failures are logged but never propagate — WAL writes must not block ops.
    * @internal
    */
   private appendToWAL(record: Omit<WALRecord, 'ts'>): void {
     try {
       const line = JSON.stringify({ ...record, ts: new Date().toISOString() } as WALRecord) + '\n';
-      appendFileSync(this.walPath, line, { encoding: 'utf-8', mode: 0o600 });
+      const fd = openSync(this.walPath, 'a', 0o600);
+      try {
+        writeFileSync(fd, line, 'utf-8');
+        if (this.durable) fsyncSync(fd);
+      } finally {
+        closeSync(fd);
+      }
+      if (this.durable && !this.walDirSynced) {
+        fsyncDirectory(dirname(this.walPath));
+        this.walDirSynced = true;
+      }
     } catch (err) {
       log.warn('WAL append failed', { error: err instanceof Error ? err.message : String(err) });
     }
@@ -1654,6 +1754,7 @@ ${cacheContent}
 
   /**
    * Append a checkpoint record — signals that the matching op reached disk.
+   * Not flushed: losing it only makes replay re-apply an already-persisted op.
    * @internal
    */
   private checkpointWAL(opId: string): void {

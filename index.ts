@@ -1223,7 +1223,7 @@ export type { OpenClawSkill, SkillContext, SkillResult } from './lib/orchestrato
 // Phase 3: Priority & Preemption types
 export type { ConflictResolutionStrategy, AgentPriority, LockedBlackboardOptions, LockedBlackboardAsiOptions, BlackboardEntryMetadata, AssuranceCommitCheck, AssuranceReviewer } from './lib/locked-blackboard';
 // LockedBlackboard WAL / sweep public API
-export { LockedBlackboard, AssuranceRequiredError } from './lib/locked-blackboard';
+export { LockedBlackboard, AssuranceRequiredError, detectNetworkFilesystem } from './lib/locked-blackboard';
 
 // Phase 5 Part 2: Pluggable Backend API
 export { FileBackend, MemoryBackend } from './lib/blackboard-backend';

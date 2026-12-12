@@ -23,10 +23,10 @@
  * @version 1.0.0
  */
 
-import { createServer, IncomingMessage, ServerResponse, Server } from 'http';
+import { IncomingMessage, ServerResponse, Server } from 'http';
 import { EventEmitter } from 'events';
 import { randomBytes, createHmac, timingSafeEqual } from 'crypto';
-import { isLoopbackHost } from './http-guards';
+import { assertAuthenticatedBind, createHardenedServer, parseJsonObject, readRequestBody, RequestBodyTooLargeError } from './server-guards';
 import { AgentMessageError, type AgentChannel, type SignedAgentMessage, type SignedAgentPrekey } from './agent-channel';
 
 /** Outer method name of a channel-mode request (the real method is inside the signed message). */
@@ -224,14 +224,9 @@ export class SwarmTransportServer extends EventEmitter {
    */
   async start(): Promise<void> {
     if (this.server) return;
-    if (!this.config.sharedSecret && !this.channel && !isLoopbackHost(this.config.hostname)) {
-      throw new Error(
-        `SwarmTransportServer: refusing to bind ${this.config.hostname} without a sharedSecret or channel. `
-        + 'Unauthenticated mode is loopback-only.'
-      );
-    }
+    assertAuthenticatedBind('SwarmTransportServer', this.config.hostname, Boolean(this.config.sharedSecret) || Boolean(this.channel), 'Configure a sharedSecret or channel; unauthenticated mode is loopback-only.');
 
-    this.server = createServer((req, res) => this.handleRequest(req, res));
+    this.server = createHardenedServer((req, res) => { void this.handleRequest(req, res); });
     await new Promise<void>((resolve) => {
       this.server!.listen(this.config.port, this.config.hostname, () => {
         this.emit('listening', { port: this.config.port, hostname: this.config.hostname });
@@ -285,8 +280,17 @@ export class SwarmTransportServer extends EventEmitter {
     }
 
     try {
-      const body = await this.readBody(req);
-      const envelope = JSON.parse(body) as TransportEnvelope;
+      let raw: Buffer;
+      try {
+        raw = await readRequestBody(req, this.config.maxBodyBytes);
+      } catch (err) {
+        if (err instanceof RequestBodyTooLargeError) {
+          if (!res.headersSent) res.writeHead(413, { 'Content-Type': 'application/json', Connection: 'close' }).end(JSON.stringify({ jsonrpc: '2.0', id: '', error: { code: -32600, message: err.message } }));
+          return;
+        }
+        throw err;
+      }
+      const envelope = parseJsonObject(raw.toString('utf8')) as unknown as TransportEnvelope;
 
       // Authenticate before any request-controlled branch, so no field of an
       // unauthenticated request can decide whether verification runs.
@@ -414,25 +418,6 @@ export class SwarmTransportServer extends EventEmitter {
       }
     }
     this.sendResponse(res, { jsonrpc: '2.0', id, message, ...(prekey ? { prekey } : {}) });
-  }
-
-  private readBody(req: IncomingMessage): Promise<string> {
-    return new Promise((resolve, reject) => {
-      const chunks: Buffer[] = [];
-      let size = 0;
-
-      req.on('data', (chunk: Buffer) => {
-        size += chunk.length;
-        if (size > this.config.maxBodyBytes) {
-          req.destroy();
-          reject(new Error('Request body too large'));
-          return;
-        }
-        chunks.push(chunk);
-      });
-      req.on('end', () => resolve(Buffer.concat(chunks).toString('utf-8')));
-      req.on('error', reject);
-    });
   }
 
   private sendResponse(res: ServerResponse, response: TransportResponse): void {

@@ -4,6 +4,11 @@
  * One implementation of each boundary check, so a fix reaches every server
  * that uses it (the 2026 advisories all hit a copy that a fix had missed):
  *
+ * - **Servers** — {@link createHardenedServer} (slow-client timeouts,
+ *   connection cap), {@link assertAuthenticatedBind} (no unauthenticated
+ *   non-loopback bind), {@link readRequestBody} (size-capped body),
+ *   {@link parseJsonObject} (the one JSON-body parser),
+ *   {@link parseRequestTarget} (the one request-target parser).
  * - **Secrets** — {@link secretDigest} / {@link matchesSecret} compare
  *   SHA-256 digests with `timingSafeEqual` (GHSA-mv6j-6w7m-f6w2).
  * - **WebSocket frames** — {@link WsFrameReader} bounds every frame and the
@@ -21,8 +26,153 @@
  */
 
 import { createHash, randomBytes, timingSafeEqual } from 'crypto';
-import type { IncomingMessage, ServerResponse } from 'http';
+import { createServer, type IncomingMessage, type RequestListener, type Server, type ServerResponse } from 'http';
 import { isLoopbackHost } from './http-guards';
+
+// ── HTTP servers ─────────────────────────────────────────────────────────────
+
+/** Limits for {@link createHardenedServer}. */
+export interface HardenedServerOptions {
+  /** Time allowed to receive the request headers (default 10 s) */
+  headersTimeoutMs?: number;
+  /** Time allowed to receive a whole request, headers and body (default 30 s) */
+  requestTimeoutMs?: number;
+  /** Idle time before a keep-alive connection is closed (default 5 s) */
+  keepAliveTimeoutMs?: number;
+  /** Most simultaneous connections, including upgraded WebSockets (default 256) */
+  maxConnections?: number;
+  /** Largest request header block in bytes (default: Node's 16 KiB) */
+  maxHeaderSize?: number;
+}
+
+/** Defaults applied by {@link createHardenedServer}. */
+export const HARDENED_SERVER_DEFAULTS = Object.freeze({
+  headersTimeoutMs: 10_000,
+  requestTimeoutMs: 30_000,
+  keepAliveTimeoutMs: 5_000,
+  maxConnections: 256,
+  maxHeadersCount: 100,
+});
+
+/**
+ * Create an HTTP server with slow-client timeouts and a connection cap.
+ * Every Network-AI HTTP server is created here, so a slow or idle client
+ * cannot hold connections open (Node's defaults allow 60 s for headers and
+ * 5 min for a request) and one peer cannot exhaust connections.
+ */
+export function createHardenedServer(handler: RequestListener, opts: HardenedServerOptions = {}): Server {
+  const headersTimeout = opts.headersTimeoutMs ?? HARDENED_SERVER_DEFAULTS.headersTimeoutMs;
+  const requestTimeout = opts.requestTimeoutMs ?? HARDENED_SERVER_DEFAULTS.requestTimeoutMs;
+  if (!Number.isInteger(headersTimeout) || headersTimeout < 1_000 || !Number.isInteger(requestTimeout) || requestTimeout < headersTimeout || requestTimeout > 10 * 60_000) {
+    throw new TypeError('createHardenedServer: need 1 s <= headersTimeoutMs <= requestTimeoutMs <= 10 min');
+  }
+  const server = createServer({
+    headersTimeout,
+    requestTimeout,
+    keepAliveTimeout: opts.keepAliveTimeoutMs ?? HARDENED_SERVER_DEFAULTS.keepAliveTimeoutMs,
+    // Node only checks the timeouts above on this interval (default 30 s).
+    connectionsCheckingInterval: 1_000,
+    ...(opts.maxHeaderSize !== undefined ? { maxHeaderSize: opts.maxHeaderSize } : {}),
+  }, handler);
+  server.maxConnections = opts.maxConnections ?? HARDENED_SERVER_DEFAULTS.maxConnections;
+  server.maxHeadersCount = HARDENED_SERVER_DEFAULTS.maxHeadersCount;
+  return server;
+}
+
+/**
+ * Refuse to serve an unauthenticated server on anything but loopback.
+ * @throws Error naming the server and how to fix it.
+ */
+export function assertAuthenticatedBind(serverName: string, host: string, authenticated: boolean, fix: string): void {
+  if (!authenticated && !isLoopbackHost(host)) {
+    throw new Error(`${serverName}: refusing to bind ${host} without authentication. ${fix}`);
+  }
+}
+
+/** A request body was larger than allowed; answer 413 (with `Connection: close`). */
+export class RequestBodyTooLargeError extends Error {
+  readonly status = 413;
+  constructor(readonly limit: number) {
+    super(`request body exceeds ${limit} bytes`);
+    this.name = 'RequestBodyTooLargeError';
+  }
+}
+
+/**
+ * Read a request body of at most `maxBytes`. A declared or actual size above
+ * the limit rejects with {@link RequestBodyTooLargeError}; the rest of the
+ * body is discarded (not buffered) and the server's request timeout bounds
+ * how long a client can keep sending.
+ */
+export function readRequestBody(req: IncomingMessage, maxBytes: number): Promise<Buffer> {
+  if (!Number.isInteger(maxBytes) || maxBytes < 0 || maxBytes > 64 * 1024 * 1024) throw new TypeError('readRequestBody: maxBytes must be 0–64 MiB');
+  return new Promise((resolve, reject) => {
+    const declared = Number(req.headers['content-length']);
+    if (Number.isFinite(declared) && declared > maxBytes) {
+      req.resume();
+      reject(new RequestBodyTooLargeError(maxBytes));
+      return;
+    }
+    const chunks: Buffer[] = [];
+    let size = 0;
+    let tooLarge = false;
+    req.on('data', (chunk: Buffer) => {
+      if (tooLarge) return;
+      size += chunk.length;
+      if (size > maxBytes) {
+        tooLarge = true;
+        chunks.length = 0;
+        reject(new RequestBodyTooLargeError(maxBytes));
+        return;
+      }
+      chunks.push(chunk);
+    });
+    req.on('end', () => { if (!tooLarge) resolve(Buffer.concat(chunks)); });
+    req.on('error', (err) => { if (!tooLarge) reject(err); });
+  });
+}
+
+/** A JSON body was not valid for this endpoint. */
+export class InvalidJsonBodyError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = 'InvalidJsonBodyError';
+  }
+}
+
+/**
+ * The one parser for JSON request bodies: must be a JSON object, nested at
+ * most `maxDepth` levels (default 64), with no `__proto__` key anywhere (code
+ * that copies the value could otherwise change an object's prototype).
+ * An empty body is `{}` when `allowEmpty` is set.
+ * @throws InvalidJsonBodyError
+ */
+export function parseJsonObject(text: string, opts: { maxDepth?: number; allowEmpty?: boolean } = {}): Record<string, unknown> {
+  if (text.length === 0 && opts.allowEmpty) return {};
+  let value: unknown;
+  try {
+    value = JSON.parse(text);
+  } catch {
+    throw new InvalidJsonBodyError('body is not valid JSON');
+  }
+  if (value === null || typeof value !== 'object' || Array.isArray(value)) throw new InvalidJsonBodyError('body must be a JSON object');
+  const maxDepth = opts.maxDepth ?? 64;
+  const stack: [unknown, number][] = [[value, 1]];
+  while (stack.length > 0) {
+    const [node, depth] = stack.pop() as [unknown, number];
+    if (node === null || typeof node !== 'object') continue;
+    if (depth > maxDepth) throw new InvalidJsonBodyError(`body is nested more than ${maxDepth} levels`);
+    if (Array.isArray(node)) {
+      for (const v of node) stack.push([v, depth + 1]);
+      continue;
+    }
+    for (const key of Object.keys(node)) {
+      if (key === '__proto__') throw new InvalidJsonBodyError('body contains a __proto__ key');
+      stack.push([(node as Record<string, unknown>)[key], depth + 1]);
+    }
+  }
+  return value as Record<string, unknown>;
+}
 
 // ── Secrets ──────────────────────────────────────────────────────────────────
 
@@ -49,15 +199,17 @@ export function bearerToken(req: IncomingMessage): string | null {
  * Split a request target into path and query without `new URL` (which throws
  * on targets like `//%5B` and would let the target choose a host). Returns
  * `null` for anything but an origin-form target (`/path?query`, one leading
- * slash, at most 8 KiB) — answer 400.
+ * slash, at most 8 KiB) — answer 400. `search` is the raw query including
+ * `?` (or `''`), for forwarding unchanged.
  */
-export function parseRequestTarget(target: string | undefined): { path: string; query: URLSearchParams } | null {
+export function parseRequestTarget(target: string | undefined): { path: string; query: URLSearchParams; search: string } | null {
   const raw = target ?? '/';
   if (raw.length > 8192 || raw[0] !== '/' || raw[1] === '/') return null;
   const q = raw.indexOf('?');
   const path = q < 0 ? raw : raw.slice(0, q);
   const hash = path.indexOf('#');
-  return { path: hash < 0 ? path : path.slice(0, hash), query: new URLSearchParams(q < 0 ? '' : raw.slice(q + 1)) };
+  const search = q < 0 ? '' : raw.slice(q);
+  return { path: hash < 0 ? path : path.slice(0, hash), query: new URLSearchParams(search), search };
 }
 
 // ── WebSocket frames (RFC 6455, server side) ─────────────────────────────────
@@ -364,32 +516,21 @@ export class DashboardAuth {
   /** Check a submitted sign-in form (rate-limited, 4 KiB body cap) and start a session on the right secret. */
   private acceptSignInForm(req: IncomingMessage, res: ServerResponse): void {
     if (this.tooManyFailures()) {
-      res.writeHead(429, { ...SECURITY_HEADERS, 'Content-Type': 'text/plain', 'Retry-After': '60' }).end('Too many failed sign-in attempts; try again in a minute.');
+      res.writeHead(429, { ...SECURITY_HEADERS, 'Content-Type': 'text/plain', 'Retry-After': '60', Connection: 'close' }).end('Too many failed sign-in attempts; try again in a minute.');
       req.resume();
       return;
     }
-    const chunks: Buffer[] = [];
-    let size = 0;
-    let aborted = false;
-    req.on('data', (c: Buffer) => {
-      size += c.length;
-      if (size > 4096) {
-        aborted = true;
-        res.writeHead(413, { ...SECURITY_HEADERS, Connection: 'close' }).end();
-        req.destroy();
-        return;
-      }
-      chunks.push(c);
-    });
-    req.on('end', () => {
-      if (aborted) return;
-      const secret = new URLSearchParams(Buffer.concat(chunks).toString('utf8')).get('secret');
+    readRequestBody(req, 4096).then((body) => {
+      const secret = new URLSearchParams(body.toString('utf8')).get('secret');
       if (matchesSecret(secret, this.digest)) {
         this.startSession(res);
         return;
       }
       this.failedLogins.push(this.now());
       this.signInPage(res, 401, 'Wrong secret.');
+    }, (err: unknown) => {
+      if (res.headersSent) return;
+      res.writeHead(err instanceof RequestBodyTooLargeError ? 413 : 400, { ...SECURITY_HEADERS, Connection: 'close' }).end();
     });
   }
 

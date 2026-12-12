@@ -59,6 +59,7 @@ const SUITES = [
   'test-assurance.ts',
   'test-skill-scripts.ts',
   'test-plugin-pins.ts',
+  'test-server-conformance.ts',
 ];
 
 const WIDTH = 60;

@@ -41,8 +41,9 @@
  * @version 1.0.0
  */
 
-import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'http';
-import { createHash, randomUUID, timingSafeEqual } from 'crypto';
+import { type IncomingMessage, type Server, type ServerResponse } from 'http';
+import { randomUUID } from 'crypto';
+import { assertAuthenticatedBind, bearerToken, createHardenedServer, matchesSecret, parseJsonObject, parseRequestTarget, readRequestBody, RequestBodyTooLargeError, secretDigest } from './server-guards';
 
 // ============================================================================
 // TYPES
@@ -121,13 +122,6 @@ interface A2AJsonRpcRequest {
 // A2A SERVER
 // ============================================================================
 
-const LOOPBACK_HOSTS = new Set(['127.0.0.1', 'localhost', '::1', '[::1]']);
-
-// Fixed-length digests let timingSafeEqual compare tokens of any length.
-function digest(value: string): Buffer {
-  return createHash('sha256').update(value, 'utf8').digest();
-}
-
 /**
  * Minimal, dependency-free A2A protocol server: Agent Card discovery plus
  * `tasks/send`, `tasks/get`, and `tasks/cancel` over JSON-RPC 2.0.
@@ -152,7 +146,7 @@ export class A2AServer {
         + 'allowUnauthenticated: true for loopback-only local development.'
       );
     }
-    this.secretDigest = hasSecret ? digest(options.secret as string) : null;
+    this.secretDigest = hasSecret ? secretDigest(options.secret as string) : null;
     this.options = {
       ...options,
       secret: hasSecret ? options.secret : undefined,
@@ -205,13 +199,8 @@ export class A2AServer {
    * @throws Error if the server has no secret and `hostname` is not loopback.
    */
   startServer(port: number, hostname = '127.0.0.1'): Server {
-    if (!this.secretDigest && !LOOPBACK_HOSTS.has(hostname.toLowerCase())) {
-      throw new Error(
-        `A2AServer: refusing to bind ${hostname} without a secret. `
-        + 'Unauthenticated mode is loopback-only; configure options.secret to expose the server.'
-      );
-    }
-    const server = createServer(this.httpHandler());
+    assertAuthenticatedBind('A2AServer', hostname, this.secretDigest !== null, 'Unauthenticated mode is loopback-only; configure options.secret to expose the server.');
+    const server = createHardenedServer(this.httpHandler());
     server.listen(port, hostname);
     return server;
   }
@@ -221,7 +210,12 @@ export class A2AServer {
   // --------------------------------------------------------------------------
 
   private async route(req: IncomingMessage, res: ServerResponse): Promise<void> {
-    const url = (req.url ?? '/').split('?')[0];
+    const target = parseRequestTarget(req.url);
+    if (!target) {
+      this.json(res, 400, { error: 'bad request' });
+      return;
+    }
+    const url = target.path;
 
     // Agent Card — public discovery document
     if (req.method === 'GET' && url === '/.well-known/agent.json') {
@@ -233,26 +227,20 @@ export class A2AServer {
       // Auth gate: always enforced when a secret exists; the constructor only
       // permits a missing secret under explicit allowUnauthenticated.
       if (this.secretDigest) {
-        const header = req.headers['authorization'];
-        const token = typeof header === 'string' && header.startsWith('Bearer ') ? header.slice(7) : null;
-        if (token === null || !timingSafeEqual(digest(token), this.secretDigest)) {
+        if (!matchesSecret(bearerToken(req), this.secretDigest)) {
           this.json(res, 401, { error: 'unauthorized' });
           return;
         }
       }
 
-      let body: string;
-      try {
-        body = await this.readBody(req);
-      } catch (err) {
-        this.json(res, 413, { error: err instanceof Error ? err.message : 'body too large' });
-        return;
-      }
-
       let rpc: A2AJsonRpcRequest;
       try {
-        rpc = JSON.parse(body) as A2AJsonRpcRequest;
-      } catch {
+        rpc = parseJsonObject((await readRequestBody(req, this.options.maxBodyBytes)).toString('utf8')) as unknown as A2AJsonRpcRequest;
+      } catch (err) {
+        if (err instanceof RequestBodyTooLargeError) {
+          if (!res.headersSent) res.writeHead(413, { 'Content-Type': 'application/json', Connection: 'close' }).end(JSON.stringify({ error: err.message }));
+          return;
+        }
         this.rpcError(res, null, -32700, 'Parse error');
         return;
       }
@@ -389,24 +377,6 @@ export class A2AServer {
       const oldest = this.tasks.keys().next().value;
       if (oldest !== undefined) this.tasks.delete(oldest);
     }
-  }
-
-  private readBody(req: IncomingMessage): Promise<string> {
-    return new Promise((resolve, reject) => {
-      let size = 0;
-      const chunks: Buffer[] = [];
-      req.on('data', (chunk: Buffer) => {
-        size += chunk.length;
-        if (size > this.options.maxBodyBytes) {
-          reject(new Error(`request body exceeds ${this.options.maxBodyBytes} bytes`));
-          req.destroy();
-          return;
-        }
-        chunks.push(chunk);
-      });
-      req.on('end', () => resolve(Buffer.concat(chunks).toString('utf8')));
-      req.on('error', reject);
-    });
   }
 
   private json(res: ServerResponse, status: number, payload: unknown): void {

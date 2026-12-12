@@ -23,6 +23,7 @@ Brief description of what this PR does.
 - [ ] I updated **CHANGELOG.md** under `[Unreleased]`
 - [ ] No new **runtime dependencies** added
 - [ ] No **hardcoded secrets** or credentials
+- [ ] Security fix: I searched for **variants** of the same pattern and listed them below (see [CONTRIBUTING.md](../CONTRIBUTING.md#security))
 - [ ] I have read [CONTRIBUTING.md](../CONTRIBUTING.md)
 
 ## Testing
@@ -33,6 +34,10 @@ Describe the tests you added or how you verified this change:
 # Commands used to test
 npm test
 ```
+
+## Variants Searched (security fixes)
+
+What pattern did you search for, where, and what did you find?
 
 ## Screenshots / Output
 

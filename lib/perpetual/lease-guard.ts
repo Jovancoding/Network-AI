@@ -12,7 +12,8 @@
  */
 
 import { performance } from 'perf_hooks';
-import { resolve as resolvePath, relative, isAbsolute, sep } from 'path';
+import { resolve as resolvePath, isAbsolute } from 'path';
+import { InputSanitizer } from '../../security';
 import { LeaseError, verifyLease, verifyLeaseQuorum } from './signing';
 import { quorumActive } from './core';
 import type { AttestationEvidence, Heartbeat, LeaseAction, LeaseCheck, LeaseClaims, LeaseCosignature, LeaseDecision, SignedLease } from './types';
@@ -306,11 +307,7 @@ export class LeaseGuard implements LeaseCheck {
   private pathAllowed(target: string, prefixes: readonly string[]): boolean {
     if (typeof target !== 'string' || target.includes('\0')) return false;
     const abs = isAbsolute(target) ? resolvePath(target) : resolvePath(this.root, target);
-    return prefixes.some((prefix) => {
-      const base = resolvePath(this.root, prefix);
-      const rel = relative(base, abs);
-      return rel === '' || (!rel.startsWith('..') && !isAbsolute(rel) && !rel.split(sep).includes('..'));
-    });
+    return prefixes.some((prefix) => InputSanitizer.isPathInside(resolvePath(this.root, prefix), abs));
   }
 
   private lose(reason: string): void {

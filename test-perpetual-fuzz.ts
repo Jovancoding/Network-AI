@@ -52,6 +52,8 @@ import {
   verifySignedPolicy,
 } from './lib/perpetual';
 import type { RenewalPolicy, SignedLease } from './lib/perpetual';
+import { InvalidJsonBodyError, WsFrameReader, WsProtocolError, parseJsonObject, parseRequestTarget } from './lib/server-guards';
+import { InputSanitizer } from './security';
 
 // ---------------------------------------------------------------------------
 // Harness
@@ -595,6 +597,97 @@ async function fuzzPhase5Doors(): Promise<void> {
 }
 
 // ---------------------------------------------------------------------------
+// Shared boundary parsers (server-guards, path containment)
+// ---------------------------------------------------------------------------
+
+/** A masked client-to-server WebSocket frame. */
+function clientFrame(payload: Buffer, opcode: number, mask: Buffer): Buffer {
+  const len = payload.length;
+  const head = len < 126 ? Buffer.from([0x80 | opcode, 0x80 | len])
+    : len < 65536 ? Buffer.from([0x80 | opcode, 0x80 | 126, len >> 8, len & 0xff])
+    : Buffer.concat([Buffer.from([0x80 | opcode, 0x80 | 127, 0, 0, 0, 0]), Buffer.from([len >>> 24, (len >> 16) & 0xff, (len >> 8) & 0xff, len & 0xff])]);
+  const body = Buffer.alloc(len);
+  for (let i = 0; i < len; i++) body[i] = payload[i] ^ mask[i & 3];
+  return Buffer.concat([head, mask, body]);
+}
+
+function hasProtoKey(v: unknown): boolean {
+  if (v === null || typeof v !== 'object') return false;
+  if (Array.isArray(v)) return v.some(hasProtoKey);
+  return Object.keys(v).some((k) => k === '__proto__' || hasProtoKey((v as Record<string, unknown>)[k]));
+}
+
+function fuzzBoundaryParsers(): void {
+  section('Boundary parsers: one parser per format, bounded, never crash');
+  const MAX = 4096;
+
+  campaign('WsFrameReader on arbitrary bytes', (fz) => {
+    const reader = new WsFrameReader({ maxFrameBytes: MAX });
+    const data = fz.bytes();
+    try {
+      for (let at = 0; at < data.length;) {
+        const step = 1 + fz.int(64);
+        for (const f of reader.push(data.subarray(at, at + step))) if (f.payload.length > MAX) return 'oversized frame returned';
+        at += step;
+      }
+    } catch (err) {
+      if (!(err instanceof WsProtocolError)) return `non-protocol error ${String(err)}`;
+    }
+    const buffered = (reader as unknown as { buf: Buffer }).buf.length;
+    return buffered <= MAX + 14 ? null : `buffered ${buffered} bytes past the frame limit`;
+  });
+
+  campaign('WsFrameReader reassembles valid frames split anywhere', (fz) => {
+    const payloads = Array.from({ length: 1 + fz.int(4) }, () => fz.bytes().subarray(0, fz.int(MAX)));
+    const wire = Buffer.concat(payloads.map((pl) => clientFrame(pl, 0x02, Buffer.from([fz.int(256), fz.int(256), fz.int(256), fz.int(256)]))));
+    const reader = new WsFrameReader({ maxFrameBytes: MAX });
+    const got: Buffer[] = [];
+    for (let at = 0; at < wire.length;) {
+      const step = 1 + fz.int(300);
+      for (const f of reader.push(wire.subarray(at, at + step))) got.push(f.payload);
+      at += step;
+    }
+    return got.length === payloads.length && got.every((g, i) => g.equals(payloads[i])) ? null : 'frames lost or altered by chunking';
+  });
+
+  const targets = ['/', '/a/b', '/x?y=1&z=%ZZ', '//%5B', '//evil.example/x', 'http://h/x', '*', '/%00', '/a#frag?x', '/?__proto__=1', '/..%2f..%2fetc'];
+  campaign('parseRequestTarget', (fz) => {
+    const target = fz.chance(0.5) ? fz.pick(targets) + fz.str() : fz.str() + fz.pick(targets);
+    const r = parseRequestTarget(target);
+    if (r === null) return null;
+    if (r.path[0] !== '/' || r.path[1] === '/' || r.path.includes('?') || r.path.includes('#')) return `bad path ${JSON.stringify(r.path).slice(0, 80)}`;
+    return r.query instanceof URLSearchParams ? null : 'query is not URLSearchParams';
+  });
+
+  const body = { jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: 'x', arguments: { a: [1, { b: 'c' }] } } };
+  campaign('parseJsonObject', (fz) => {
+    let text: string;
+    const mode = fz.int(4);
+    if (mode === 0) text = fz.bytes().toString('utf8');
+    else if (mode === 1) text = '['.repeat(fz.int(200)) + '{"a":'.repeat(fz.int(200)) + '1' + '}'.repeat(fz.int(200));
+    else text = JSON.stringify(fz.mutateMany(body)) ?? '';
+    let v: Record<string, unknown>;
+    try {
+      v = parseJsonObject(text, { maxDepth: 32 });
+    } catch (err) {
+      return err instanceof InvalidJsonBodyError ? null : `non-InvalidJsonBodyError ${String(err)}`;
+    }
+    if (v === null || typeof v !== 'object' || Array.isArray(v)) return 'non-object accepted';
+    if (Object.getPrototypeOf(v) !== Object.prototype || hasProtoKey(v)) return '__proto__ key accepted';
+    return null;
+  });
+
+  const root = path.join(os.tmpdir(), 'nai-fuzz-root');
+  campaign('isPathInside agrees with sanitizePath', (fz) => {
+    const p = fz.chance(0.3) ? path.join(root, fz.str(), fz.str()) : [fz.str(), fz.str(), fz.str()].join(fz.pick(['/', '\\', path.sep]));
+    const inside = InputSanitizer.isPathInside(root, p);
+    let sanitized = true;
+    try { InputSanitizer.sanitizePath(p, root); } catch { sanitized = false; }
+    return inside === sanitized ? null : `isPathInside=${inside} but sanitizePath ${sanitized ? 'accepted' : 'refused'} ${JSON.stringify(p).slice(0, 80)}`;
+  });
+}
+
+// ---------------------------------------------------------------------------
 // Runner
 // ---------------------------------------------------------------------------
 
@@ -603,6 +696,7 @@ async function main(): Promise<void> {
   const heap0 = process.memoryUsage().heapUsed;
   fuzzSigned();
   fuzzInputs();
+  fuzzBoundaryParsers();
   await fuzzAuthorityHttp();
   await fuzzProxyHttp();
   await fuzzPhase5Doors();

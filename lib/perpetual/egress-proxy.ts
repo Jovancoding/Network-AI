@@ -25,6 +25,7 @@ import type { IncomingMessage, ServerResponse, Server } from 'http';
 import * as https from 'https';
 import * as zlib from 'zlib';
 import { isLoopbackHost } from '../http-guards';
+import { createHardenedServer, parseJsonObject, parseRequestTarget, readRequestBody, RequestBodyTooLargeError } from '../server-guards';
 import { verifyLeaseWith } from './lease-guard';
 import { PQ_TLS_GROUP, postQuantumTlsSupported } from './pq-tls';
 import type { SignedLease } from './types';
@@ -164,14 +165,15 @@ export class EgressProxy {
     if (!isLoopbackHost(host) && opts.allowRemote !== true) {
       throw new Error('EgressProxy: refusing to bind a non-loopback host without allowRemote: true');
     }
-    const http = require('http') as typeof import('http');
     // Hybrid post-quantum leases (≈10 KB each, +9 KB per co-signature) exceed Node's 16 KB default header limit.
-    const server = http.createServer({ maxHeaderSize: LEASE_HEADER_MAX_BYTES }, this.httpHandler());
+    const server = createHardenedServer(this.httpHandler(), { maxHeaderSize: LEASE_HEADER_MAX_BYTES });
     server.listen(port, host);
     return server;
   }
 
   private async handle(req: IncomingMessage, res: ServerResponse): Promise<void> {
+    // Origin-form only (shared parser); the WHATWG URL below then resolves dot segments on purpose.
+    if (!parseRequestTarget(req.url)) return this.deny(res, 400, 'bad request', {});
     const url = new URL(req.url ?? '/', 'http://proxy.local');
     const [, routeName = '', ...rest] = url.pathname.split('/');
     const early = this.tripwireIn([req.url ?? '', headerText(req)]);
@@ -432,8 +434,8 @@ function leaseContext(header: string | string[] | undefined): { leaseId?: string
 function decodeLease(header: string | string[] | undefined): SignedLease | null {
   if (typeof header !== 'string' || header.length > LEASE_HEADER_MAX_BYTES) return null;
   try {
-    const parsed: unknown = JSON.parse(Buffer.from(header, 'base64url').toString('utf8'));
-    return parsed && typeof parsed === 'object' && 'claims' in parsed ? (parsed as SignedLease) : null;
+    const parsed = parseJsonObject(Buffer.from(header, 'base64url').toString('utf8'), { maxDepth: 16 });
+    return 'claims' in parsed ? (parsed as unknown as SignedLease) : null;
   } catch {
     return null;
   }
@@ -470,20 +472,10 @@ function isTextual(contentType: string | undefined): boolean {
   return /^(text\/|application\/(json|xml|x-www-form-urlencoded|.*\+json|.*\+xml|javascript))/i.test(contentType);
 }
 
+/** Request body, or `null` when it is larger than `limit` (the caller refuses it). */
 function readBody(req: IncomingMessage, limit: number): Promise<Buffer | null> {
-  return new Promise((resolve, reject) => {
-    let size = 0;
-    const chunks: Buffer[] = [];
-    let tooLarge = false;
-    req.on('data', (chunk: Buffer) => {
-      size += chunk.length;
-      if (size > limit) {
-        tooLarge = true;
-        return;
-      }
-      chunks.push(chunk);
-    });
-    req.on('end', () => resolve(tooLarge ? null : Buffer.concat(chunks)));
-    req.on('error', reject);
+  return readRequestBody(req, limit).catch((err: unknown) => {
+    if (err instanceof RequestBodyTooLargeError) return null;
+    throw err;
   });
 }

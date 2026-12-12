@@ -31,14 +31,7 @@ import type { McpToolProvider } from './mcp-transport-sse';
 import { McpCombinedBridge } from './mcp-transport-sse';
 import { isLoopbackHost } from './http-guards';
 import { PACKAGE_VERSION } from './package-version';
-import { bearerToken, matchesSecret, secretDigest } from './server-guards';
-
-// Lazy-load http to avoid pulling in node:http unless this transport is used
-let _http: typeof import('node:http') | undefined;
-function requireHttp(): typeof import('node:http') {
-  if (!_http) _http = require('node:http') as typeof import('node:http');
-  return _http;
-}
+import { bearerToken, createHardenedServer, matchesSecret, parseJsonObject, parseRequestTarget, readRequestBody, RequestBodyTooLargeError, secretDigest } from './server-guards';
 
 // ============================================================================
 // RESOURCE PROVIDER INTERFACE
@@ -229,7 +222,7 @@ export class McpStreamableServer {
       );
     }
 
-    this._server = requireHttp().createServer((req, res) => this._handleRequest(req, res));
+    this._server = createHardenedServer((req, res) => this._handleRequest(req, res));
     return new Promise(resolve => {
       this._server.listen(this._opts.port, this._opts.host, () => resolve());
     });
@@ -280,10 +273,8 @@ export class McpStreamableServer {
   // --------------------------------------------------------------------------
 
   private _handleRequest(req: http.IncomingMessage, res: http.ServerResponse): void {
-    const base = `http://${req.headers.host ?? `localhost:${this._opts.port}`}`;
-    let parsed: URL;
-    try { parsed = new URL(req.url ?? '/', base); }
-    catch {
+    const parsed = parseRequestTarget(req.url);
+    if (!parsed) {
       res.writeHead(400); res.end('Bad request'); return;
     }
 
@@ -299,7 +290,7 @@ export class McpStreamableServer {
 
     if (req.method === 'OPTIONS') { res.writeHead(204); res.end(); return; }
 
-    const path = parsed.pathname;
+    const path = parsed.path;
 
     if (req.method === 'POST' && (path === '/mcp' || path === '/')) {
       if (!this._isAuthorized(req)) { this._unauthorized(res); return; }
@@ -325,24 +316,10 @@ export class McpStreamableServer {
     const acceptsSse =
       (req.headers['accept'] ?? '').includes('text/event-stream');
 
-    let body = '';
-    const MAX_BODY = 4 * 1024 * 1024;
-    let bodySize = 0;
-
-    req.on('data', (chunk: Buffer) => {
-      bodySize += chunk.length;
-      if (bodySize > MAX_BODY) {
-        res.writeHead(413, { 'Content-Type': 'application/json' });
-        res.end(JSON.stringify({ error: 'Request body too large' }));
-        req.destroy();
-        return;
-      }
-      body += chunk.toString();
-    });
-
-    req.on('end', async () => {
+    // Shared size-capped reader and JSON-object parser (lib/server-guards.ts).
+    void readRequestBody(req, 4 * 1024 * 1024).then(async (raw) => {
       try {
-        const rpc = JSON.parse(body) as McpJsonRpcRequest;
+        const rpc = parseJsonObject(raw.toString('utf8')) as unknown as McpJsonRpcRequest;
 
         if (acceptsSse) {
           // Streamable HTTP: respond with SSE stream so the server can push
@@ -373,6 +350,11 @@ export class McpStreamableServer {
         }
         res.end(JSON.stringify(errResp));
       }
+    }, (err: unknown) => {
+      if (res.headersSent) return;
+      const tooLarge = err instanceof RequestBodyTooLargeError;
+      res.writeHead(tooLarge ? 413 : 400, { 'Content-Type': 'application/json', ...(tooLarge ? { Connection: 'close' } : {}) });
+      res.end(JSON.stringify({ error: tooLarge ? 'Request body too large' : 'Bad request' }));
     });
 
     req.on('error', () => {

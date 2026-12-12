@@ -32,6 +32,7 @@ import {
   constants,
 } from 'fs';
 import { join, resolve, dirname } from 'path';
+import { InputSanitizer } from '../security';
 import { randomUUID } from 'crypto';
 
 // ============================================================================
@@ -202,7 +203,7 @@ export class EnvironmentManager {
     const envPath = join(this.baseDir, env);
     // Normalise and guard against traversal
     const safe = resolve(envPath);
-    if (!safe.startsWith(this.baseDir + require('path').sep) && safe !== this.baseDir) {
+    if (!InputSanitizer.isPathInside(this.baseDir, safe)) {
       throw new Error(`Environment name '${env}' would escape the base directory`);
     }
     return safe;

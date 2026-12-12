@@ -4,7 +4,7 @@
  * Run with: npx ts-node test-phase11.ts
  */
 
-import { LockedBlackboard, FileLock } from './lib/locked-blackboard';
+import { LockedBlackboard, FileLock, detectNetworkFilesystem } from './lib/locked-blackboard';
 import { CircuitBreaker } from './lib/circuit-breaker';
 import type { CircuitBreakerConfig } from './lib/circuit-breaker';
 import {
@@ -202,6 +202,21 @@ async function testWAL() {
     const okEntry = bb4.read('ok-key');
     assert(okEntry !== null && okEntry.value === 42, 'WAL replays valid entry before corrupt tail');
 
+    // 8. Durable (default) and non-durable commits both persist atomically
+    const durableDir = join(dir, 'durable');
+    new LockedBlackboard(durableDir).write('d-key', 'd-val', 'agent');
+    new LockedBlackboard(durableDir, { durability: 'none' }).write('n-key', 'n-val', 'agent');
+    const reread = new LockedBlackboard(durableDir);
+    assert(reread.read('d-key')?.value === 'd-val' && reread.read('n-key')?.value === 'n-val'
+      && !existsSync(join(durableDir, 'swarm-blackboard.md.tmp')), 'fsync and non-fsync commits persist with no temp file left');
+
+    // 9. Network filesystem detection
+    assert(detectNetworkFilesystem(dir) === null, 'local temp directory is not reported as a network filesystem');
+    if (process.platform === 'win32') {
+      assert(detectNetworkFilesystem('\\\\fileserver\\share\\data') === 'smb'
+        && detectNetworkFilesystem('\\\\?\\UNC\\fileserver\\share') === 'smb', 'UNC paths are reported as SMB');
+    }
+    await assertThrows(() => new LockedBlackboard(dir, { networkFilesystem: 'ignore' as 'warn' }), 'invalid networkFilesystem option is rejected', 'networkFilesystem');
   } finally {
     cleanup(dir);
   }

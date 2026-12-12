@@ -17,6 +17,7 @@ import {
   ValidationError,
 } from './errors';
 import { CONFIG } from './orchestrator-types';
+import { matchesSecret, secretDigest } from './server-guards';
 import type { BlackboardEntry } from './orchestrator-types';
 
 /**
@@ -36,7 +37,7 @@ import type { BlackboardEntry } from './orchestrator-types';
  */
 export class SharedBlackboard {
   private backend: BlackboardBackend;
-  private agentTokens: Map<string, string> = new Map(); // agentId -> verified token
+  private agentTokens: Map<string, Buffer> = new Map(); // agentId -> SHA-256 of the verified token
   private agentNamespaces: Map<string, string[]> = new Map(); // agentId -> allowed prefixes
   private piiRedactor: PIIRedactor | null = null;
 
@@ -79,7 +80,7 @@ export class SharedBlackboard {
     if (!Array.isArray(allowedNamespaces)) {
       throw new ValidationError('allowedNamespaces must be an array of strings');
     }
-    this.agentTokens.set(agentId, verificationToken);
+    this.agentTokens.set(agentId, secretDigest(verificationToken));
     this.agentNamespaces.set(agentId, allowedNamespaces);
   }
 
@@ -97,10 +98,10 @@ export class SharedBlackboard {
    * Verify that the calling agent is who they claim to be.
    */
   private verifyAgent(agentId: string, token?: string): boolean {
-    const registeredToken = this.agentTokens.get(agentId);
+    const registered = this.agentTokens.get(agentId);
     // If no token system is configured for this agent, allow (backward compat)
-    if (!registeredToken) return true;
-    return token === registeredToken;
+    if (!registered) return true;
+    return matchesSecret(token, registered);
   }
 
   /**

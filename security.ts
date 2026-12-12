@@ -15,7 +15,7 @@
  * @version 1.0.0
  */
 
-import { createHmac, createCipheriv, createDecipheriv, randomBytes, scryptSync } from 'crypto';
+import { createHmac, createCipheriv, createDecipheriv, randomBytes, scryptSync, timingSafeEqual } from 'crypto';
 import { readFileSync, appendFileSync } from 'fs';
 import { normalize, isAbsolute, resolve, relative, dirname, sep } from 'path';
 
@@ -389,14 +389,26 @@ export class InputSanitizer {
 
     const resolvedBase = resolve(basePath);
     const resolvedPath = resolve(resolvedBase, normalize(inputPath));
-    const rel = relative(resolvedBase, resolvedPath);
-
-    // `relative` returns an absolute path when the target is on another drive (Windows).
-    if (rel === '..' || rel.startsWith('..' + sep) || isAbsolute(rel)) {
+    if (!InputSanitizer.isPathInside(resolvedBase, resolvedPath)) {
       throw new SecurityError('Path traversal attempt detected', 'PATH_TRAVERSAL');
     }
 
     return resolvedPath;
+  }
+
+  /**
+   * Whether `target` (resolved against `base`) is `base` itself or inside it.
+   * Compared by whole path segments (a sibling such as `/data/project-evil` is
+   * not inside `/data/project`), across drives, and case-insensitively on
+   * Windows; NUL bytes are refused. Links are not followed. The one
+   * containment check shared by every file boundary (roadmap 12.4).
+   */
+  static isPathInside(base: string, target: string): boolean {
+    if (typeof base !== 'string' || typeof target !== 'string' || base.includes('\0') || target.includes('\0')) return false;
+    const resolvedBase = resolve(base);
+    const rel = relative(resolvedBase, resolve(resolvedBase, target));
+    // `relative` returns an absolute path when the target is on another drive (Windows).
+    return rel === '' || (rel !== '..' && !rel.startsWith('..' + sep) && !isAbsolute(rel));
   }
 
   /**
@@ -1026,7 +1038,9 @@ export class SecureAuditLogger {
             .update(payload)
             .digest('hex');
           
-          if (signature !== expectedSignature) {
+          const given = Buffer.from(String(signature), 'utf8');
+          const expected = Buffer.from(expectedSignature, 'utf8');
+          if (given.length !== expected.length || !timingSafeEqual(given, expected)) {
             invalidEntries.push(i);
           }
           
