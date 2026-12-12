@@ -57,6 +57,8 @@ export interface LeaseClaims {
   highRisk?: true;
   /** Nonce the next renewal's attestation evidence must bind (Phase 5c.1) */
   attestationNonce?: string;
+  /** Digest of the policy's `keyRelease` requirement; key brokers release only against it (Phase 15.8) */
+  keyRelease?: string;
   /** Key id of the authority that granted these claims through issue/renew; co-signers and quorum verifiers require its signature */
   issuer?: string;
 }
@@ -109,14 +111,36 @@ export interface AuthorityQuorum {
   keyIds: readonly string[];
 }
 
-/** Supported attestation evidence kinds. Verifiers are bring-your-own. */
-export type AttestationKind = 'tpm-quote' | 'sev-snp' | 'tdx' | 'nitro' | 'custom';
+/** Supported attestation evidence kinds. Verifiers are bring-your-own. `spdm` is device (GPU/NIC) attestation over SPDM. */
+export type AttestationKind = 'tpm-quote' | 'sev-snp' | 'tdx' | 'nitro' | 'spdm' | 'custom';
 
 /** Image/launch measurements a run must attest to before each renewal. */
 export interface AttestationRequirement {
   kind: AttestationKind;
   /** Accepted measurements (e.g. dm-verity root hash, launch digest), hex or base64 */
   expectedMeasurements: readonly string[];
+  /**
+   * Device slots only (`KeyReleaseRequirement.gpus`): accepted device
+   * identities (e.g. a hash of the SPDM device certificate) reported by the
+   * verifier as `deviceId`. Unset accepts any identity, still distinct per slot.
+   */
+  deviceIds?: readonly string[];
+}
+
+/** Hardware root of trust that holds the platform keys behind the attestation. */
+export type RootOfTrust = 'tpm' | 'caliptra' | 'flexheg' | 'custom';
+
+/**
+ * Composite attestation a run must present before a key broker releases
+ * model or data keys (Phase 15.8): the CPU TEE plus every listed device.
+ */
+export interface KeyReleaseRequirement {
+  cpu: AttestationRequirement;
+  /** One entry per device that must attest (e.g. `spdm` for each GPU), in slot order */
+  gpus?: readonly AttestationRequirement[];
+  rootOfTrust?: RootOfTrust;
+  /** Broker key ids this requirement unlocks */
+  keyIds: readonly string[];
 }
 
 /** Operator-set bounds for one capability-evaluation score. */
@@ -161,6 +185,8 @@ export interface RenewalPolicy {
   acceptRisk?: readonly AcceptedRisk[];
   /** Require attestation evidence with every renewal */
   attestation?: AttestationRequirement;
+  /** Composite attestation required before a key broker releases keys (Phase 15.8) */
+  keyRelease?: KeyReleaseRequirement;
   /** Preconditions for issuing or renewing */
   requires?: {
     capabilityEval?: CapabilityEvalRequirement;

@@ -19,11 +19,12 @@
  *   (default 60 s, at most 10 min), and each id is accepted once.
  * - **Confidentiality (default).** The body is encrypted to the recipient
  *   with hybrid X25519 + ML-KEM-768 and AES-256-GCM, bound to the signed
- *   header; the sender signs the ciphertext. Sending plaintext takes an
- *   explicit `encrypt: false`, and a recipient without a key-exchange key is
- *   refused rather than sent plaintext. Received plaintext is still accepted
- *   (from older senders) and reported through `onEvent`, unless the channel
- *   requires encryption or ASI strict mode enforces.
+ *   header; the sender signs the ciphertext. Receivers refuse plaintext by
+ *   default (8.0); a channel created with `requireEncryption: false` may
+ *   send plaintext with an explicit `encrypt: false` and accepts received
+ *   plaintext from older senders, reporting it through `onEvent` (refused
+ *   under ASI strict mode enforce). A recipient without a key-exchange key
+ *   is refused rather than sent plaintext.
  * - **Forward secrecy.** Each agent can publish short-lived key-exchange
  *   keys ("prekeys", default 1 h) signed by its own key. Senders encrypt to
  *   the current prekey, and the recipient deletes each prekey's secret soon
@@ -398,15 +399,18 @@ export interface AgentChannelOptions {
   keys: AgentKeys;
   directory: AgentDirectory;
   /**
-   * Refuse received plaintext (default false). Messages are encrypted when
-   * sent either way unless a caller passes `encrypt: false`; with this set,
-   * that opt-out is ignored. `ASI_STRICT_MODE=enforce` implies it.
+   * Refuse received plaintext (default **true** since 8.0). While set, every
+   * message is encrypted when sent and `encrypt: false` is ignored. Set
+   * `false` only to talk to senders that cannot encrypt; received plaintext
+   * is then accepted and reported through `onEvent` (and still refused under
+   * `ASI_STRICT_MODE=enforce`).
    */
   requireEncryption?: boolean;
   /**
    * Only use prekeys: refuse to send to an agent without a current prekey,
    * and refuse received messages that are plaintext or encrypted to the
-   * long-term card key (default false).
+   * long-term card key (default false: forward secrecy needs every agent to
+   * publish prekeys, so it stays opt-in).
    */
   requireForwardSecrecy?: boolean;
   /** Lifetime of prekeys created by {@link AgentChannel.rotatePrekey} (default 1 h, 5 min – 24 h) */
@@ -565,7 +569,7 @@ export class AgentChannel {
     return c;
   }
 
-  /** Seal `payload` for `to`. Encrypted unless `encrypt: false` is passed and the channel allows plaintext. */
+  /** Seal `payload` for `to`. Always encrypted unless the channel sets `requireEncryption: false` and the caller passes `encrypt: false`. */
   seal(to: string, payload: unknown, opts: { kind?: string; ttlMs?: number; encrypt?: boolean } = {}): SignedAgentMessage {
     if (typeof to !== 'string' || !AGENT.test(to)) throw new TypeError('AgentChannel.seal: invalid recipient');
     const kind = opts.kind ?? 'message';
@@ -591,7 +595,7 @@ export class AgentChannel {
     if (encrypt) {
       const recipient = this.directory.lookup(to);
       // Never fall back to plaintext: a recipient without a key-exchange key is refused.
-      if (!recipient?.kemPublicKey) throw new Error(`AgentChannel.seal: no key-exchange key for ${to} in the directory (pass encrypt: false to send plaintext)`);
+      if (!recipient?.kemPublicKey) throw new Error(`AgentChannel.seal: no key-exchange key for ${to} in the directory (reissue its card with generateAgentKeys() keys)`);
       if (this.opts.requireForwardSecrecy === true && !recipient.kemKeyId) throw new Error(`AgentChannel.seal: no current prekey for ${to} (requireForwardSecrecy)`);
       const kemKeyId = recipient.kemKeyId;
       const { cipherText, sharedSecret } = kem().encapsulate(recipient.kemPublicKey);
@@ -653,7 +657,7 @@ export class AgentChannel {
     let kemKeyId: string | undefined;
     const encrypted = m.body.enc !== 'none';
     if (m.body.enc === 'none') {
-      if (this.opts.requireEncryption === true || this.opts.requireForwardSecrecy === true) throw new AgentMessageError('encryption-required', 'plaintext messages are refused on this channel');
+      if (this.requiresEncryption()) throw new AgentMessageError('encryption-required', 'plaintext messages are refused on this channel');
       const asi = this.asiConfig();
       if (isAsiActive(asi) && asiViolation(asi, { kind: 'crypto', agentId: m.from, reason: 'plaintext agent message received', details: { to: m.to, kind: m.kind, id: m.id } })) {
         throw new AgentMessageError('encryption-required', 'plaintext messages are refused under ASI strict mode');
@@ -702,9 +706,19 @@ export class AgentChannel {
     return this.opts.asi ?? getAsiConfig();
   }
 
+  /** Whether the channel policy requires encryption (the default since 8.0). */
+  private requiresEncryption(): boolean {
+    return this.opts.requireEncryption !== false || this.opts.requireForwardSecrecy === true;
+  }
+
+  /** Whether every message this channel sends is encrypted and received plaintext is refused (channel policy or ASI enforce mode). */
+  get encryptionRequired(): boolean {
+    return this.mustEncrypt();
+  }
+
   /** Whether every message must be encrypted (channel policy or ASI enforce mode). */
   private mustEncrypt(): boolean {
-    return this.opts.requireEncryption === true || this.opts.requireForwardSecrecy === true || isAsiEnforcing(this.asiConfig());
+    return this.requiresEncryption() || isAsiEnforcing(this.asiConfig());
   }
 
   private emit(event: AgentChannelEvent): void {

@@ -77,6 +77,7 @@ export interface FirecrackerSandboxOptions {
 /** Firecracker microVM without a network interface; vsock to the relay is the only channel. */
 export class FirecrackerSandboxRunner implements ISandboxRunner {
   readonly name = 'firecracker';
+  readonly isolation = 'microvm' as const;
 
   constructor(private readonly options: FirecrackerSandboxOptions) {
     if (!options || !isAbsolute(options.kernelImage ?? '') || !isAbsolute(options.rootfsImage ?? '')) {

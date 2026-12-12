@@ -15,6 +15,7 @@ import { spawn } from 'child_process';
 import { createHash, randomBytes } from 'crypto';
 import { isAbsolute, resolve } from 'path';
 import { statSync } from 'fs';
+import { loadSeccompProfile, seccompBlocksIoUring } from './seccomp';
 
 /** Resource limits for one sandboxed run. */
 export interface SandboxLimits {
@@ -68,9 +69,18 @@ export interface SandboxResult {
   receipt: SandboxReceipt;
 }
 
+/**
+ * How strongly a runner separates the workload from the host kernel:
+ * `microvm` (own kernel: Kata, Firecracker), `gvisor` (user-space kernel,
+ * host kernel still shared), or `shared-kernel` (runc, crun).
+ */
+export type SandboxIsolation = 'microvm' | 'gvisor' | 'shared-kernel';
+
 /** A sandbox backend. Implementations must destroy the environment after each run. */
 export interface ISandboxRunner {
   readonly name: string;
+  /** Isolation class; runners that leave it unset are treated as `shared-kernel` */
+  readonly isolation?: SandboxIsolation;
   run(request: SandboxRequest): Promise<SandboxResult>;
 }
 
@@ -154,6 +164,13 @@ export interface ContainerSandboxOptions {
   nodeProfile?: 'hardened';
   /** Options for the hardened profile */
   nodeHardening?: HardenedNodeOptions;
+  /**
+   * Absolute path of a seccomp profile (Docker/OCI JSON) passed as
+   * `--security-opt seccomp=<path>`. It is read and checked at construction
+   * and must refuse every `io_uring` call (see `hardenSeccompProfile`).
+   * Recommended for shared-kernel runtimes; without it the engine default applies.
+   */
+  seccompProfile?: string;
 }
 
 /** Options for {@link hardenedNodeArgs}. */
@@ -237,6 +254,7 @@ export const RELAY_SOCKET_IN_SANDBOX = '/run/network-ai/relay.sock';
 /** Docker/Podman sandbox with gVisor by default. One disposable container per run. */
 export class ContainerSandboxRunner implements ISandboxRunner {
   readonly name: string;
+  readonly isolation: SandboxIsolation;
   private readonly engine: string;
   private readonly runtime: string;
 
@@ -255,7 +273,13 @@ export class ContainerSandboxRunner implements ISandboxRunner {
     if (options.user !== undefined && /^0+(:|$)/.test(options.user)) throw new TypeError('ContainerSandboxRunner: refusing to run the agent as root (uid 0)');
     if (options.nodeProfile !== undefined && options.nodeProfile !== 'hardened') throw new TypeError('ContainerSandboxRunner: nodeProfile must be "hardened"');
     if (options.nodeProfile === 'hardened') hardenedNodeArgs(options.nodeHardening);
+    if (options.seccompProfile !== undefined) {
+      if (typeof options.seccompProfile !== 'string' || !isAbsolute(options.seccompProfile) || /[\0\r\n]/.test(options.seccompProfile)) throw new TypeError('ContainerSandboxRunner: seccompProfile must be an absolute path');
+      const verdict = seccompBlocksIoUring(loadSeccompProfile(options.seccompProfile));
+      if (!verdict.ok) throw new TypeError(`ContainerSandboxRunner: seccompProfile does not block io_uring (${verdict.detail})`);
+    }
     this.name = `container:${this.runtime}`;
+    this.isolation = this.runtime === 'runsc' ? 'gvisor' : /^(kata|io\.containerd\.kata)/.test(this.runtime) ? 'microvm' : 'shared-kernel';
   }
 
   /** Engine arguments for a run (exposed for inspection and tests). */
@@ -281,6 +305,7 @@ export class ContainerSandboxRunner implements ISandboxRunner {
       '--read-only',
       '--cap-drop', 'ALL',
       '--security-opt', 'no-new-privileges',
+      ...(o.seccompProfile !== undefined ? ['--security-opt', `seccomp=${o.seccompProfile}`] : []),
       '--pids-limit', String(Math.floor(req.limits.pids)),
       '--memory', `${Math.floor(req.limits.memoryMb)}m`,
       '--memory-swap', `${Math.floor(req.limits.memoryMb)}m`,

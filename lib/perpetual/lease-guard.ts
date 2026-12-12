@@ -140,6 +140,8 @@ export interface LeaseGuardOptions {
    * agent controls.
    */
   attest?: (nonce: string) => AttestationEvidence | Promise<AttestationEvidence>;
+  /** Called with every accepted lease (e.g. `leaseFileWriter(file)` for the out-of-band `LeaseSupervisor`) */
+  onLease?: (lease: SignedLease) => void;
   /** Renew this long before expiry (default: a third of the lease TTL, max 60 s) */
   renewMarginMs?: number;
   /** How often to poll the authority for revocation (default 5 s) */
@@ -296,6 +298,7 @@ export class LeaseGuard implements LeaseCheck {
     this.lease = lease;
     this.receivedMono = this.mono();
     this.renewalRefused = null;
+    try { this.options.onLease?.(lease); } catch { /* a failed publish is caught by the supervisor (stale lease file) */ }
   }
 
   /** Valid only while both the wall clock and local elapsed time are within the lease TTL. */

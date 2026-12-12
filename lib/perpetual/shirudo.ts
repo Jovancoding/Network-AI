@@ -106,11 +106,13 @@ export function shirudoNonce(leaseNonce: string): string {
  */
 export class ShieldedSandboxRunner implements ISandboxRunner {
   readonly name: string;
+  readonly isolation: ISandboxRunner['isolation'];
 
   constructor(private readonly inner: ISandboxRunner, private readonly shirudo: ShirudoRunner, private readonly onRefuse?: (status: ShirudoStatus) => void) {
     if (!inner || typeof inner.run !== 'function') throw new TypeError('ShieldedSandboxRunner: inner runner is required');
     if (typeof shirudo !== 'function') throw new TypeError('ShieldedSandboxRunner: shirudo runner is required');
     this.name = `shirudo+${inner.name}`;
+    this.isolation = inner.isolation;
   }
 
   async run(request: SandboxRequest): Promise<SandboxResult> {

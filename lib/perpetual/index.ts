@@ -97,7 +97,7 @@ export { VsockRelay, FramedLeaseTransport, FrameDecoder, FrameError, encodeFrame
 export type { RelayRequest, RelayResponse, RelayEgressResult, VsockRelayOptions } from './vsock-relay';
 export { SpoolLeaseTransport, SpoolPuller } from './spool';
 export type { SpoolPullerOptions } from './spool';
-export { SignedQuoteVerifier, signQuote, checkAttestation } from './attestation';
+export { SignedQuoteVerifier, signQuote, checkAttestation, verifyAttestation } from './attestation';
 export type { AttestationVerifier, AttestationResult } from './attestation';
 export { signCapabilityEval, verifyCapabilityEval } from './capability-eval';
 export type { CapabilityEval, SignedCapabilityEval } from './capability-eval';
@@ -132,3 +132,32 @@ export type { SnapshotBoard, SnapshotManifestEntry, CanaryTask, CanaryReport, Se
 // Phase 4 — budget auto-balancer
 export { BudgetBalancer, signBudgetPolicy, validateBudgetPolicy } from './budget-balancer';
 export type { FundingSource, BudgetPolicy, SignedBudgetPolicy, EffortLevel, SpendDecision, BudgetBalancerOptions } from './budget-balancer';
+
+// Phase 15 — hardware-enforced termination
+export {
+  IO_URING_SYSCALLS, SANDBOX_DENIED_SYSCALLS, SECCOMP_PROFILE_MAX_BYTES, validateSeccompProfile, hardenSeccompProfile, denylistSeccompProfile,
+  seccompBlocksIoUring, loadSeccompProfile,
+} from './seccomp';
+export type { SeccompRule, SeccompProfile } from './seccomp';
+export type { SandboxIsolation } from './sandbox';
+export { runnerIsolation, requiredIsolation, assertRunnerIsolation, teardownMicroVm, PCI_BDF } from './isolation';
+export type { TeardownStep, MicroVmTeardownOptions, MicroVmTeardownResult } from './isolation';
+export { SoftwareCounter, Tpm2NvCounter } from './tpm-counter';
+export type { MonotonicCounter, BinaryCommandRunner } from './tpm-counter';
+export {
+  CgroupLeaf, nodeCgroupFs, CGROUP_ROOT, CGROUP_NAME, checkCgroupParent, listCgroupLeaves, procState, haltCgroup, cgroupQuarantineHooks,
+} from './cgroup';
+export type { CgroupFs, CgroupLeafOptions, HaltCgroupOptions, HaltCgroupResult } from './cgroup';
+export { LeaseSupervisor, loadSupervisedRuns, validateSupervisedRun, leaseFileWriter, checkSupervisorHeartbeat, LEASE_FILE_MAX_BYTES } from './supervisor';
+export type { SupervisedRun, LeaseStatusSource, SupervisorEvent, LeaseSupervisorOptions, SupervisorHeartbeat } from './supervisor';
+export {
+  BPF_PROGRAM_KINDS, BPF_OBJECT_MAX_BYTES, validateBpfManifest, signBpfManifest, verifyBpfManifest, bpfObjectDigest, loadVerifiedBpfObjects,
+  checkNetworkAllowRules, BpfNetworkCutoff,
+} from './ebpf';
+export type {
+  BpfProgramKind, BpfManifestEntry, BpfManifest, SignedBpfManifest, VerifiedBpfObject, NetworkAllowRule, BpfLoader, BpfNetworkCutoffOptions, BpfCutoffResult,
+} from './ebpf';
+export { parseProcDevices, BASE_DEVICE_RULES, buildDeviceAllowList, checkDeviceRules, DeviceCutoff } from './devices';
+export type { DeviceRule, ProcDevices, DeviceAssignment, DeviceFilterLoader } from './devices';
+export { keyReleaseDigest, checkCompositeAttestation, deviceNonce, KeyReleaseGate } from './key-release';
+export type { CompositeEvidence, KeyReleaseContext, KeyBroker, KeyReleaseGateOptions, KeyReleaseDecision } from './key-release';

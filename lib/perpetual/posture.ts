@@ -18,6 +18,8 @@ import { isLoopbackHost } from '../http-guards';
 import { keyIdOf } from './signing';
 import { readBounded, readKeyPair } from './files';
 import { checkHardenedNode } from './sandbox';
+import { loadSeccompProfile, seccompBlocksIoUring } from './seccomp';
+import { checkSupervisorHeartbeat } from './supervisor';
 import { algOf, ED25519_ALG, legacyEd25519Allowed, pemHasPostQuantumSeed, type PublicKeyLike } from '../pq-crypto';
 
 /** Identifier of a posture check (stable; used with `--accept-risk`). */
@@ -33,12 +35,17 @@ export type PostureCheckId =
   | 'weak-sandbox-runtime'
   | 'hardened-node'
   | 'single-authority'
-  | 'agent-user-unset';
+  | 'agent-user-unset'
+  | 'io-uring-blocked'
+  | 'agent-user-in-tss'
+  | 'supervisor-heartbeat'
+  | 'gpu-sharing';
 
 /** Every check id, for validating `--accept-risk`. */
 export const POSTURE_CHECK_IDS: readonly PostureCheckId[] = [
   'operator-key-present', 'key-file-mode', 'post-quantum-keys', 'runs-as-agent-user', 'runs-as-root', 'weak-secret', 'duplicate-secret',
   'remote-bind-no-tls', 'weak-sandbox-runtime', 'hardened-node', 'single-authority', 'agent-user-unset',
+  'io-uring-blocked', 'agent-user-in-tss', 'supervisor-heartbeat', 'gpu-sharing',
 ];
 
 /** One check result. `severity: 'fail'` blocks startup unless accepted; `'warn'` never blocks. */
@@ -51,8 +58,8 @@ export interface PostureCheck {
 
 /** What to check. Omit a field to skip the checks that need it. */
 export interface PostureInput {
-  /** Which process is starting */
-  role: 'authority' | 'proxy' | 'sentry' | 'agent';
+  /** Which process is starting (`supervisor`: the out-of-band lease supervisor, which may need root for cgroups) */
+  role: 'authority' | 'proxy' | 'sentry' | 'agent' | 'supervisor';
   /** Private key files this process will load */
   privateKeyFiles?: readonly string[];
   /** Operator public key; any local private key that matches it fails `operator-key-present` */
@@ -73,6 +80,16 @@ export interface PostureInput {
   nodeExecArgv?: readonly string[];
   /** Configured lease-authority quorum threshold (k) */
   authorityThreshold?: number;
+  /** seccomp profile file the sandbox uses (checked by `io-uring-blocked`) */
+  seccompProfile?: string;
+  /** Value of `kernel.io_uring_disabled` (default: read from procfs on Linux; 2 disables io_uring host-wide) */
+  ioUringDisabled?: number;
+  /** TPM access files for `agent-user-in-tss` (defaults: /etc/group, /etc/passwd, /dev/tpm0, /dev/tpmrm0; checked on Linux when `agentUser` is set) */
+  tpm?: { groupFile?: string; passwdFile?: string; devices?: readonly string[] };
+  /** Supervisor heartbeat file to check for freshness (`supervisor-heartbeat`) */
+  supervisorHeartbeat?: { file: string; maxAgeMs?: number; now?: number };
+  /** GPU devices per agent, e.g. `{ a1: ['GPU-0'], a2: ['GPU-0'] }`, for `gpu-sharing` */
+  gpu?: { assignments: Readonly<Record<string, readonly string[]>>; mpsActive?: boolean; mpsPipeDir?: string };
   /** Override the platform (tests) */
   platform?: NodeJS.Platform;
 }
@@ -102,7 +119,7 @@ export function runPostureChecks(input: PostureInput): PostureReport {
   const checks: PostureCheck[] = [];
   const add = (id: PostureCheckId, ok: boolean, severity: 'fail' | 'warn', detail: string) => checks.push({ id, ok, severity, detail });
   const platform = input.platform ?? process.platform;
-  const controlPlane = input.role === 'authority' || input.role === 'proxy' || input.role === 'sentry';
+  const controlPlane = input.role === 'authority' || input.role === 'proxy' || input.role === 'sentry' || input.role === 'supervisor';
   const user = input.currentUser ?? safeUser();
 
   // Operator key must never be on a control-plane host that runs unattended.
@@ -164,7 +181,10 @@ export function runPostureChecks(input: PostureInput): PostureReport {
       const same = user !== null && (input.agentUser === user.username || input.agentUser === String(user.uid));
       add('runs-as-agent-user', !same, 'fail', same ? `this process runs as the agent user "${input.agentUser}"` : `runs as "${user?.username ?? '?'}", agents as "${input.agentUser}"`);
     }
-    if (user && user.uid === 0) add('runs-as-root', false, 'fail', 'control-plane process runs as root; use a dedicated unprivileged user');
+    if (user && user.uid === 0) {
+      if (input.role === 'supervisor') add('runs-as-root', false, 'warn', 'supervisor runs as root (needed for cgroup control); keep it a minimal, dedicated service');
+      else add('runs-as-root', false, 'fail', 'control-plane process runs as root; use a dedicated unprivileged user');
+    }
   }
 
   // Secrets.
@@ -204,7 +224,101 @@ export function runPostureChecks(input: PostureInput): PostureReport {
     add('single-authority', k >= 2, 'warn', k >= 2 ? `${k}-of-n authorities` : 'single lease authority; high-risk policies need k >= 2 or an audited acceptRisk');
   }
 
+  if (input.sandboxRuntime !== undefined || input.seccompProfile !== undefined) {
+    const r = ioUringPosture(input, platform);
+    add('io-uring-blocked', r.ok, 'fail', r.detail);
+  }
+
+  if (input.tpm !== undefined || (input.agentUser !== undefined && platform === 'linux')) {
+    const r = tssPosture(input.agentUser, input.tpm ?? {}, platform);
+    add('agent-user-in-tss', r.ok, 'fail', r.detail);
+  }
+
+  if (input.supervisorHeartbeat) {
+    const r = checkSupervisorHeartbeat(input.supervisorHeartbeat.file, { maxAgeMs: input.supervisorHeartbeat.maxAgeMs, now: input.supervisorHeartbeat.now });
+    add('supervisor-heartbeat', r.ok, 'fail', r.detail);
+  }
+
+  if (input.gpu) {
+    const r = gpuPosture(input.gpu);
+    add('gpu-sharing', r.severity === 'ok', r.severity === 'fail' ? 'fail' : 'warn', r.detail);
+  }
+
   return { ok: checks.every((c) => c.ok || c.severity === 'warn'), checks };
+}
+
+function ioUringPosture(input: PostureInput, platform: NodeJS.Platform): { ok: boolean; detail: string } {
+  const rt = input.sandboxRuntime ?? '';
+  if (/^(kata|io\.containerd\.kata|firecracker)/.test(rt)) return { ok: true, detail: `runtime ${rt} runs its own guest kernel` };
+  if (rt === 'runsc') return { ok: true, detail: 'gVisor does not expose host io_uring (unless started with --iouring)' };
+  let sysctl = input.ioUringDisabled;
+  if (sysctl === undefined && platform === 'linux') {
+    try {
+      sysctl = Number(fs.readFileSync('/proc/sys/kernel/io_uring_disabled', 'utf8').trim());
+    } catch {
+      sysctl = undefined;
+    }
+  }
+  if (sysctl === 2) return { ok: true, detail: 'kernel.io_uring_disabled = 2 (io_uring off host-wide)' };
+  if (input.seccompProfile === undefined) return { ok: false, detail: `${rt ? `runtime ${rt} shares the host kernel` : 'shared kernel'} and no seccomp profile refuses io_uring (\`perpetual seccomp-profile\`, or sysctl kernel.io_uring_disabled=2)` };
+  try {
+    const v = seccompBlocksIoUring(loadSeccompProfile(input.seccompProfile));
+    return { ok: v.ok, detail: `${input.seccompProfile}: ${v.detail}` };
+  } catch (err) {
+    return { ok: false, detail: err instanceof Error ? err.message : String(err) };
+  }
+}
+
+function tssPosture(agentUser: string | undefined, tpm: NonNullable<PostureInput['tpm']>, platform: NodeJS.Platform): { ok: boolean; detail: string } {
+  const problems: string[] = [];
+  const read = (f: string): string | undefined => {
+    try {
+      return readBounded(f, 4 * 1024 * 1024);
+    } catch {
+      return undefined;
+    }
+  };
+  if (agentUser !== undefined) {
+    const groups = read(tpm.groupFile ?? '/etc/group');
+    const passwd = read(tpm.passwdFile ?? '/etc/passwd');
+    const tss = groups?.split('\n').map((l) => l.split(':')).find((f) => f[0] === 'tss');
+    const entry = passwd?.split('\n').map((l) => l.split(':')).find((f) => f.length >= 4 && (f[0] === agentUser || f[2] === agentUser));
+    if (tss) {
+      const members = (tss[3] ?? '').trim().split(',').filter(Boolean);
+      const name = entry?.[0] ?? agentUser;
+      if (members.includes(name)) problems.push(`agent user "${name}" is a member of group tss`);
+      if (entry && entry[3] === tss[2]) problems.push(`agent user "${name}" has tss as its primary group`);
+    }
+  }
+  if (platform !== 'win32') {
+    for (const dev of tpm.devices ?? ['/dev/tpm0', '/dev/tpmrm0']) {
+      try {
+        const st = fs.statSync(dev);
+        if ((st.mode & 0o006) !== 0) problems.push(`${dev} is accessible to every user (mode ${(st.mode & 0o777).toString(8)})`);
+      } catch {
+        // No such device.
+      }
+    }
+  }
+  return problems.length === 0
+    ? { ok: true, detail: 'agent user cannot reach the TPM (not in tss; TPM devices not world-accessible)' }
+    : { ok: false, detail: `${problems.join('; ')} — the agent could extend PCRs or increment NV counters` };
+}
+
+function gpuPosture(gpu: NonNullable<PostureInput['gpu']>): { severity: 'ok' | 'warn' | 'fail'; detail: string } {
+  const byDevice = new Map<string, Set<string>>();
+  for (const [agent, devices] of Object.entries(gpu.assignments ?? {})) {
+    for (const d of devices ?? []) {
+      if (!byDevice.has(d)) byDevice.set(d, new Set());
+      byDevice.get(d)!.add(agent);
+    }
+  }
+  const shared = [...byDevice].filter(([, a]) => a.size >= 2).map(([d]) => d);
+  if (shared.length === 0) return { severity: 'ok', detail: `${byDevice.size} GPU device(s), none shared between agents` };
+  const dir = gpu.mpsPipeDir ?? '/tmp/nvidia-mps';
+  const mps = gpu.mpsActive ?? exists(`${dir}/control`);
+  if (mps) return { severity: 'fail', detail: `NVIDIA MPS is active while agents share ${shared.join(', ')}: MPS clients share one GPU context and address space; give each agent its own device or MIG instance` };
+  return { severity: 'warn', detail: `agents time-share ${shared.join(', ')}; use MIG or separate devices to remove cross-agent side channels` };
 }
 
 /**

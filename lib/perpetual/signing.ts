@@ -27,7 +27,7 @@ import {
   type SignatureAlg,
 } from '../pq-crypto';
 import { SELF_IMPROVE_TOOL } from './types';
-import type { AcceptedRisk, AttestationKind, LeaseClaims, LeaseScope, LeaseTier, RenewalPolicy, SignedLease, SignedPolicy } from './types';
+import type { AcceptedRisk, AttestationKind, AttestationRequirement, KeyReleaseRequirement, LeaseClaims, LeaseScope, LeaseTier, RenewalPolicy, RootOfTrust, SignedLease, SignedPolicy } from './types';
 
 export type { PublicKeyLike, PrivateKeyLike, SignatureAlg, PqScheme } from '../pq-crypto';
 
@@ -268,9 +268,41 @@ export function validatePolicy(policy: RenewalPolicy): void {
 const MIN_CHECKPOINT_MS = 60 * 60 * 1000;
 const MAX_CHECKPOINT_MS = 7 * 24 * 60 * 60 * 1000;
 const ACCEPTED_RISKS: readonly AcceptedRisk[] = ['single-authority', 'no-capability-eval'];
-const ATTESTATION_KINDS: readonly AttestationKind[] = ['tpm-quote', 'sev-snp', 'tdx', 'nitro', 'custom'];
+const ATTESTATION_KINDS: readonly AttestationKind[] = ['tpm-quote', 'sev-snp', 'tdx', 'nitro', 'spdm', 'custom'];
+const ROOTS_OF_TRUST: readonly RootOfTrust[] = ['tpm', 'caliptra', 'flexheg', 'custom'];
 const KEY_ID = /^[0-9a-f]{16}$/;
 const MEASUREMENT = /^[A-Za-z0-9+/=_-]{16,256}$/;
+const BROKER_KEY_ID = /^[A-Za-z0-9][A-Za-z0-9_.:/-]{0,127}$/;
+
+function validateAttestationRequirement(att: AttestationRequirement | undefined, label: string, device = false): void {
+  if (!att || typeof att !== 'object' || !ATTESTATION_KINDS.includes(att.kind)) throw new TypeError(`${label}.kind must be one of ${ATTESTATION_KINDS.join(', ')}`);
+  const m = att.expectedMeasurements;
+  if (!Array.isArray(m) || m.length === 0 || m.length > 64 || m.some((x) => typeof x !== 'string' || !MEASUREMENT.test(x))) {
+    throw new TypeError(`${label}.expectedMeasurements must list 1–64 measurements`);
+  }
+  const d = att.deviceIds;
+  if (d !== undefined) {
+    if (!device) throw new TypeError(`${label}.deviceIds is only allowed on device slots`);
+    if (!Array.isArray(d) || d.length === 0 || d.length > 64 || d.some((x) => typeof x !== 'string' || !MEASUREMENT.test(x))) {
+      throw new TypeError(`${label}.deviceIds must list 1–64 device identities`);
+    }
+  }
+}
+
+function validateKeyRelease(kr: KeyReleaseRequirement): void {
+  if (!kr || typeof kr !== 'object') throw new TypeError('policy.keyRelease must be an object');
+  validateAttestationRequirement(kr.cpu, 'policy.keyRelease.cpu');
+  if (kr.cpu.kind === 'spdm') throw new TypeError('policy.keyRelease.cpu must be a CPU attestation kind, not spdm');
+  if (kr.gpus !== undefined) {
+    if (!Array.isArray(kr.gpus) || kr.gpus.length > 16) throw new TypeError('policy.keyRelease.gpus must list at most 16 devices');
+    kr.gpus.forEach((g, i) => validateAttestationRequirement(g, `policy.keyRelease.gpus[${i}]`, true));
+  }
+  if (kr.rootOfTrust !== undefined && !ROOTS_OF_TRUST.includes(kr.rootOfTrust)) throw new TypeError(`policy.keyRelease.rootOfTrust must be one of ${ROOTS_OF_TRUST.join(', ')}`);
+  const ids = kr.keyIds;
+  if (!Array.isArray(ids) || ids.length === 0 || ids.length > 32 || ids.some((k) => typeof k !== 'string' || !BROKER_KEY_ID.test(k)) || new Set(ids).size !== ids.length) {
+    throw new TypeError('policy.keyRelease.keyIds must list 1–32 distinct key ids');
+  }
+}
 
 function validatePhase5Fields(policy: RenewalPolicy): void {
   const every = policy.humanCheckpointEveryMs;
@@ -302,13 +334,8 @@ function validatePhase5Fields(policy: RenewalPolicy): void {
     }
   }
   const att = policy.attestation;
-  if (att !== undefined) {
-    if (!att || !ATTESTATION_KINDS.includes(att.kind)) throw new TypeError(`policy.attestation.kind must be one of ${ATTESTATION_KINDS.join(', ')}`);
-    const m = att.expectedMeasurements;
-    if (!Array.isArray(m) || m.length === 0 || m.length > 64 || m.some((x) => typeof x !== 'string' || !MEASUREMENT.test(x))) {
-      throw new TypeError('policy.attestation.expectedMeasurements must list 1–64 measurements');
-    }
-  }
+  if (att !== undefined) validateAttestationRequirement(att, 'policy.attestation');
+  if (policy.keyRelease !== undefined) validateKeyRelease(policy.keyRelease);
   if (policy.requires !== undefined) {
     if (!policy.requires || typeof policy.requires !== 'object') throw new TypeError('policy.requires must be an object');
     const ce = policy.requires.capabilityEval;

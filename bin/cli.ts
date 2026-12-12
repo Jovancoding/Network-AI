@@ -18,6 +18,7 @@ import { AuthGuardian } from '../index';
 import { FederatedBudget } from '../lib/federated-budget';
 import { EnvironmentManager } from '../lib/env-manager';
 import { ClaudeHookBridge } from '../lib/claude-hooks';
+import { isLoopbackHost } from '../lib/http-guards';
 import {
   AuditTail,
   EgressProxy,
@@ -42,6 +43,13 @@ import {
   readPublicKey,
   readBounded,
   Tpm2ToolsAnchor,
+  Tpm2NvCounter,
+  LeaseSupervisor,
+  loadSupervisedRuns,
+  hardenSeccompProfile,
+  denylistSeccompProfile,
+  loadSeccompProfile,
+  seccompBlocksIoUring,
   readRoleSecrets,
   signBudgetPolicy,
   signCheckpoint,
@@ -922,7 +930,7 @@ function postureGate(label: string, input: PostureInput, acceptRisk: readonly st
 
 perpetualCmd.command('doctor')
   .description('Check the deployment posture of a control-plane or agent host (exit 1 on failure)')
-  .requiredOption('--role <role>', 'authority | proxy | sentry | agent')
+  .requiredOption('--role <role>', 'authority | proxy | sentry | supervisor | agent')
   .option('--operator-pub <file>', 'operator public key; any local private key matching it fails')
   .option('--key <files...>', 'private key files this process loads')
   .option('--agent-user <user>', 'OS user (name or uid) the agents run as')
@@ -930,11 +938,13 @@ perpetualCmd.command('doctor')
   .option('--allow-remote', 'remote bind is intended')
   .option('--tls-terminated', 'a TLS terminator fronts the remote bind')
   .option('--runtime <name>', 'sandbox OCI runtime (runsc, kata-*, firecracker)')
+  .option('--seccomp-profile <file>', 'seccomp profile the sandbox uses (must block io_uring)')
+  .option('--supervisor-heartbeat <file>', 'lease supervisor heartbeat file that must be fresh')
   .option('--node-flags <flags>', 'agent Node flags to check (space separated; default: this process)')
   .option('--authority-threshold <k>', 'lease-authority quorum threshold', (v) => parseInt(v, 10))
-  .action((opts: { role: string; operatorPub?: string; key?: string[]; agentUser?: string; host?: string; allowRemote?: boolean; tlsTerminated?: boolean; runtime?: string; nodeFlags?: string; authorityThreshold?: number }, cmd: Command) => {
+  .action((opts: { role: string; operatorPub?: string; key?: string[]; agentUser?: string; host?: string; allowRemote?: boolean; tlsTerminated?: boolean; runtime?: string; seccompProfile?: string; supervisorHeartbeat?: string; nodeFlags?: string; authorityThreshold?: number }, cmd: Command) => {
     const g = cmd.optsWithGlobals<{ json: boolean }>();
-    if (!['authority', 'proxy', 'sentry', 'agent'].includes(opts.role)) die('--role must be authority, proxy, sentry, or agent');
+    if (!['authority', 'proxy', 'sentry', 'supervisor', 'agent'].includes(opts.role)) die('--role must be authority, proxy, sentry, supervisor, or agent');
     try {
       const keyFiles = opts.key ? [...new Set(opts.key.flatMap((k) => [path.resolve(k), ...siblingKeyFiles(k)]))] : undefined;
       const report = runPostureChecks({
@@ -945,6 +955,8 @@ perpetualCmd.command('doctor')
         secrets: opts.role === 'agent' ? undefined : postureSecrets(),
         bind: opts.host ? { host: opts.host, allowRemote: opts.allowRemote === true, tlsTerminated: opts.tlsTerminated === true } : undefined,
         sandboxRuntime: opts.runtime,
+        ...(opts.seccompProfile ? { seccompProfile: path.resolve(opts.seccompProfile) } : {}),
+        ...(opts.supervisorHeartbeat ? { supervisorHeartbeat: { file: path.resolve(opts.supervisorHeartbeat) } } : {}),
         nodeExecArgv: opts.nodeFlags !== undefined ? opts.nodeFlags.split(/\s+/).filter(Boolean) : undefined,
         authorityThreshold: opts.authorityThreshold,
       });
@@ -1166,10 +1178,12 @@ perpetualCmd.command('authority')
   .option('--state <file>', 'signed state file so revocations, the stop latch, pause, spend, and lease sequences survive a restart (recommended)')
   .option('--state-init', 'first start only: create --state if it does not exist (otherwise a missing file starts the authority paused)')
   .option('--state-pcr <n>', 'TPM PCR (0–15, dedicated) that anchors --state so an older copy cannot be restored; needs tpm2-tools. The authority starts paused after a reboot', (v: string) => Number.parseInt(v, 10))
+  .option('--state-nv-counter <index>', 'TPM NV counter index (e.g. 0x01500016, defined with nt=counter) bumped on every stop; an older --state is refused even after a reboot', (v: string) => (/^0x[0-9a-fA-F]{1,8}$/.test(v) ? Number.parseInt(v, 16) : Number.NaN))
   .option('--accept-risk <ids...>', 'start despite these failed posture checks (audited)')
-  .action((opts: { operatorRotation?: string[]; operatorPub: string; authorityKey?: string; signerCmd?: string; signerArg?: string[]; signerPub?: string; policy: string; port: number; host: string; allowRemote?: boolean; tlsTerminated?: boolean; agentUser?: string; attestationPub?: string; peerPub?: string[]; state?: string; stateInit?: boolean; statePcr?: number; acceptRisk?: string[] }, cmd: Command) => {
+  .action((opts: { operatorRotation?: string[]; operatorPub: string; authorityKey?: string; signerCmd?: string; signerArg?: string[]; signerPub?: string; policy: string; port: number; host: string; allowRemote?: boolean; tlsTerminated?: boolean; agentUser?: string; attestationPub?: string; peerPub?: string[]; state?: string; stateInit?: boolean; statePcr?: number; stateNvCounter?: number; acceptRisk?: string[] }, cmd: Command) => {
     const g = cmd.optsWithGlobals<{ data: string; json: boolean }>();
     const auditFile = path.join(resolveData(g), 'perpetual_audit.jsonl');
+    if ((opts.statePcr !== undefined || opts.stateNvCounter !== undefined) && !opts.state) die('--state-pcr and --state-nv-counter need --state');
     try {
       const operatorAnchor = readPublicKey(opts.operatorPub);
       const operatorKeyRotations = (opts.operatorRotation ?? []).map((f) => readJsonFile(f) as SignedKeyRotation);
@@ -1192,7 +1206,14 @@ perpetualCmd.command('authority')
         policy: signedPolicy,
         attestationVerifiers: opts.attestationPub ? [new SignedQuoteVerifier(readPublicKey(opts.attestationPub))] : [],
         peerAuthorityKeys: (opts.peerPub ?? []).map((f) => readPublicKey(f)),
-        ...(opts.state ? { state: { file: opts.state, init: opts.stateInit === true, ...(opts.statePcr !== undefined ? { anchor: new Tpm2ToolsAnchor({ pcr: opts.statePcr }) } : {}) } } : {}),
+        ...(opts.state ? {
+          state: {
+            file: opts.state,
+            init: opts.stateInit === true,
+            ...(opts.statePcr !== undefined ? { anchor: new Tpm2ToolsAnchor({ pcr: opts.statePcr }) } : {}),
+            ...(opts.stateNvCounter !== undefined ? { counter: new Tpm2NvCounter({ nvIndex: opts.stateNvCounter }) } : {}),
+          },
+        } : {}),
         onEvent: (event) => appendJsonl(auditFile, { source: 'lease-authority', ...event }),
       });
       if (!opts.state) process.stderr.write('warning: no --state file; a restart forgets revocations, the stop latch, pause, and spend\n');
@@ -1266,6 +1287,81 @@ perpetualCmd.command('proxy')
         process.stdout.write(`egress proxy listening on http://${opts.host}:${port} (authorities ${opts.authorityUrl.join(', ')}, k=${opts.authorityThreshold}, audit ${auditFile})\n`);
       });
       process.on('SIGINT', () => { server.close(); process.exit(0); });
+    } catch (err) {
+      die(err instanceof Error ? err.message : String(err));
+    }
+  });
+
+perpetualCmd.command('seccomp-profile')
+  .description('Write a seccomp profile that blocks io_uring and other sandbox-escape syscalls (for the sandbox runner\'s seccompProfile)')
+  .option('--base <file>', 'harden this profile (e.g. the container runtime default) instead of writing a deny-list profile')
+  .requiredOption('--out <file>', 'output file')
+  .option('--force', 'overwrite --out if it exists')
+  .action((opts: { base?: string; out: string; force?: boolean }) => {
+    try {
+      const profile = opts.base ? hardenSeccompProfile(loadSeccompProfile(path.resolve(opts.base))) : denylistSeccompProfile();
+      const check = seccompBlocksIoUring(profile);
+      if (!check.ok) die(check.detail);
+      fs.writeFileSync(path.resolve(opts.out), `${JSON.stringify(profile, null, 2)}\n`, { mode: 0o644, flag: opts.force ? 'w' : 'wx' });
+      process.stdout.write(`seccomp profile written to ${path.resolve(opts.out)} (${check.detail})\n`);
+    } catch (err) {
+      die(err instanceof Error ? err.message : String(err));
+    }
+  });
+
+perpetualCmd.command('supervisor')
+  .description(`Run the out-of-band lease supervisor: halts registered runs whose lease is invalid, expired, or revoked (status checks use ${ROLE_SECRET_ENV.sentry})`)
+  .requiredOption('--authority-pub <files...>', 'authority public key(s) (.pub); several for k-of-n')
+  .option('--authority-url <urls...>', 'lease authority URL(s), https unless loopback; any "inactive" halts', [AUTHORITY_URL_DEFAULT])
+  .option('--authority-threshold <k>', 'authority signatures required on each lease (k-of-n)', (v) => parseInt(v, 10), 1)
+  .requiredOption('--runs <file>', 'runs file { "runs": [{ "runId", "leaseFile", "cgroup" }] }, re-read every tick; must not be writable by the agent')
+  .requiredOption('--cgroup-root <dir>', 'parent cgroup of the run cgroups (under /sys/fs/cgroup)')
+  .option('--poll-ms <n>', 'check interval (250–60000 ms)', (v) => parseInt(v, 10), 2000)
+  .option('--heartbeat-file <file>', 'heartbeat file for `perpetual doctor --supervisor-heartbeat` and monitoring')
+  .option('--kill-unregistered', 'kill nai-* cgroups under --cgroup-root that no registered run owns')
+  .option('--agent-user <user>', 'OS user (name or uid) the agents run as; the supervisor refuses to run as it')
+  .option('--accept-risk <ids...>', 'start despite these failed posture checks (audited)')
+  .action((opts: { authorityPub: string[]; authorityUrl: string[]; authorityThreshold: number; runs: string; cgroupRoot: string; pollMs: number; heartbeatFile?: string; killUnregistered?: boolean; agentUser?: string; acceptRisk?: string[] }, cmd: Command) => {
+    const g = cmd.optsWithGlobals<{ data: string; json: boolean }>();
+    const auditFile = path.join(resolveData(g), 'supervisor_audit.jsonl');
+    const statusSecret = process.env[ROLE_SECRET_ENV.sentry];
+    if (!statusSecret) die(`${ROLE_SECRET_ENV.sentry} is required for lease status checks`);
+    for (const u of opts.authorityUrl) {
+      let url: URL;
+      try {
+        url = new URL(u);
+      } catch {
+        die(`invalid --authority-url: ${u}`);
+      }
+      if (!(url.protocol === 'https:' || (url.protocol === 'http:' && isLoopbackHost(url.hostname)))) die(`--authority-url must be https unless it is loopback: ${u}`);
+    }
+    try {
+      postureGate('lease-supervisor', {
+        role: 'supervisor',
+        agentUser: opts.agentUser,
+        secrets: { sentry: statusSecret },
+        authorityThreshold: opts.authorityThreshold,
+      }, opts.acceptRisk ?? [], auditFile);
+      const keys = opts.authorityPub.map((f) => readPublicKey(f));
+      const runsFile = path.resolve(opts.runs);
+      const supervisor = new LeaseSupervisor({
+        ...(keys.length === 1 && opts.authorityThreshold === 1 ? { authorityPublicKey: keys[0] } : { authorityPublicKeys: keys, authorityThreshold: opts.authorityThreshold }),
+        authorities: opts.authorityUrl.map((u) => new HttpLeaseTransport(u, statusSecret)),
+        runs: () => loadSupervisedRuns(runsFile),
+        cgroupRoot: opts.cgroupRoot,
+        killUnregistered: opts.killUnregistered === true,
+        pollMs: opts.pollMs,
+        ...(opts.heartbeatFile ? { heartbeatFile: path.resolve(opts.heartbeatFile) } : {}),
+        onEvent: (event) => {
+          appendJsonl(auditFile, { source: 'lease-supervisor', ...event });
+          process.stderr.write(`lease supervisor: ${event.action}${event.runId ? ` ${event.runId}` : ''}: ${event.reason}\n`);
+        },
+      });
+      supervisor.start();
+      process.stdout.write(`lease supervisor running (runs ${runsFile}, cgroups ${opts.cgroupRoot}, every ${opts.pollMs} ms, audit ${auditFile})\n`);
+      const shutdown = (): void => { void supervisor.stop().finally(() => process.exit(0)); };
+      process.on('SIGINT', shutdown);
+      process.on('SIGTERM', shutdown);
     } catch (err) {
       die(err instanceof Error ? err.message : String(err));
     }

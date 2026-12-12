@@ -24,6 +24,8 @@ export interface AttestationResult {
   ok: boolean;
   /** Measurement the evidence attests to (compared against the policy list by the caller) */
   measurement?: string;
+  /** Identity of the attesting device (e.g. hash of its SPDM certificate); required for key-release device slots */
+  deviceId?: string;
   reason?: string;
 }
 
@@ -43,21 +45,36 @@ export function checkAttestation(
   evidence: AttestationEvidence | undefined,
   expectedNonce: string | undefined,
 ): string | null {
-  if (!evidence || typeof evidence !== 'object') return 'attestation evidence missing';
-  if (evidence.kind !== requirement.kind) return 'attestation kind does not match the policy';
-  if (typeof expectedNonce !== 'string' || evidence.nonce !== expectedNonce) return 'attestation nonce is stale or replayed';
-  if (typeof evidence.evidence !== 'string' || evidence.evidence.length === 0 || evidence.evidence.length > 32_768) return 'attestation evidence malformed';
+  const r = verifyAttestation(requirement, verifiers, evidence, expectedNonce);
+  return 'reason' in r ? r.reason : null;
+}
+
+/**
+ * Like {@link checkAttestation}, but returns the verifier's result on
+ * success (so callers can use fields such as `deviceId`).
+ */
+export function verifyAttestation(
+  requirement: AttestationRequirement,
+  verifiers: readonly AttestationVerifier[],
+  evidence: AttestationEvidence | undefined,
+  expectedNonce: string | undefined,
+): { reason: string } | { result: AttestationResult } {
+  const fail = (reason: string): { reason: string } => ({ reason });
+  if (!evidence || typeof evidence !== 'object') return fail('attestation evidence missing');
+  if (evidence.kind !== requirement.kind) return fail('attestation kind does not match the policy');
+  if (typeof expectedNonce !== 'string' || evidence.nonce !== expectedNonce) return fail('attestation nonce is stale or replayed');
+  if (typeof evidence.evidence !== 'string' || evidence.evidence.length === 0 || evidence.evidence.length > 32_768) return fail('attestation evidence malformed');
   const verifier = verifiers.find((v) => v.kind === requirement.kind);
-  if (!verifier) return `no verifier configured for ${requirement.kind}`;
+  if (!verifier) return fail(`no verifier configured for ${requirement.kind}`);
   let result: AttestationResult;
   try {
     result = verifier.verify(evidence.evidence, expectedNonce);
   } catch {
-    return 'attestation verifier failed';
+    return fail('attestation verifier failed');
   }
-  if (!result?.ok) return `attestation invalid: ${result?.reason ?? 'rejected'}`;
-  if (typeof result.measurement !== 'string' || !requirement.expectedMeasurements.includes(result.measurement)) return 'attested measurement is not on the policy list';
-  return null;
+  if (!result?.ok) return fail(`attestation invalid: ${result?.reason ?? 'rejected'}`);
+  if (typeof result.measurement !== 'string' || !requirement.expectedMeasurements.includes(result.measurement)) return fail('attested measurement is not on the policy list');
+  return { result };
 }
 
 interface Quote {

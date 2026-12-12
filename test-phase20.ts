@@ -809,7 +809,14 @@ async function testAgentChannel() {
   const ct = Buffer.from(body.ct, 'base64url'); ct[0] ^= 1;
   assert(refused(() => bobCh.open({ ...flipped, body: { ...flipped.body, ct: ct.toString('base64url') } })) === 'bad-signature', 'a changed ciphertext is refused');
   const strict = new AgentChannel({ keys: bob, directory: dir, requireEncryption: true });
-  assert(refused(() => strict.open(aliceCh.seal('bob', { x: 1 }, { encrypt: false }))) === 'encryption-required', 'a channel that requires encryption refuses plaintext');
+  // 8.0: a channel that allows plaintext (requireEncryption: false) plays an older sender.
+  const aliceLegacy = new AgentChannel({ keys: alice, directory: dir, requireEncryption: false });
+  const legacyPlain = () => aliceLegacy.seal('bob', { x: 1 }, { encrypt: false });
+  assert(refused(() => strict.open(legacyPlain())) === 'encryption-required' && refused(() => bobCh.open(legacyPlain())) === 'encryption-required',
+    'receivers refuse plaintext by default (8.0), and with requireEncryption: true');
+  const ignored = aliceCh.seal('bob', { x: 1 }, { encrypt: false });
+  assert(ignored.body.enc === AGENT_MESSAGE_ENCRYPTION && aliceCh.encryptionRequired && !aliceLegacy.encryptionRequired,
+    'encrypt: false is ignored unless the channel sets requireEncryption: false');
 
   const before = bobCh.exportState();
   const restarted = new AgentChannel({ keys: bob, directory: dir });
@@ -819,7 +826,7 @@ async function testAgentChannel() {
   assert(refused(() => bobCh.open(malloryCh.seal('bob', { x: 1 }))) === 'unknown-sender', 'a revoked agent can no longer send');
 
   // Review findings.
-  const pm = JSON.parse(JSON.stringify(aliceCh.seal('bob', { task: 'read', opts: { limit: 1 } }, { encrypt: false })));
+  const pm = JSON.parse(JSON.stringify(aliceLegacy.seal('bob', { task: 'read', opts: { limit: 1 } }, { encrypt: false })));
   pm.body.payload.opts = JSON.parse('{"limit":1,"__proto__":{"isAdmin":true}}');
   assert(refused(() => bobCh.open(pm)) === 'bad-signature', 'an injected __proto__ key breaks the signature (it is part of the signed bytes)');
   let protoSeal = '';
@@ -828,39 +835,41 @@ async function testAgentChannel() {
   dir.add(signAgentKeyCard(mallory, directoryKey, { now: Date.now() + 1 }));
   const legit = aliceCh.seal('bob', { pay: 10 });
   // Plaintext: re-labelling an encrypted message's id would already break its decryption (the key is bound to the header).
-  const burner = malloryCh.seal('bob', { x: 1 }, { encrypt: false });
+  const burner = new AgentChannel({ keys: mallory, directory: dir, requireEncryption: false }).seal('bob', { x: 1 }, { encrypt: false });
   const burnerRaw = JSON.parse(JSON.stringify(burner)) as typeof burner;
   const { alg: _a, keyId: _k, signature: _s, ...unsignedBurner } = { ...burnerRaw, id: legit.id };
   const reSigned = { ...unsignedBurner, ...signWith(unsignedBurner, mallory.signing) };
-  bobCh.open(reSigned);
-  assert(bobCh.open(legit).from === 'alice', 'another agent cannot burn a legitimate message id (replay is tracked per sender)');
+  const bobLegacy = new AgentChannel({ keys: bob, directory: dir, requireEncryption: false });
+  bobLegacy.open(reSigned);
+  assert(bobLegacy.open(legit).from === 'alice', 'another agent cannot burn a legitimate message id (replay is tracked per sender)');
   const capped = new AgentChannel({ keys: bob, directory: dir, maxPendingPerSender: 2 });
   capped.open(malloryCh.seal('bob', { n: 1 }));
   capped.open(malloryCh.seal('bob', { n: 2 }));
   assert(refused(() => capped.open(malloryCh.seal('bob', { n: 3 }))) === 'replay' && capped.open(aliceCh.seal('bob', { n: 1 })).from === 'alice', 'one flooding sender hits its own cap without locking out others');
 
-  // 7.4: plaintext is an explicit opt-out, reported on both sides, and refused under ASI enforce.
+  // Plaintext is an explicit opt-out on both sides (requireEncryption: false), reported, and refused under ASI enforce.
   const evs: AgentChannelEvent[] = [];
-  const aliceEv = new AgentChannel({ keys: alice, directory: dir, onEvent: (e) => { evs.push(e); } });
-  const bobEv = new AgentChannel({ keys: bob, directory: dir, onEvent: (e) => { evs.push(e); } });
+  const aliceEv = new AgentChannel({ keys: alice, directory: dir, requireEncryption: false, onEvent: (e) => { evs.push(e); } });
+  const bobEv = new AgentChannel({ keys: bob, directory: dir, requireEncryption: false, onEvent: (e) => { evs.push(e); } });
   const pt = aliceEv.seal('bob', { q: 2 }, { encrypt: false });
   const ptOpened = bobEv.open(pt);
   assert(!ptOpened.encrypted && evs.some((e) => e.type === 'plaintext-sent' && e.agentId === 'bob' && e.messageId === pt.id) && evs.some((e) => e.type === 'plaintext-received' && e.agentId === 'alice' && e.messageId === pt.id),
-    'plaintext needs encrypt: false, still opens (older senders), and is reported on both sides');
+    'with requireEncryption: false, plaintext needs encrypt: false, opens, and is reported on both sides');
   const dave = generateAgentKeys('dave');
   dir.add(signAgentKeyCard({ ...dave, kemPublicKey: undefined as unknown as Uint8Array }, directoryKey));
   let noKem = '';
   try { aliceCh.seal('dave', { x: 1 }); } catch (e) { noKem = String(e); }
-  assert(/no key-exchange key for dave/.test(noKem) && aliceCh.seal('dave', { x: 1 }, { encrypt: false }).body.enc === 'none', 'a recipient without a key-exchange key is refused, never silently sent plaintext');
+  assert(/no key-exchange key for dave/.test(noKem) && refused(() => aliceCh.seal('dave', { x: 1 }, { encrypt: false })) !== 'accepted' && aliceLegacy.seal('dave', { x: 1 }, { encrypt: false }).body.enc === 'none',
+    'a recipient without a key-exchange key is refused, never silently sent plaintext');
   const asiEvents: AsiEvent[] = [];
   const sink = { record: (e: AsiEvent) => { asiEvents.push(e); } };
-  new AgentChannel({ keys: bob, directory: dir, asi: createAsiConfig({ mode: 'audit', sink }) }).open(aliceCh.seal('bob', { a: 1 }, { encrypt: false }));
+  new AgentChannel({ keys: bob, directory: dir, requireEncryption: false, asi: createAsiConfig({ mode: 'audit', sink }) }).open(aliceLegacy.seal('bob', { a: 1 }, { encrypt: false }));
   assert(asiEvents.some((e) => e.kind === 'crypto' && e.outcome === 'would-deny' && e.agentId === 'alice'), 'ASI audit mode reports received plaintext (would-deny) without blocking');
   const enforce = createAsiConfig({ mode: 'enforce', sink });
-  const enforceBob = new AgentChannel({ keys: bob, directory: dir, asi: enforce });
-  const enforceAlice = new AgentChannel({ keys: alice, directory: dir, asi: enforce });
-  assert(refused(() => enforceBob.open(aliceCh.seal('bob', { a: 2 }, { encrypt: false }))) === 'encryption-required' && enforceAlice.seal('bob', { a: 3 }, { encrypt: false }).body.enc === AGENT_MESSAGE_ENCRYPTION,
-    'ASI enforce mode refuses plaintext and ignores encrypt: false');
+  const enforceBob = new AgentChannel({ keys: bob, directory: dir, requireEncryption: false, asi: enforce });
+  const enforceAlice = new AgentChannel({ keys: alice, directory: dir, requireEncryption: false, asi: enforce });
+  assert(refused(() => enforceBob.open(aliceLegacy.seal('bob', { a: 2 }, { encrypt: false }))) === 'encryption-required' && enforceAlice.seal('bob', { a: 3 }, { encrypt: false }).body.enc === AGENT_MESSAGE_ENCRYPTION && enforceAlice.encryptionRequired,
+    'ASI enforce mode overrides requireEncryption: false: it refuses plaintext and ignores encrypt: false');
 
   testAgentPrekeys(directoryKey, refused);
 
@@ -879,7 +888,8 @@ async function testAgentChannel() {
   }) as typeof fetch;
   try {
     const client = new SwarmTransportClient({ url, channel: aliceCh, serverId: 'bob', encrypt: false });
-    assert(((await client.call('run', { x: 7 })) as { echoed: number }).echoed === 7, 'an agent-signed call succeeds and the signed response verifies (signed plaintext on request)');
+    assert(((await client.call('run', { x: 7 })) as { echoed: number }).echoed === 7 && !(captured.find((b) => b.includes('"nai.sealed"')) ?? '"enc":"none"').includes('"enc":"none"'),
+      'an agent-signed call succeeds and the signed response verifies; encrypt: false is ignored on a channel that requires encryption (8.0 default)');
     const encClient = new SwarmTransportClient({ url, channel: aliceCh, serverId: 'bob' });
     assert(((await encClient.call('run', { x: secretDoc })) as { echoed: string }).echoed === secretDoc, 'an encrypted call (the default) works');
     const sealedBodies = captured.filter((b) => b.includes('"nai.sealed"'));

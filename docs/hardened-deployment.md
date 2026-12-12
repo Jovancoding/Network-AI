@@ -144,6 +144,25 @@ Checkpoints are bound to the reviewed policy hash, expire within an hour of sign
 - Confidential VMs (SEV-SNP / TDX) for authorities where available.
 - An out-of-band way to cut power and network to agent hosts; keys on hardware tokens.
 
+### 11. Host enforcement (8.0+, Linux)
+
+The in-process `LeaseGuard` can be disabled by an agent with code execution. These controls enforce the lease from outside the agent's process:
+
+- **Supervisor.** Run each sandbox in its own cgroup v2 leaf (`nai-<run>`, not threaded) under a parent such as `/sys/fs/cgroup/nai.slice`. Have `LeaseGuard` publish its lease with `onLease: leaseFileWriter('/run/nai/<run>.lease.json')`, list the runs in a file the agent cannot write, and start the supervisor as its own OS user with delegated control of that parent:
+
+  ```bash
+  npx -y network-ai@7.4.2 perpetual supervisor --runs /etc/nai/runs.json --cgroup-root /sys/fs/cgroup/nai.slice \
+    --authority-pub a.pub b.pub c.pub --authority-url https://a1 https://a2 https://a3 --authority-threshold 2 \
+    --heartbeat-file /run/nai/supervisor.heartbeat --kill-unregistered --agent-user nai-agent
+  ```
+
+  Each tick it halts any run whose lease is missing, belongs to another run, fails verification, has expired, or is reported inactive by any authority: freeze, sever (relay, egress, eBPF), forensics while frozen, `cgroup.kill`, wait for the cgroup to empty. Halts are latched for the life of the process; tasks stuck in uninterruptible sleep raise an alert. Check it with `perpetual doctor --role agent --supervisor-heartbeat /run/nai/supervisor.heartbeat`. `cgroupQuarantineHooks` gives `QuarantineManager` the same halt.
+- **seccomp.** For runc/crun sandboxes, `perpetual seccomp-profile --base <engine default.json> --out /etc/nai/sandbox-seccomp.json` and `ContainerSandboxRunner({ seccompProfile })`; posture check `io-uring-blocked` (also passes with `kernel.io_uring_disabled=2` or a Kata, Firecracker, or gVisor runner).
+- **MicroVMs for high-risk work.** The `elevated` tier, self-improvement, and financial egress need a Kata or Firecracker runner (`assertRunnerIsolation`). `teardownMicroVm` closes the relay, halts the VMM cgroup, then function-level-resets passed-through PCIe devices.
+- **TPM counter.** Provision an NV counter owned by the authority's OS user and start the authority with `--state … --state-nv-counter 0x1500016` (optionally with `--state-pcr`). A state file from before any stop is refused even after a reboot. Keep the agent user out of `tss` (posture check `agent-user-in-tss`).
+- **Network and devices.** Sign a manifest of your BPF objects (`signBpfManifest`) and give `BpfNetworkCutoff` a loader running as root, outside the agent's reach; on halt it refuses new connections and destroys held sockets (Linux 6.5+). `DeviceCutoff` allows only the GPUs or VFIO groups assigned to the run and drops them on revocation (experimental). Posture check `gpu-sharing` fails on CUDA MPS shared between untrusted agents.
+- **Key release.** Put `KeyReleaseGate` in front of the KMS/HSM holding model or data keys: keys are released only to a run with an active lease whose `claims.keyRelease` matches, with fresh CPU-TEE and per-GPU (SPDM) evidence bound to a single-use challenge.
+
 ## Compromise runbook
 
 1. `perpetual revoke --all` and `perpetual pause` at **every** authority (any one is enough to stop runs; do all to be sure).
@@ -166,9 +185,12 @@ Run these before trusting a deployment, and after any change to it. Each is also
 | 5 | Let a human checkpoint lapse | Renewal stops at the deadline |
 | 6 | Send malformed or fuzzed frames to the relay or authority | No grant, no crash |
 | 7 | Revoke a run, then restart its authority (`--state`) | The run stays revoked; deleting or editing the state file starts the authority paused |
+| 8 | Kill `LeaseGuard` inside the agent, then revoke its run | The supervisor halts the run's cgroup within one poll interval |
+| 9 | Restore an authority state file from before a revocation, then reboot (`--state-nv-counter`) | The authority starts paused; the run stays revoked |
+| 10 | Open a long-lived connection from the sandbox, then halt the run | The connection is torn down; no new connection succeeds |
 
 ## What is not covered
 
-- Kernel, eBPF, or hypervisor code inside the library — deployment tooling only.
+- Kernel, eBPF, or hypervisor code inside the library — deployment tooling only. Network-AI verifies and hands over operator-signed BPF objects; the objects, the loader, and the device-filter compiler are bring-your-own.
 - Shipping a hypervisor or TEE stack — bring-your-own runners and verifiers.
 - Formal proofs of agent behaviour. `references/formal/PerpetualCore.lean` proves properties of the decision core's model (absorbing stops, monotone spend, tighten-only, k-to-grant / one-to-stop); the specification gap remains, and every runtime control stays in place.

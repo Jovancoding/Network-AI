@@ -143,7 +143,8 @@ export interface TransportClientConfig {
   /**
    * Encrypt requests to the server (X25519 + ML-KEM-768, AES-256-GCM, to its
    * prekey when it offers one); responses come back encrypted. Default true
-   * with `channel`; set false to send signed plaintext.
+   * with `channel`; `false` sends signed plaintext only when the channel was
+   * created with `requireEncryption: false` (otherwise it is ignored).
    */
   encrypt?: boolean;
 }
@@ -516,14 +517,15 @@ export class SwarmTransportClient extends EventEmitter {
     if (this.channel) {
       const channel = this.channel;
       const serverId = this.serverId as string;
-      if (this.encrypt) {
+      const encrypt = this.encrypt || channel.encryptionRequired;
+      if (encrypt) {
         if (!channel.directory.lookup(serverId)?.kemKeyId && Date.now() >= this.prekeyRetryAt) await this.fetchServerPrekey();
         usedServerPrekey = channel.directory.lookup(serverId)?.kemKeyId !== undefined;
         const mine = channel.currentPrekey();
         if (this.ownPrekeyAcked !== mine.prekey.kemKeyId) meta.prekey = mine;
       }
       meta.sourceNode = channel.agentId;
-      meta.message = channel.seal(serverId, { id, method, params }, { kind: 'rpc', encrypt: this.encrypt, ...(this.config.ttlMs > 0 ? { ttlMs: this.config.ttlMs } : {}) });
+      meta.message = channel.seal(serverId, { id, method, params }, { kind: 'rpc', encrypt, ...(this.config.ttlMs > 0 ? { ttlMs: this.config.ttlMs } : {}) });
       outerMethod = SEALED_METHOD;
       outerParams = {};
     }

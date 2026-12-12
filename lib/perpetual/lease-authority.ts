@@ -33,6 +33,7 @@ import {
 } from './signing';
 import { verifyCheckpoint, type SignedCheckpoint } from './checkpoint';
 import { checkAttestation, type AttestationVerifier } from './attestation';
+import { keyReleaseDigest } from './key-release';
 import { verifyCapabilityEval, type SignedCapabilityEval } from './capability-eval';
 import { nextRunState, recordSpend, tightenError } from './core';
 import { resolveRotatedKey, verifyKeyRotation, type SignedKeyRotation } from './key-rotation';
@@ -70,7 +71,7 @@ export interface TightenDelta {
 /** One authority decision, for the audit trail. */
 export interface AuthorityEvent {
   at: number;
-  action: 'issue' | 'renew' | 'refuse' | 'revoke' | 'pause' | 'resume' | 'tighten' | 'alert' | 'policy' | 'stop' | 'checkpoint' | 'cosign' | 'capability-eval' | 'operator-key-rotated';
+  action: 'issue' | 'renew' | 'refuse' | 'revoke' | 'pause' | 'resume' | 'tighten' | 'alert' | 'policy' | 'stop' | 'checkpoint' | 'cosign' | 'capability-eval' | 'operator-key-rotated' | 'state';
   role: ControlRole;
   runId?: string;
   leaseId?: string;
@@ -212,6 +213,10 @@ export class LeaseAuthority {
   private readonly stateOptions?: AuthorityStateOptions;
   private stateGeneration = 0;
   private lastStateDigest: string | null = null;
+  /** Stop digest of the last saved state (counter moves when it changes) */
+  private lastStopDigest: string | null = null;
+  /** Monotonic counter value of the last saved state */
+  private stateEpoch: number | null = null;
   /** Operator-key rotations accepted at runtime (persisted, re-applied on restart) */
   private readonly runtimeRotations: SignedKeyRotation[] = [];
 
@@ -239,6 +244,7 @@ export class LeaseAuthority {
     let unusable = false;
     /** The restored operator key does not follow from the configured chain: keep the restored policy */
     let keyConflict = false;
+    let stateNote: string | null = null;
     if (options.state !== undefined) {
       this.stateOptions = checkAuthorityStateOptions(options.state);
       const loaded = loadAuthorityState(this.stateOptions, this.authorityKey.publicKey);
@@ -251,6 +257,11 @@ export class LeaseAuthority {
         const data = loaded.data;
         if (data !== undefined) {
           this.stateGeneration = loaded.status === 'ok' ? loaded.generation : (loaded.generation ?? 0);
+          if (loaded.status === 'ok') {
+            this.lastStopDigest = loaded.stopDigest ?? null;
+            this.stateEpoch = loaded.epoch ?? null;
+            if (loaded.note) stateNote = loaded.note;
+          }
           try {
             restored = parsePersistedState(data);
           } catch (err) {
@@ -290,6 +301,8 @@ export class LeaseAuthority {
         this.revokedAll = true;
         this.alertLatch = `state ${restored ? 'restored but not verified' : 'not restored'}: ${fault}; operator resume required`;
         this.emit({ action: 'pause', role: 'operator', reason: `${this.alertLatch}${kept ? ` (rejected file kept at ${kept})` : ''}` });
+      } else if (stateNote) {
+        this.emit({ action: 'state', role: 'operator', reason: stateNote });
       }
       this.persist();
     }
@@ -298,6 +311,11 @@ export class LeaseAuthority {
   /** Public key agents and the egress proxy use to verify leases. */
   get publicKey(): PublicKeyLike {
     return this.authorityKey.publicKey;
+  }
+
+  /** Monotonic counter value recorded in the last saved state (`null` without a counter). */
+  get stateCounterEpoch(): number | null {
+    return this.stateEpoch;
   }
 
   /** The effective policy: the signed policy narrowed by any tightening. */
@@ -720,6 +738,8 @@ export class LeaseAuthority {
     if (attReq && (typeof claims.attestationNonce !== 'string' || !/^[0-9a-f]{32}$/.test(claims.attestationNonce))) {
       return this.refuseCosign(role, runId, 'claims lack an attestation nonce');
     }
+    const krReq = this.signed.policy.keyRelease;
+    if (claims.keyRelease !== (krReq ? keyReleaseDigest(krReq) : undefined)) return this.refuseCosign(role, runId, 'claims key-release binding does not match the policy');
 
     const now = this.now();
     const policy = this.effectivePolicy();
@@ -955,9 +975,12 @@ export class LeaseAuthority {
     const digest = canonicalHash(data);
     if (digest === this.lastStateDigest) return;
     try {
-      saveAuthorityState(this.stateOptions, this.authorityKey, data, this.stateGeneration + 1, now);
+      const stopDigest = this.stateOptions.counter ? this.stopDigestOf(data) : undefined;
+      const saved = saveAuthorityState(this.stateOptions, this.authorityKey, data, this.stateGeneration + 1, now, stopDigest ? { digest: stopDigest, previous: this.lastStopDigest } : undefined);
       this.stateGeneration += 1;
       this.lastStateDigest = digest;
+      if (stopDigest) this.lastStopDigest = stopDigest;
+      if (saved.epoch !== undefined) this.stateEpoch = saved.epoch;
     } catch (err) {
       const reason = `state could not be saved (${err instanceof Error ? err.message : String(err)})`;
       if (!this.alertLatch) {
@@ -966,6 +989,26 @@ export class LeaseAuthority {
       }
       throw new Error(`LeaseAuthority: ${reason}; authority halted`);
     }
+  }
+
+  /**
+   * Hash of the state that stops or narrows work. Renewals and spend do not
+   * change it, so the monotonic counter only moves on stops, not per lease.
+   */
+  private stopDigestOf(s: PersistedState): string {
+    return canonicalHash({
+      paused: s.paused,
+      alertLatch: s.alertLatch,
+      revokedAll: s.revokedAll,
+      highestAlert: s.highestAlert,
+      overlay: s.overlay,
+      policyIssuedAt: s.policy.policy.issuedAt,
+      operatorKeyId: s.operatorKeyId,
+      checkpointAll: s.checkpointAll,
+      checkpointRun: [...s.checkpointRun].sort((a, b) => (a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : 0)),
+      capabilityEval: s.capabilityEval ? canonicalHash(s.capabilityEval) : null,
+      inactiveRuns: s.runs.filter(([, r]) => r.state !== 'active').map(([id, r]) => [id, r.state]).sort((a, b) => (a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : 0)),
+    });
   }
 
   private snapshotState(): PersistedState {
@@ -1087,6 +1130,7 @@ export class LeaseAuthority {
         issuer: keyIdOf(this.authorityKey.publicKey),
         ...(isHighRiskPolicy(policy) ? { highRisk: true as const } : {}),
         ...(attestationNonce ? { attestationNonce } : {}),
+        ...(this.signed.policy.keyRelease ? { keyRelease: keyReleaseDigest(this.signed.policy.keyRelease) } : {}),
       },
       this.authorityKey,
     );

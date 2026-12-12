@@ -55,6 +55,7 @@ const SUITES = [
   'test-perpetual-safety.ts',
   'test-perpetual-phase5.ts',
   'test-perpetual-fuzz.ts',
+  'test-hw-enforcement.ts',
   'test-pq-crypto.ts',
   'test-assurance.ts',
   'test-skill-scripts.ts',

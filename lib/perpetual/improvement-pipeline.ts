@@ -26,6 +26,7 @@ import type { ConsensusEvaluator } from '../asi/types';
 import { keyIdOf, signCanonical, verifyCanonical, type SigningKeyPair } from './signing';
 import type { GuardedTarget } from './guarded-paths';
 import type { ISandboxRunner, SandboxLimits, SandboxReceipt } from './sandbox';
+import { assertRunnerIsolation } from './isolation';
 import { SELF_IMPROVE_TOOL, type LeaseCheck } from './types';
 import { algOf, isSignatureAlg, type SignatureAlg } from '../pq-crypto';
 
@@ -125,6 +126,11 @@ export interface ImprovementPipelineOptions {
     limits?: Partial<SandboxLimits>;
     /** Populate the scratch workspace (default: copy the project without node_modules/.git/data/dist) */
     prepareWorkspace?: (dir: string) => void | Promise<void>;
+    /**
+     * With a `lease` set, the runner must be a microVM (self-improvement is
+     * high-risk). Set to run on gVisor or a shared kernel anyway.
+     */
+    acceptWeakerIsolation?: boolean;
   };
   consensus?: { engine: ConsensusEngine; evaluators: readonly ConsensusEvaluator[]; minFamilies?: number };
   /** Asked for every `human`-tier proposal (and mixed operator patches); no callback means not approved */
@@ -161,6 +167,7 @@ export class ImprovementPipeline {
 
   constructor(private readonly options: ImprovementPipelineOptions) {
     if (!options?.projectRoot || !options.guarded || !options.pipelineKey) throw new TypeError('ImprovementPipeline: projectRoot, guarded, and pipelineKey are required');
+    if (options.lease && options.sandbox && options.sandbox.acceptWeakerIsolation !== true) assertRunnerIsolation('microvm', options.sandbox.runner);
     this.root = realpathSync(resolve(options.projectRoot));
     this.now = options.now ?? Date.now;
   }
