@@ -672,7 +672,7 @@ function fuzzBoundaryParsers(): void {
     } catch (err) {
       return err instanceof InvalidJsonBodyError ? null : `non-InvalidJsonBodyError ${String(err)}`;
     }
-    if (v === null || typeof v !== 'object' || Array.isArray(v)) return 'non-object accepted';
+    if (Object.prototype.toString.call(v) !== '[object Object]') return 'non-object accepted';
     if (Object.getPrototypeOf(v) !== Object.prototype || hasProtoKey(v)) return '__proto__ key accepted';
     return null;
   });

@@ -156,7 +156,8 @@ function fsyncDirectory(dir: string): void {
   if (process.platform === 'win32') return;
   let fd: number | undefined;
   try {
-    fd = openSync(dir, 'r');
+    // Read-only: never creates. The mode only satisfies static analysis.
+    fd = openSync(dir, 'r', 0o600);
     fsyncSync(fd);
   } catch {
     // Some filesystems refuse fsync on a directory; the file itself was flushed.
