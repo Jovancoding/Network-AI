@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [8.0.0] - 2026-12-12
+
+Completes the Phase 11–15 security roadmap. Read [MIGRATION-8.0.md](MIGRATION-8.0.md) before upgrading: receivers refuse plaintext by default, self-improvement needs a microVM runner, and runc/crun sandboxes must block `io_uring`.
+
 ### Added — Phase 15: hardware-enforced termination (`lib/perpetual/`)
 - **seccomp profiles** (`hardenSeccompProfile`, `denylistSeccompProfile`, `seccompBlocksIoUring`, `loadSeccompProfile`) — container sandboxes can pin a checked seccomp profile that refuses `io_uring_*` and other kernel-attack-surface calls; `ContainerSandboxRunner({ seccompProfile })` passes it to the engine. New CLI `network-ai perpetual seccomp-profile [--base <engine-profile>] --out <file>`.
 - **Isolation requirements** (`requiredIsolation`, `assertRunnerIsolation`, `teardownMicroVm`) — runners report their isolation class (`shared-kernel`, `gvisor`, `microvm`); high-risk work (the `elevated` tier, self-improvement, financial egress) requires a microVM. The microVM teardown closes the host relay, halts the VMM's cgroup, then function-level-resets passed-through PCIe devices.
