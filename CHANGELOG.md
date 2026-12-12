@@ -7,6 +7,30 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added — Phase 13: active defence (`lib/defence/`)
+- **Blast-radius governor** (`BlastRadiusGovernor`, `assertActionAllowed`) — per-agent caps on actions per minute, total actions, distinct secrets, resources and destinations, and bytes sent out, enforced at five choke points: the egress proxy, `AgentRuntime`, `LockedBlackboard`, `AgentChannel`, and `AdapterRegistry`. Past a cap, every further action from that agent is refused until an operator releases it; a throwing governor counts as a refusal. `mode: 'monitor'` reports without refusing, for tuning.
+- **Capability handles** (`CapabilityStore`, `createEgressFetch`) — agents hold short-lived (at most 15 minutes), use-limited handles bound to one holder and one tool, instead of credentials; a stolen handle is useless to another agent.
+- **Automatic quarantine** (`QuarantineManager`) — one call contains a compromised agent everywhere: its lease and directory card are revoked, the egress proxy blocks its run, the governor refuses its actions, and an optional host hook freezes its process. Release needs an operator-signed, single-use release valid for at most an hour, and the revoked lease and card stay revoked.
+- **Tool supply chain** (`ToolPinStore`, `scanToolResult`, `McpServerAllowList`) — MCP tool definitions are pinned by hash and a changed tool is refused until re-approved; tool results are scanned for injected instructions; MCP servers launch only from an allowlist of exact package versions and executables (`npx`, `pnpx`, `bunx`, `pnpm dlx`, `uvx`).
+- **Identity hygiene** (`IdentityHygiene`) — reports dormant, over-granted, and long-lived agent identities and out-of-grant use, and can refuse out-of-grant actions.
+- **Detection** (`DetectionEngine`) — exfiltration volume, unusual destinations, credentials used outside the agent's plan, injection in inter-agent messages, and repeated refusals (probing); `monitor` reports, `enforce` refuses and quarantines. Actions without a valid agent id are refused.
+- **SIEM export** (`SiemSink`) — security events as OCSF, CEF, RFC 5424 syslog, or OTLP logs, hash-chained so a receiver can detect dropped, reordered, or edited events (`verifySiemChain`), delivered in batches over a BYO transport.
+- **Incident evidence** — `network-ai incident contain | snapshot | export | verify`: contain a run, capture a signed, read-only evidence bundle, export it, and verify it later.
+- **Recovery** (`OffHostReplicator`, `FileAppendOnlyStore`, `restoreDrill`) — append-only, hash-chained records replicated off-host with operator-signed manifests, and a restore drill that proves the backup verifies, so ransomware or a destructive agent cannot rewrite the history you restore from.
+- **Adversarial suite** (`test-adversarial.ts`, `npm run test:adversarial`) — a compromised agent tries to manipulate other agents, evade permissions, and rewrite its own governance.
+- **Reproducible OWASP evidence** — every OWASP Agentic Top 10 risk in `lib/owasp-compliance.ts` now cites named tests (`OwaspEvidence`). `npm run owasp:evidence` runs them and writes [`docs/owasp-evidence.md`](docs/owasp-evidence.md); `test-owasp.ts` fails if a cited test is renamed, removed, or no longer passing.
+- **CI**: `adversarial.yml` runs the attack suites and regenerates the evidence on every push and weekly; `threat-intel.yml` checks the dependency tree against OSV/GitHub advisories and the CISA Known Exploited Vulnerabilities catalogue every week and keeps one tracking issue current; four project-specific CodeQL queries (`.github/codeql/queries/`) enforce shell-free child processes, constant-time secret comparison, `crypto` randomness in security code, and that `NETWORK_AI_PQ_LEGACY` / `ASI_STRICT_MODE` are read only by their owning modules and never assigned.
+
+### Security
+- `ClaudeHookBridge` caught a permission-bypass flag only when it sat in one argument; `['--permission-mode', 'bypassPermissions']` split across two slipped through. Found by the adversarial suite.
+- Governance code is guarded by default: `lib/defence/`, `lib/assurance/`, `lib/agent-channel.ts`, `lib/claude-hooks.ts`, `lib/mcp-tool-consumer.ts`, and `lib/pq-crypto.ts` join the default `GuardedPaths`, and `defence:*` the guarded blackboard keys, so an agent cannot edit the code that limits it without an operator-signed approval.
+- The ClawHub publish script and the demo launcher no longer start child processes through a shell (flagged by the new CodeQL query).
+- Found by the pre-release security review, all fixed before release:
+  - `McpServerAllowList` judged a launcher by file name only, so `/tmp/attacker/npx` or `./tools/npx` with an allowlisted package passed. Launchers are now accepted by name only (paths must be listed `localCommands`), and `StdioClientTransport` spawns the launcher from an absolute `PATH` directory (`resolveCommand`), never the current directory.
+  - `resultScan: 'block'` did not scan JSON-RPC error messages or non-text content (embedded resources, structured content), so a malicious server could return injected instructions as an error. Every string in a result or error is now scanned, except image and audio data; results too large or too deeply nested to scan are withheld.
+  - A tool approved once could still be called after the server changed it, until something re-listed the tools. With pins, `callTool` now re-lists and re-checks pins whenever the tool cache is stale.
+  - The permission-bypass check could be evaded with shell quoting or escapes (`codex "--yolo"`, `--dangerously-skip-permission's'`) or with shell expansion. Flags are now also matched with quotes and escapes removed; launching a coding agent with arguments built by expansion (`$`, backticks, braces, `eval`, `xargs`) is refused; `--approval-mode yolo` and `danger-full-access` are added. This is a tripwire, not a boundary: the sandbox and AuthGuardian remain the control.
+
 ## [7.4.2] - 2026-12-12
 
 ### Security

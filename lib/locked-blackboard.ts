@@ -41,6 +41,7 @@ import type { BlackboardValidator, ReceiptSigner } from './asi/receipts';
 import type { AsiStrictConfig, TrustResolver, ValidationReceipt } from './asi/types';
 import type { GuardedCheck, LeaseCheck } from './perpetual/types';
 import { GuardedPathError } from './perpetual/guarded-paths';
+import { assertActionAllowed, type ActionGovernor } from './defence/blast-radius';
 
 const log = Logger.create('LockedBlackboard');
 
@@ -120,6 +121,11 @@ export interface LockedBlackboardOptions {
    * plans rely on cannot be a free-text claim.
    */
   identity?: AgentAuthenticator;
+  /**
+   * Blast-radius governor (`BlastRadiusGovernor`, roadmap 13.1): asked on every
+   * propose and direct write with the key as resource; a refusal throws `ActionRefusedError`.
+   */
+  governor?: ActionGovernor;
 }
 
 /** Linux `statfs` magic numbers of filesystems where `O_EXCL` lock files are not reliable across hosts. */
@@ -556,6 +562,7 @@ export class LockedBlackboard {
   private guarded: GuardedCheck | undefined;
   private assurance: AssuranceCommitCheck | undefined;
   private identity: AgentAuthenticator | undefined;
+  private governor: ActionGovernor | undefined;
 
   constructor(basePath: string = '.', auditLoggerOrOptions?: SecureAuditLogger | LockedBlackboardOptions, options?: LockedBlackboardOptions) {
     // Resolve to an absolute path to prevent insecure relative/temp-dir path propagation
@@ -567,7 +574,7 @@ export class LockedBlackboard {
     //   new LockedBlackboard(path, options)
     let env: string | undefined;
     let asi: LockedBlackboardAsiOptions | undefined;
-    if (auditLoggerOrOptions && typeof auditLoggerOrOptions === 'object' && ('conflictResolution' in auditLoggerOrOptions || 'throttleMs' in auditLoggerOrOptions || 'env' in auditLoggerOrOptions || 'disableWal' in auditLoggerOrOptions || 'asi' in auditLoggerOrOptions || 'lease' in auditLoggerOrOptions || 'guarded' in auditLoggerOrOptions || 'assurance' in auditLoggerOrOptions || 'identity' in auditLoggerOrOptions || 'durability' in auditLoggerOrOptions || 'networkFilesystem' in auditLoggerOrOptions)) {
+    if (auditLoggerOrOptions && typeof auditLoggerOrOptions === 'object' && ('conflictResolution' in auditLoggerOrOptions || 'throttleMs' in auditLoggerOrOptions || 'env' in auditLoggerOrOptions || 'disableWal' in auditLoggerOrOptions || 'asi' in auditLoggerOrOptions || 'lease' in auditLoggerOrOptions || 'guarded' in auditLoggerOrOptions || 'assurance' in auditLoggerOrOptions || 'identity' in auditLoggerOrOptions || 'durability' in auditLoggerOrOptions || 'networkFilesystem' in auditLoggerOrOptions || 'governor' in auditLoggerOrOptions)) {
       const opts = auditLoggerOrOptions as LockedBlackboardOptions;
       this.conflictResolution = opts.conflictResolution ?? 'first-commit-wins';
       this.throttleMs = opts.throttleMs ?? 0;
@@ -580,6 +587,7 @@ export class LockedBlackboard {
       this.guarded = opts.guarded;
       this.assurance = opts.assurance;
       this.identity = opts.identity;
+      this.governor = opts.governor;
     } else {
       this.auditLogger = auditLoggerOrOptions as SecureAuditLogger | undefined;
       this.conflictResolution = options?.conflictResolution ?? 'first-commit-wins';
@@ -593,6 +601,7 @@ export class LockedBlackboard {
       this.guarded = options?.guarded;
       this.assurance = options?.assurance;
       this.identity = options?.identity;
+      this.governor = options?.governor;
     }
     if (this.assurance !== undefined && typeof this.assurance?.check !== 'function') {
       throw new TypeError('LockedBlackboard: assurance must have a check(receipt, change) method');
@@ -981,6 +990,7 @@ ${cacheContent}
 
   private proposeInternal(key: string, value: unknown, sourceAgent: string, ttl?: number, priority?: AgentPriority): string {
     this.lease?.assertActive({ tool: 'blackboard_write' });
+    this.assertGoverned(key, sourceAgent);
     this.assertNotGuarded(key, value, sourceAgent);
     const changeId = `chg_${randomUUID().substring(0, 8)}`;
 
@@ -1025,6 +1035,16 @@ ${cacheContent}
     if (!reason) return;
     this.audit('BLACKBOARD_WRITE', sourceAgent, 'guarded', 'denied', { key, reason });
     throw new GuardedPathError(reason, { kind: 'key', name: key });
+  }
+
+  private assertGoverned(key: string, sourceAgent: string): void {
+    if (!this.governor) return;
+    try {
+      assertActionAllowed(this.governor, { agentId: sourceAgent, kind: 'blackboard', resource: key });
+    } catch (err) {
+      this.audit('BLACKBOARD_WRITE', sourceAgent, 'governor', 'denied', { key, reason: err instanceof Error ? err.message : 'refused' });
+      throw err;
+    }
   }
 
   /**
@@ -1474,6 +1494,7 @@ ${cacheContent}
     if (this.assurance) throw new AssuranceRequiredError('write()');
     this.enforceFlowControl();
     this.lease?.assertActive({ tool: 'blackboard_write' });
+    this.assertGoverned(key, sourceAgent);
     this.assertNotGuarded(key, value, sourceAgent);
     const holderId = `write-${randomUUID().substring(0, 8)}`;
     const lockStart = Date.now();

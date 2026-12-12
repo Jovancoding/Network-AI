@@ -90,18 +90,16 @@ for (const rel of STAGE_FILES) {
 }
 
 // ── Build clawhub command ─────────────────────────────────────────────────────
-// On Windows `npx` is a .cmd shim that only runs through cmd.exe, which has no
-// escape for `"` and expands %VAR% inside quotes, so those are rejected; other
-// metacharacters are literal inside quotes. Non-Windows runs with no shell.
-function quoteArg(arg) {
-  const str = String(arg);
-  if (/["%\r\n\0]/.test(str)) {
-    console.error(`${c.red}✖ argument contains a character that cannot be safely passed through cmd.exe (" % or newline): ${JSON.stringify(str)}${c.reset}`);
-    process.exit(1);
-  }
-  if (str !== '' && !/[\s()&|<>^]/.test(str)) return str;
-  const trailing = str.match(/\\*$/)[0];
-  return `"${str.slice(0, str.length - trailing.length)}${trailing}${trailing}"`;
+// npx is launched as `node npx-cli.js` with no shell on every platform, so no
+// argument (changelog text included) is ever parsed by cmd.exe or sh.
+function findNpxCli() {
+  const nodeDir = path.dirname(process.execPath);
+  const candidates = [
+    process.env.npm_execpath && path.join(path.dirname(process.env.npm_execpath), 'npx-cli.js'),
+    path.join(nodeDir, 'node_modules', 'npm', 'bin', 'npx-cli.js'),
+    path.join(nodeDir, '..', 'lib', 'node_modules', 'npm', 'bin', 'npx-cli.js'),
+  ];
+  return candidates.find((p) => p && fs.existsSync(p)) || null;
 }
 
 const cmd = ['clawhub', 'skill', 'publish', stage,
@@ -129,9 +127,13 @@ console.log(`${'─'.repeat(50)}\n`);
 // Exact CLI version (never unpinned): the publisher must not change under us.
 const CLAWHUB_CLI = 'clawhub@0.27.0';
 cmd[0] = CLAWHUB_CLI;
-const result = process.platform === 'win32'
-  ? spawnSync('npx', ['-y', ...cmd.map(quoteArg)], { cwd: ROOT, stdio: 'inherit', shell: true })
-  : spawnSync('npx', ['-y', ...cmd], { cwd: ROOT, stdio: 'inherit' });
+const npxCli = findNpxCli();
+if (!npxCli) {
+  fs.rmSync(stage, { recursive: true });
+  console.error(`${c.red}✖ could not locate npm's npx-cli.js next to ${process.execPath}; run via \`npm exec\` or a standard Node install${c.reset}`);
+  process.exit(1);
+}
+const result = spawnSync(process.execPath, [npxCli, '-y', ...cmd], { cwd: ROOT, stdio: 'inherit', shell: false, windowsHide: true });
 
 // ── Cleanup ───────────────────────────────────────────────────────────────────
 fs.rmSync(stage, { recursive: true });

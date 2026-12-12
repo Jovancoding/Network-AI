@@ -2,7 +2,7 @@
 
 ## Project Overview
 
-Network-AI is a TypeScript/Node.js multi-agent orchestrator — shared state, guardrails, budgets, and cross-framework coordination (v7.4.2). 5,237 tests across 50 suites.
+Network-AI is a TypeScript/Node.js multi-agent orchestrator — shared state, guardrails, budgets, and cross-framework coordination (v7.4.2). 5,514 tests across 53 suites.
 
 ## Architecture
 
@@ -51,13 +51,14 @@ Network-AI is a TypeScript/Node.js multi-agent orchestrator — shared state, gu
 - `lib/pq-crypto.ts` — post-quantum signatures: hybrid Ed25519 + ML-DSA-65 (FIPS 204) or SLH-DSA (FIPS 205) keys, sign/verify (both halves must verify), strict PEM, split HSM signing, key rotation, PQ TLS check; legacy Ed25519 refused unless `NETWORK_AI_PQ_LEGACY=allow` (warned once, audited, never under `ASI_STRICT_MODE=enforce`)
 - `lib/assurance/` — Adversarial assurance (opt-in): AssuranceGate veto chain at blackboard commit (sentry, quality validator, consensus, random reviewer), signed post-quantum receipts, separation of duties; `LockedBlackboard({ assurance })` refuses commits without a receipt and direct writes
 - `lib/perpetual/` — Perpetual Runtime (opt-in): LeaseAuthority + LeaseGuard (operator-signed leases, dead-man switch), EgressProxy, GuardedPaths, ContainerSandboxRunner, Sentry swarm (quorum), ImprovementPipeline, StateSnapshotter/SelfHealer, BudgetBalancer; CLI `network-ai perpetual`. Invariants: external stop works without agent cooperation; agents never modify their limits; spend stays inside signed ceilings
+- `lib/defence/` — Active defence (opt-in): BlastRadiusGovernor at every choke point, CapabilityStore, QuarantineManager, ToolPinStore + McpServerAllowList, DetectionEngine, SiemSink, incident evidence, OffHostReplicator; attack suite `test-adversarial.ts`
 - `adapters/` — 32 framework adapters (LangChain, AutoGen, CrewAI, MCP, Codex, Gemini, OpenAI Responses, Claude Agent SDK, MiniMax, NemoClaw, APS, Hermes, Orchestrator, etc.)
 
 ## Build & Test
 
 ```bash
 npm run typecheck              # Type-check (zero errors expected)
-npm run test:all              # All 5,237 tests across 50 suites
+npm run test:all              # All 5,514 tests across 53 suites
 npm test                      # Core orchestrator tests
 npm run test:adapters         # All 32 adapters
 ```

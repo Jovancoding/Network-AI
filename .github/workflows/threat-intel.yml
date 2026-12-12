@@ -1,0 +1,71 @@
+name: Threat intelligence
+
+# Phase 13.14: every week, check the dependency tree against OSV / GitHub
+# advisories and the CISA Known Exploited Vulnerabilities catalogue, and keep a
+# single tracking issue current. An unchanged finding set does not re-notify.
+
+"on":
+  schedule:
+    - cron: '0 7 * * 1'  # Every Monday at 07:00 UTC
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: threat-intel
+  cancel-in-progress: false
+
+jobs:
+  sweep:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      issues: write
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Setup Node.js
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce  # v6
+        with:
+          node-version: 20
+          cache: 'npm'
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Sweep advisories and exploited vulnerabilities
+        id: sweep
+        run: npx ts-node threat-intel.ts threat-intel-report.md
+
+      - name: Upload report
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
+        with:
+          name: threat-intel-report
+          path: threat-intel-report.md
+          retention-days: 90
+
+      - name: Open or update the tracking issue
+        if: steps.sweep.outputs.findings != '0'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          FINGERPRINT: ${{ steps.sweep.outputs.fingerprint }}
+        run: |
+          set -euo pipefail
+          case "$FINGERPRINT" in *[!0-9a-f]*|'') echo "bad fingerprint"; exit 1;; esac
+          gh label create threat-intel --color B60205 --description "Weekly threat-intelligence sweep" --force
+          number=$(gh issue list --label threat-intel --state open --limit 1 --json number --jq '.[0].number // empty')
+          if [ -z "$number" ]; then
+            gh issue create --title "Threat intelligence: open findings" --label threat-intel --body-file threat-intel-report.md
+          elif gh issue view "$number" --json body --jq .body | grep -q "fingerprint:$FINGERPRINT"; then
+            echo "Findings unchanged since the last sweep (issue #$number)."
+          else
+            gh issue edit "$number" --body-file threat-intel-report.md
+            gh issue comment "$number" --body "The finding set changed in this week's sweep. The issue body has the current report."
+          fi

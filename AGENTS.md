@@ -39,6 +39,7 @@ npm run test:cli              # CLI layer tests
 - `lib/pq-crypto.ts` — post-quantum signatures: hybrid Ed25519 + ML-DSA-65 (FIPS 204) or SLH-DSA (FIPS 205) keys, sign/verify (both halves must verify), strict PEM, split HSM signing, key rotation, PQ TLS check; legacy Ed25519 refused unless `NETWORK_AI_PQ_LEGACY=allow` (warned once, audited, never under `ASI_STRICT_MODE=enforce`)
 - `lib/assurance/` — Adversarial assurance (opt-in): AssuranceGate veto chain at blackboard commit (sentry, quality validator, consensus, random reviewer), signed post-quantum receipts, separation of duties; `LockedBlackboard({ assurance })` refuses commits without a receipt and direct writes
 - `lib/perpetual/` — Perpetual Runtime (opt-in): operator-signed leases + dead-man switch, egress proxy, guarded paths, sandbox runner, sentry swarm, self-improvement pipeline, verified snapshots, budget balancer (`network-ai perpetual` CLI)
+- `lib/defence/` — Active defence (opt-in): blast-radius governor at every choke point, capability handles, quarantine, MCP tool pinning and server allowlist, detection, SIEM export, incident evidence (`network-ai incident` CLI), off-host recovery
 - `adapters/` — 32 framework adapters (LangChain, AutoGen, CrewAI, MCP, Gemini, OpenAI Responses, Claude Agent SDK, etc.)
 - `bin/cli.ts` — CLI entry point (`npx -y network-ai@7.4.2`)
 - `bin/mcp-server.ts` — MCP server (stdio + SSE transports)

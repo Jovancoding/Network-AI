@@ -60,6 +60,9 @@ const SUITES = [
   'test-skill-scripts.ts',
   'test-plugin-pins.ts',
   'test-server-conformance.ts',
+  'test-defence.ts',
+  'test-adversarial.ts',
+  'test-owasp.ts',
 ];
 
 const WIDTH = 60;

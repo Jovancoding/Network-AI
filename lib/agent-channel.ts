@@ -46,6 +46,7 @@ import { asiViolation, getAsiConfig, isAsiActive, isAsiEnforcing } from './asi/c
 import type { AsiStrictConfig } from './asi/types';
 import { algOf, exportPublicKeyPem, isPostQuantumAlg, parsePublicKeyPem, type PublicKeyLike } from './pq-crypto';
 import { generateSigningKeyPair, keyIdOf, signWith, verifyCanonical, type SigningKeyPair, type Signer } from './perpetual/signing';
+import { governorVerdict, type ActionGovernor } from './defence/blast-radius';
 
 const AGENT = /^[A-Za-z0-9_.:@-]{1,128}$/;
 const KIND = /^[A-Za-z0-9_.:-]{1,64}$/;
@@ -95,7 +96,8 @@ export type AgentMessageErrorCode =
   | 'encryption-required'
   | 'forward-secrecy-required'
   | 'decrypt-failed'
-  | 'filtered';
+  | 'filtered'
+  | 'refused';
 
 /** Thrown when a message cannot be sealed or must be refused. */
 export class AgentMessageError extends Error {
@@ -425,6 +427,12 @@ export interface AgentChannelOptions {
   maxPendingPerSender?: number;
   /** Runs on every opened payload; return a reason to refuse it (e.g. prompt injection found) */
   filter?: (payload: unknown, from: string) => string | null | undefined;
+  /**
+   * Blast-radius governor (`BlastRadiusGovernor`, roadmap 13.1), asked before
+   * every seal with the recipient as resource and the payload size as bytes
+   * out; a refusal throws `AgentMessageError('refused')`.
+   */
+  governor?: ActionGovernor;
   now?: () => number;
 }
 
@@ -571,6 +579,10 @@ export class AgentChannel {
       throw new TypeError(`AgentChannel.seal: payload is not serializable (${(err as Error).message})`);
     }
     if (hasProtoKey(JSON.parse(plain))) throw new TypeError('AgentChannel.seal: payload contains a __proto__ key');
+    if (this.opts.governor) {
+      const verdict = governorVerdict(this.opts.governor, { agentId: this.agentId, kind: 'message', resource: to, bytesOut: Buffer.byteLength(plain) });
+      if (!verdict.allowed) throw new AgentMessageError('refused', `refused by the blast-radius governor: ${verdict.reason ?? 'refused'}`);
+    }
     const issuedAt = this.now();
     this.prunePrekeys(issuedAt);
     const header = { v: 'nai-msg-v1' as const, id: randomBytes(16).toString('hex'), from: this.agentId, to, kind, issuedAt, expiresAt: issuedAt + ttl };

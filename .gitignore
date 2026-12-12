@@ -41,3 +41,6 @@ examples/output/*.md
 
 # Local working notes (not for the repo)
 RELEASING.md
+
+threat-intel-report.md
+.github/codeql/queries/codeql-pack.lock.yml

@@ -30,6 +30,7 @@ import { verifyLeaseWith } from './lease-guard';
 import { PQ_TLS_GROUP, postQuantumTlsSupported } from './pq-tls';
 import type { SignedLease } from './types';
 import type { PublicKeyLike } from '../pq-crypto';
+import { governorVerdict, type ActionGovernor } from '../defence/blast-radius';
 
 /** One upstream an agent may reach by name. */
 export interface EgressRoute {
@@ -54,7 +55,8 @@ export interface EgressRoute {
 /** One proxy decision, for the audit trail. */
 export interface EgressEvent {
   at: number;
-  outcome: 'forwarded' | 'denied' | 'error';
+  /** control = an operator action (run block, credential revoke or rotation), not an agent request */
+  outcome: 'forwarded' | 'denied' | 'error' | 'control';
   route?: string;
   leaseId?: string;
   runId?: string;
@@ -96,6 +98,18 @@ export interface EgressProxyOptions {
   tripwires?: { scan(value: unknown): readonly { label: string }[] };
   /** Called on every tripwire hit (wire to the authority as the proxy's own sentry identity) */
   onTripwire?: (hit: { label: string; route?: string; runId?: string; leaseId?: string }) => void;
+  /**
+   * Block a run in this proxy on its first tripwire hit, so it cannot try
+   * again before the authority revokes it (default true). Undo with
+   * {@link EgressProxy.unblockRun} after a human review.
+   */
+  blockRunOnTripwire?: boolean;
+  /**
+   * Blast-radius governor (`BlastRadiusGovernor`); asked before every forward
+   * with the run id as the agent id, the route as destination, the credential
+   * route as secret, and the body size as bytes out. A refusal answers 429.
+   */
+  governor?: ActionGovernor;
   onEvent?: (event: EgressEvent) => void;
   now?: () => number;
 }
@@ -122,6 +136,10 @@ export class EgressProxy {
   private readonly statusCache = new Map<string, number>();
   private readonly rate = new Map<string, number[]>();
   private readonly runSpend = new Map<string, number>();
+  private readonly blockedRuns = new Map<string, string>();
+  /** Revoked credentials (route → true) and per-route credential generation */
+  private readonly credentialRevoked = new Set<string>();
+  private readonly credentialVersions = new Map<string, number>();
   private readonly now: () => number;
 
   constructor(private readonly options: EgressProxyOptions) {
@@ -149,7 +167,60 @@ export class EgressProxy {
         throw new TypeError(`EgressProxy: route ${route.name} has an invalid financial limit`);
       }
       this.routes.set(route.name, { ...route, base });
+      if (route.credential) this.credentialVersions.set(route.name, 1);
     }
+  }
+
+  /** Refuse every request of `runId` (quarantine, incident containment) until {@link unblockRun}. */
+  blockRun(runId: string, reason = 'blocked'): void {
+    if (typeof runId !== 'string' || !ROUTE_NAME.test(runId)) throw new TypeError('EgressProxy.blockRun: invalid runId');
+    if (!this.blockedRuns.has(runId) && this.blockedRuns.size >= 100_000) throw new Error('EgressProxy.blockRun: too many blocked runs');
+    this.blockedRuns.set(runId, String(reason).slice(0, 256));
+    this.emit({ outcome: 'control', runId, reason: `run blocked: ${String(reason).slice(0, 128)}` });
+  }
+
+  /** Lift a {@link blockRun}; only after a human review (e.g. a signed quarantine release). */
+  unblockRun(runId: string): void {
+    this.blockedRuns.delete(runId);
+  }
+
+  /** Why `runId` is blocked, or `null`. */
+  runBlocked(runId: string): string | null {
+    return this.blockedRuns.get(runId) ?? null;
+  }
+
+  /**
+   * Stop injecting the credential of `route` at once (every request answers
+   * 503 'credential revoked') — for a suspected leak, before the provider-side
+   * key is rotated. Resume with {@link rotateCredential}.
+   */
+  revokeCredential(route: string): void {
+    const r = this.routes.get(route);
+    if (!r?.credential) throw new TypeError(`EgressProxy.revokeCredential: route ${route} has no credential`);
+    this.credentialRevoked.add(route);
+    this.emit({ outcome: 'control', route, reason: 'credential revoked' });
+  }
+
+  /**
+   * Install a new credential source for `route` (after rotating the key at the
+   * provider) and lift a revocation. Returns the new credential generation.
+   */
+  rotateCredential(route: string, value: () => string): number {
+    const r = this.routes.get(route);
+    if (!r?.credential) throw new TypeError(`EgressProxy.rotateCredential: route ${route} has no credential`);
+    if (typeof value !== 'function') throw new TypeError('EgressProxy.rotateCredential: value must be a function');
+    r.credential = { ...r.credential, value };
+    this.credentialRevoked.delete(route);
+    const version = (this.credentialVersions.get(route) ?? 1) + 1;
+    this.credentialVersions.set(route, version);
+    this.emit({ outcome: 'control', route, reason: `credential rotated to generation ${version}` });
+    return version;
+  }
+
+  /** Current credential generation of `route` and whether it is revoked, or `null` for a route without a credential. */
+  credentialState(route: string): { version: number; revoked: boolean } | null {
+    if (!this.routes.get(route)?.credential) return null;
+    return { version: this.credentialVersions.get(route) ?? 1, revoked: this.credentialRevoked.has(route) };
   }
 
   /** HTTP handler: `/<route>/<path>` with the lease in `X-Network-AI-Lease`. */
@@ -177,7 +248,11 @@ export class EgressProxy {
     const url = new URL(req.url ?? '/', 'http://proxy.local');
     const [, routeName = '', ...rest] = url.pathname.split('/');
     const early = this.tripwireIn([req.url ?? '', headerText(req)]);
-    if (early) return this.tripped(res, early, { route: routeName || undefined, ...leaseContext(req.headers[LEASE_HEADER]) });
+    if (early) {
+      const earlyLease = decodeLease(req.headers[LEASE_HEADER]);
+      const verified = earlyLease !== null && verifyLeaseWith(earlyLease, this.options, this.now()) === null;
+      return this.tripped(res, early, { route: routeName || undefined, ...leaseContext(req.headers[LEASE_HEADER]) }, verified);
+    }
     const route = this.routes.get(routeName);
     if (!route) return this.deny(res, 404, 'unknown route', {});
 
@@ -186,6 +261,8 @@ export class EgressProxy {
     const ctx = { route: routeName, leaseId: lease.claims.leaseId, runId: lease.claims.runId };
     const invalid = verifyLeaseWith(lease, this.options, this.now());
     if (invalid) return this.deny(res, 403, invalid, ctx);
+    const blocked = this.blockedRuns.get(lease.claims.runId);
+    if (blocked !== undefined) return this.deny(res, 403, 'run blocked', ctx);
     if (!(lease.claims.scope.destinations ?? []).includes(routeName)) return this.deny(res, 403, 'route outside lease scope', ctx);
     if (!(await this.leaseActive(lease.claims.leaseId, lease.claims.runId))) return this.deny(res, 403, 'lease revoked or paused', ctx);
     if (!this.allowRate(lease.claims.leaseId)) return this.deny(res, 429, 'rate limit', ctx);
@@ -204,7 +281,13 @@ export class EgressProxy {
     const body = await readBody(req, this.options.maxRequestBytes ?? 1024 * 1024);
     if (body === null) return this.deny(res, 413, 'request body too large', ctx);
     const inBody = this.tripwireIn([body]);
-    if (inBody) return this.tripped(res, inBody, ctx);
+    if (inBody) return this.tripped(res, inBody, ctx, true);
+    if (route.credential && this.credentialRevoked.has(routeName)) return this.deny(res, 503, 'credential revoked', ctx);
+    const verdict = governorVerdict(this.options.governor, {
+      agentId: ctx.runId, runId: ctx.runId, kind: 'egress', destination: routeName,
+      ...(route.credential ? { secret: `egress:${routeName}` } : {}), bytesOut: body.length,
+    });
+    if (!verdict.allowed) return this.deny(res, 429, 'blast-radius limit', ctx);
 
     let amount = 0;
     if (route.financial) {
@@ -284,10 +367,18 @@ export class EgressProxy {
     return null;
   }
 
-  private tripped(res: ServerResponse, label: string, ctx: Partial<EgressEvent>): void {
+  private tripped(res: ServerResponse, label: string, ctx: Partial<EgressEvent>, leaseVerified = false): void {
     // Generic response: the agent must not learn which value was a decoy.
     this.deny(res, 403, 'forbidden', ctx, false);
     this.emit({ outcome: 'denied', ...ctx, status: 403, reason: `tripwire: ${label.slice(0, 128)}` });
+    // Only a verified lease names the run: an unverified header could otherwise get someone else's run blocked.
+    if (leaseVerified && ctx.runId && this.options.blockRunOnTripwire !== false && ROUTE_NAME.test(ctx.runId)) {
+      try {
+        this.blockRun(ctx.runId, 'tripwire');
+      } catch {
+        // Block table full: the request is still refused, and the authority is alerted below.
+      }
+    }
     try {
       this.options.onTripwire?.({ label, route: ctx.route, runId: ctx.runId, leaseId: ctx.leaseId });
     } catch {

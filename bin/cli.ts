@@ -72,6 +72,7 @@ import {
   resolveRotatedKey,
 } from '../lib/perpetual';
 import type { BudgetPolicy, CapabilityEval, PostureInput, RenewalPolicy, RotationRole, Signer, SignedKeyRotation, SignedPolicy, SigningKey } from '../lib/perpetual';
+import { newIncidentId, signEvidence, snapshotEvidence, verifyEvidence } from '../lib/defence/evidence';
 import { createPrivateKey } from 'crypto';
 
 // eslint-disable-next-line @typescript-eslint/no-var-requires
@@ -1542,6 +1543,81 @@ program.command('resume')
     }
     fs.unlinkSync(sentinel);
     print(g.json ? { paused: false, resumed: true } : '✓ system resumed', g.json);
+  });
+
+// ── incident (containment and signed evidence) ───────────────────────────────
+
+const incidentCmd = program.command('incident')
+  .description('Incident response: contain a run, snapshot evidence, sign and verify evidence bundles');
+
+incidentCmd.command('contain <runId>')
+  .description('Revoke a run\'s lease at the authority (and optionally pause this orchestrator); records the incident (operator)')
+  .option('--reason <text>', 'reason recorded in the audit trail', 'contained by operator')
+  .option('--pause-local', 'also write the SYSTEM_PAUSED sentinel in the data directory')
+  .option('--authority-url <url>', 'lease authority URL', AUTHORITY_URL_DEFAULT)
+  .action(async (runId: string, opts: { reason: string; pauseLocal?: boolean; authorityUrl: string }, cmd: Command) => {
+    const g = cmd.optsWithGlobals<{ data: string; json: boolean }>();
+    if (!/^[A-Za-z0-9_.:-]{1,128}$/.test(runId)) die('invalid runId');
+    const incidentId = newIncidentId();
+    await operatorCall(opts.authorityUrl, 'POST', '/v1/control/revoke', { runId, reason: `incident ${incidentId}: ${opts.reason}` });
+    const dataDir = resolveData(g);
+    if (opts.pauseLocal) {
+      fs.mkdirSync(dataDir, { recursive: true });
+      fs.writeFileSync(path.join(dataDir, 'SYSTEM_PAUSED'), JSON.stringify({ at: new Date().toISOString(), reason: `incident ${incidentId}` }) + '\n', 'utf8');
+    }
+    const record = { incidentId, action: 'contain', runId, reason: opts.reason, at: Date.now(), pausedLocal: opts.pauseLocal === true };
+    appendJsonl(path.join(dataDir, 'incidents', 'incidents.jsonl'), record);
+    print(g.json ? record : `✓ contained ${runId} (incident ${incidentId})`, g.json);
+  });
+
+incidentCmd.command('snapshot')
+  .description('Copy evidence (default: the data directory) into a new bundle with a SHA-256 manifest')
+  .requiredOption('--out <dir>', 'bundle directory to create (must not exist)')
+  .option('--source <paths...>', 'files or directories to collect (default: the data directory)')
+  .option('--id <incidentId>', 'incident id (default: generated)')
+  .option('--reason <text>', 'reason stored in the manifest')
+  .action((opts: { out: string; source?: string[]; id?: string; reason?: string }, cmd: Command) => {
+    const g = cmd.optsWithGlobals<{ data: string; json: boolean }>();
+    try {
+      const manifest = snapshotEvidence({ sources: opts.source ?? [resolveData(g)], outDir: opts.out, incidentId: opts.id, reason: opts.reason });
+      print(g.json ? manifest : `✓ ${manifest.files.length} file(s) collected for ${manifest.incidentId} → ${path.resolve(opts.out)} (sign with \`incident export\`)`, g.json);
+    } catch (err) {
+      die(err instanceof Error ? err.message : String(err));
+    }
+  });
+
+incidentCmd.command('export')
+  .description('Sign an evidence bundle\'s manifest with the operator key (writes manifest.sig.json)')
+  .requiredOption('--bundle <dir>', 'bundle directory from `incident snapshot`')
+  .option('--key <file>', 'operator private key (.key)')
+  .option('--signer-cmd <program>', 'sign with an external program (HSM/KMS bridge) instead of --key')
+  .option('--signer-arg <args...>', 'arguments for --signer-cmd')
+  .option('--signer-pub <file>', 'public key the --signer-cmd signs for (.pub)')
+  .action((opts: { bundle: string; key?: string; signerCmd?: string; signerArg?: string[]; signerPub?: string }, cmd: Command) => {
+    const g = cmd.optsWithGlobals<{ json: boolean }>();
+    try {
+      const signed = signEvidence(opts.bundle, signingKeyFrom(opts));
+      print(g.json ? { incidentId: signed.manifest.incidentId, keyId: signed.keyId, alg: signed.alg, files: signed.manifest.files.length } : `✓ bundle ${signed.manifest.incidentId} signed (${signed.alg}, key ${signed.keyId})`, g.json);
+    } catch (err) {
+      die(err instanceof Error ? err.message : String(err));
+    }
+  });
+
+incidentCmd.command('verify')
+  .description('Verify a signed evidence bundle: signature, every file hash, no extra files (exit 1 on failure)')
+  .requiredOption('--bundle <dir>', 'bundle directory')
+  .requiredOption('--pub <file>', 'operator public key (.pub)')
+  .action((opts: { bundle: string; pub: string }, cmd: Command) => {
+    const g = cmd.optsWithGlobals<{ json: boolean }>();
+    let result: ReturnType<typeof verifyEvidence>;
+    try {
+      result = verifyEvidence(opts.bundle, readPublicKey(opts.pub));
+    } catch (err) {
+      die(err instanceof Error ? err.message : String(err));
+    }
+    if (g.json) print(result, true);
+    else process.stdout.write(result.ok ? `✓ bundle ${result.incidentId} verified (${result.files} file(s))\n` : `✗ bundle failed verification:\n  ${result.problems.join('\n  ')}\n`);
+    if (!result.ok) process.exit(1);
   });
 
 // ── parse ─────────────────────────────────────────────────────────────────────

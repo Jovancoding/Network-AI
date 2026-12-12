@@ -13,6 +13,8 @@
     "run.ts",
     "run-tests.ts",
     "demo-*.ts",
+    "gen-owasp-evidence.ts",
+    "threat-intel.ts",
     "examples"
   ]
 }

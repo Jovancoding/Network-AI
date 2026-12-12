@@ -1142,6 +1142,8 @@ export * from './lib/asi';
 export * from './lib/perpetual';
 // Adversarial assurance — veto chain at commit, separation of duties (opt-in)
 export * from './lib/assurance';
+// Runtime defence — blast-radius caps, quarantine, tool pinning, detection, SIEM, recovery (opt-in)
+export * from './lib/defence';
 export { createAdapterTestSuite } from './lib/adapter-test-harness';
 export type { AdapterTestSuiteConfig, AdapterTestResult, AssertFn, SectionFn } from './lib/adapter-test-harness';
 export { SwarmTransportServer, SwarmTransportClient } from './lib/swarm-transport';
@@ -1883,4 +1885,4 @@ export type { EffortPolicyOptions, EffortDecision } from './lib/effort-policy';
 export { ThinkingBlockManager } from './lib/thinking-blocks';
 export type { ReasoningExtractionCheck } from './lib/thinking-blocks';
 export { OWASP_AGENTIC_TOP10_2026, verifyOwaspCoverage, formatOwaspReport } from './lib/owasp-compliance';
-export type { OwaspControl, OwaspCoverageReport, CoverageStatus } from './lib/owasp-compliance';
+export type { OwaspControl, OwaspCoverageReport, CoverageStatus, OwaspEvidence } from './lib/owasp-compliance';

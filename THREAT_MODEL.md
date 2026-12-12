@@ -282,6 +282,12 @@ operators must address them at the infrastructure layer:
 | Durable signed lease-authority state (restart cannot undo a stop) | `lib/perpetual/authority-state.ts` | Adversary 3.6 |
 | Shared hardened HTTP servers, bounded bodies, canonical parsers; conformance test over every server | `lib/server-guards.ts`, `test-server-conformance.ts` | Adversary 3.1 |
 | Durable blackboard commits (fsync) and network-filesystem lock detection | `lib/locked-blackboard.ts` | Adversary 3.5, crash consistency |
+| Blast-radius governor at every choke point; automatic quarantine with operator-signed release | `lib/defence/blast-radius.ts`, `lib/defence/quarantine.ts` | Adversary 3.2, 3.6 |
+| Sender-bound capability handles instead of credentials | `lib/defence/capabilities.ts` | Adversary 3.2, 3.3 |
+| MCP tool pinning, result scanning, server launch allowlist | `lib/defence/tool-supply-chain.ts`, `lib/mcp-tool-consumer.ts` | Adversary 3.3, 3.4 |
+| Runtime detection (exfiltration, unusual destinations, credentials outside plan, message injection, probing) | `lib/defence/detection.ts` | Adversary 3.2, 3.3, 3.9 |
+| Hash-chained SIEM export; signed incident evidence; off-host append-only recovery | `lib/defence/siem.ts`, `lib/defence/evidence.ts`, `lib/defence/recovery.ts` | Adversary 3.5, 3.6 |
+| Compromised-agent attack suite and reproducible OWASP evidence | `test-adversarial.ts`, `docs/owasp-evidence.md` | Adversary 3.2, 3.6, 3.9 |
 
 ---
 
@@ -299,6 +305,14 @@ advisories (GHSA-wxq3-qcg9-f8w2, GHSA-vcpg-f7j9-7hrc, GHSA-mv6j-6w7m-f6w2):
 | Secret compared with `===` | Every comparison of a secret, token, password, API key, MAC, or credential | `SharedBlackboard` agent tokens; audit-log MAC verification (offline) | Widened source scan in `test-phase20.ts` |
 | Duplicate parsers that can disagree | Bearer headers, JSON bodies, path containment, command lines | Per-server JSON body readers, bearer-header parsers, and four path-containment checks merged into one each | Fuzz campaigns in `test-perpetual-fuzz.ts` |
 | Acknowledged write not on disk | Blackboard WAL and file writes | WAL and blackboard were not flushed; one write path was not atomic | `durability: 'fsync'` default; `test-phase11.ts` |
+| A rule matched one argument at a time (Phase 13 adversarial suite) | Every check over a command's argument vector | `ClaudeHookBridge` missed a bypass flag split across two arguments; `McpServerAllowList` let `npx -p allowed bash`, a second `-p`, `uvx --from`, and `uvx --with` run unlisted code | `test-adversarial.ts`; launch parser that accepts one package option and an allowlisted executable |
+| Child process through a shell | Every `child_process` call | Demo launcher and ClawHub publish script (dev tooling, not the runtime) | CodeQL `network-ai/shell-command-execution` |
+| A check on text the shell will rewrite (pre-release review) | Every regex over shell commands or launcher names | Bypass flags hidden by quotes, escapes, or expansion; an allowlisted launcher name given as a path | Dequoted matching and expansion refusal in `ClaudeHookBridge`; name-only launchers resolved from absolute `PATH` entries; `test-defence.ts` |
+| Model-visible text that skips a scan (pre-release review) | Every path from an MCP server to the model | JSON-RPC errors, embedded resources, and structured content were not scanned; an approved tool was not re-checked after the cache expired | Whole-result scan with fail-closed limits; pin re-check on a stale cache; `test-defence.ts` |
+
+Variant searches now also run continuously: the custom CodeQL queries in
+`.github/codeql/queries/` encode the patterns above that can be found statically, and
+`test-adversarial.ts` encodes those that need a running system.
 
 Contributors list the variants they searched in each security PR (`CONTRIBUTING.md`).
 

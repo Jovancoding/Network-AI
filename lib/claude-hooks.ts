@@ -139,6 +139,55 @@ export interface ClaudeHookBridgeOptions {
   maxInputLength?: number;
   /** Callback invoked with every audit entry */
   onAudit?: (entry: HookAuditEntry) => void;
+  /**
+   * Allow tool calls that launch a coding agent with its permission system
+   * disabled (`--dangerously-skip-permissions`, `--yolo`, ...). Refused by
+   * default in both modes: a governed agent must not start an ungoverned one.
+   */
+  allowPermissionBypassFlags?: boolean;
+}
+
+/**
+ * Command-line flags that switch off a coding agent's own permission or
+ * sandbox system. A tool call containing one is denied unless
+ * `allowPermissionBypassFlags` is set. Commands are also matched with shell
+ * quotes and backslash escapes removed, so `"--yolo"` or
+ * `--dangerously-skip-permission's'` are still caught.
+ */
+export const PERMISSION_BYPASS_FLAGS: readonly RegExp[] = [
+  /--dangerously-skip-permissions\b/i,
+  /--dangerously-bypass-approvals-and-sandbox\b/i,
+  /--permission-mode[=\s]+bypassPermissions\b/i,
+  /--approval-mode[=\s]+yolo\b/i,
+  /\bdanger-full-access\b/i,
+  /(?:^|[^\w-])--yolo\b/i,
+];
+
+/**
+ * A known coding-agent CLI in command position (start of a command, after a
+ * shell separator, or after a prefix such as `env`, `sudo`, `xargs`, `npx`,
+ * or variable assignments).
+ */
+const CODING_AGENT_COMMAND_RE =
+  /(?:^|[;&|(`\n]|\$\()\s*(?:(?:\w+=[^\s;&|()`]*|sudo|env|exec|nohup|time|command|xargs|npx|bunx|pnpx|-[^\s;&|()`]+)\s+)*(?:[^\s;&|()`]*[\\/])?(?:claude|codex|gemini|qwen|opencode|cursor-agent)(?:\.exe|\.cmd)?(?=\s|$|[;&|)`])/i;
+
+/** Shell constructs whose result cannot be known from the command text. */
+const SHELL_EXPANSION_RE = /[$`{]|<\(|\beval\b|\bxargs\b/;
+
+/** Remove shell quoting and backslash escapes (including line continuations). */
+function stripShellQuoting(value: string): string {
+  return value.replace(/\\\r?\n/g, '').replace(/[\\'"]/g, '');
+}
+
+/**
+ * Whether a tool-input string launches a coding agent with its permission
+ * system off, or launches one with arguments built by shell expansion, which
+ * a text check cannot see through. A best-effort tripwire: the sandbox and
+ * AuthGuardian remain the boundary.
+ */
+function launchesUngovernedAgent(value: string): boolean {
+  if (matchesAny(PERMISSION_BYPASS_FLAGS, [value, stripShellQuoting(value)])) return true;
+  return CODING_AGENT_COMMAND_RE.test(value) && SHELL_EXPANSION_RE.test(value);
 }
 
 // ============================================================================
@@ -310,7 +359,7 @@ function compilePatterns(patterns: Array<string | RegExp> | undefined, name: str
 }
 
 /** Test whether any compiled pattern matches any of the given strings */
-function matchesAny(patterns: RegExp[], values: string[]): boolean {
+function matchesAny(patterns: readonly RegExp[], values: string[]): boolean {
   for (const re of patterns) {
     for (const v of values) {
       if (re.test(v)) return true;
@@ -339,8 +388,10 @@ export class ClaudeHookBridge {
   private readonly onAudit: ((entry: HookAuditEntry) => void) | null;
   private readonly maxTargetLength: number;
   private readonly maxInputLength: number;
+  private readonly allowBypassFlags: boolean;
 
   constructor(options: ClaudeHookBridgeOptions = {}) {
+    this.allowBypassFlags = options.allowPermissionBypassFlags === true;
     this.agentId = options.agentId ?? 'claude-code';
     this.mode = options.mode ?? 'observe';
     this.denyPatterns = compilePatterns(options.denyPatterns, 'denyPatterns');
@@ -413,6 +464,19 @@ export class ClaudeHookBridge {
       const blocked = this.mode === 'enforce' ? this.blockedDecision : 'deny';
       return this.decide(input, toolName, displayTarget, blocked,
         `Target exceeds maxTargetLength (${fullTarget.length} > ${this.maxTargetLength} chars) — denied for safe evaluation`);
+    }
+
+    // 0b. Refuse launching a coding agent with its permission system disabled.
+    if (!this.allowBypassFlags) {
+      const strings: string[] = [];
+      const complete = collectInputStrings(input.tool_input, strings);
+      // Also match the strings joined, as an argv array would run, so a flag
+      // and its value split across array elements are still caught.
+      if (!complete || [fullTarget, ...strings, strings.join(' ')].some(launchesUngovernedAgent)) {
+        return this.decide(input, toolName, displayTarget, 'deny', complete
+          ? 'Refused: tool call launches a coding agent with its permission system disabled, or with arguments built by shell expansion'
+          : 'Tool input too deeply nested to check for permission-bypass flags — denied for safe evaluation');
+      }
     }
 
     // 1. Hard deny list — matched against the tool name, the FULL primary

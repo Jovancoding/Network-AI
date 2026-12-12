@@ -25,6 +25,7 @@ import type {
 import { AdapterAlreadyRegisteredError, AdapterNotFoundError, ValidationError } from '../lib/errors';
 import { CircuitBreaker, CircuitOpenError } from '../lib/circuit-breaker';
 import type { CircuitBreakerConfig, CircuitState } from '../lib/circuit-breaker';
+import { governorVerdict, type ActionGovernor } from '../lib/defence/blast-radius';
 
 /**
  * Factory function that creates an adapter instance on demand.
@@ -91,8 +92,10 @@ export class AdapterRegistry {
   private circuitBreakerConfig: CircuitBreakerConfig;
   /** Ordered list of fallback adapter names tried when the primary circuit opens. */
   private fallbackChain: string[];
+  /** Blast-radius governor asked before every execution (roadmap 13.1). */
+  private readonly governor: ActionGovernor | undefined;
 
-  constructor(config?: RegistryConfig & { retryPolicy?: Partial<RetryPolicy>; circuitBreaker?: CircuitBreakerConfig; fallbackChain?: string[] }) {
+  constructor(config?: RegistryConfig & { retryPolicy?: Partial<RetryPolicy>; circuitBreaker?: CircuitBreakerConfig; fallbackChain?: string[]; governor?: ActionGovernor }) {
     if (config) {
       this.defaultAdapterName = config.defaultAdapter ?? null;
       this.routes = config.routes ?? [];
@@ -100,6 +103,7 @@ export class AdapterRegistry {
     this.retryPolicy = { ...DEFAULT_RETRY_POLICY, ...config?.retryPolicy };
     this.circuitBreakerConfig = config?.circuitBreaker ?? {};
     this.fallbackChain = config?.fallbackChain ?? [];
+    this.governor = config?.governor;
   }
 
   /**
@@ -439,6 +443,13 @@ export class AdapterRegistry {
     payload: AgentPayload,
     context: AgentContext
   ): Promise<AgentResult> {
+    if (this.governor) {
+      // The calling agent is the one being governed; the target agent is the resource it touches.
+      const verdict = governorVerdict(this.governor, { agentId: context?.agentId || agentId, kind: 'agent', resource: agentId });
+      if (!verdict.allowed) {
+        return { success: false, error: { code: 'ACTION_REFUSED', message: `Refused by the blast-radius governor: ${verdict.reason ?? 'refused'}`, recoverable: false } };
+      }
+    }
     // Try sync resolution first, then async (materializes deferred adapters)
     const adapter = this.resolveAdapter(agentId) ?? await this.resolveAdapterAsync(agentId);
     if (!adapter) {

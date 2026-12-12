@@ -55,14 +55,15 @@ export class GuardedPathError extends Error {
 
 /** Governance files guarded by default (relative to the project root; `/` suffix = directory). */
 export const DEFAULT_GUARDED_PATHS: readonly string[] = [
-  'lib/perpetual/', 'lib/asi/', 'lib/locked-blackboard.ts', 'lib/auth-guardian.ts', 'lib/agent-runtime.ts',
+  'lib/perpetual/', 'lib/asi/', 'lib/defence/', 'lib/assurance/', 'lib/locked-blackboard.ts', 'lib/auth-guardian.ts', 'lib/agent-runtime.ts',
+  'lib/agent-channel.ts', 'lib/claude-hooks.ts', 'lib/mcp-tool-consumer.ts', 'lib/pq-crypto.ts',
   'lib/federated-budget.ts', 'lib/model-budget.ts', 'lib/model-gateway.ts', 'security.ts', 'index.ts',
   'bin/', 'dist/', 'node_modules/', '.git/', '.github/', 'package.json', 'package-lock.json',
   'data/perpetual/', 'data/audit_log.jsonl', 'data/perpetual_audit.jsonl', 'data/egress_audit.jsonl', 'data/SYSTEM_PAUSED',
 ];
 
 /** Governance blackboard keys guarded by default (`*` suffix = prefix match). */
-export const DEFAULT_GUARDED_KEYS: readonly string[] = ['perpetual:*', 'asi:*', 'governance:*', 'policy:*', 'budget:*', 'federated-budget*'];
+export const DEFAULT_GUARDED_KEYS: readonly string[] = ['perpetual:*', 'asi:*', 'governance:*', 'policy:*', 'budget:*', 'federated-budget*', 'defence:*'];
 
 const MAX_TTL_MS = 24 * 60 * 60 * 1000;
 

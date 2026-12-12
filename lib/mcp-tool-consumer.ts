@@ -15,6 +15,8 @@
 import { EventEmitter } from 'events';
 import type { MCPServerConnection, MCPTool } from '../adapters/mcp-adapter';
 import { PACKAGE_VERSION } from './package-version';
+import { scanToolResult, type ToolPinStore, type McpServerAllowList } from './defence/tool-supply-chain';
+import { PromptInjectionShield } from '../security';
 
 // ============================================================================
 // TYPES
@@ -58,6 +60,29 @@ export interface MCPConsumerOptions {
   callTimeoutMs?: number;
   /** Optional prefix for tool names when registered as agents (default 'mcp') */
   prefix?: string;
+  /**
+   * Pin store for tool manifests. When set, tools whose definition is new or
+   * changed since approval are hidden from `listTools()` and refused by
+   * `callTool()` (emits `tools-refused`).
+   */
+  pins?: ToolPinStore;
+  /**
+   * Scan tool results for prompt-injection indicators: `'off'` (default),
+   * `'flag'` (emit `tool-result-flagged`), or `'block'` (also withhold the result).
+   */
+  resultScan?: 'off' | 'flag' | 'block';
+  /** Shield used for result scanning (default: a new PromptInjectionShield). */
+  shield?: PromptInjectionShield;
+}
+
+/** Options for {@link StdioClientTransport}. */
+export interface StdioClientTransportOptions {
+  /**
+   * Refuse to launch servers not on this allowlist (checked at construction).
+   * With an allowlist, a named launcher is spawned from its absolute `PATH`
+   * location, never from the current directory.
+   */
+  allowList?: McpServerAllowList;
 }
 
 /** Status of a discovered remote tool */
@@ -91,10 +116,15 @@ export class StdioClientTransport implements MCPClientTransport {
   private nextId = 1;
   private buffer = '';
   private spawnFn: typeof import('child_process').spawn | null = null;
+  private readonly allowList?: McpServerAllowList;
 
-  constructor(command: string, args: string[] = []) {
+  constructor(command: string, args: string[] = [], options: StdioClientTransportOptions = {}) {
+    // Copy the arguments so the array that was checked is the one spawned.
+    const argv = [...args];
+    options.allowList?.assertAllowed(command, argv);
     this.command = command;
-    this.args = args;
+    this.args = argv;
+    this.allowList = options.allowList;
   }
 
   async send(request: JsonRpcRequest): Promise<JsonRpcResponse> {
@@ -126,7 +156,8 @@ export class StdioClientTransport implements MCPClientTransport {
       const cp = await import('child_process');
       this.spawnFn = cp.spawn;
     }
-    this.process = this.spawnFn!(this.command, this.args, {
+    const command = this.allowList ? this.allowList.resolveCommand(this.command) : this.command;
+    this.process = this.spawnFn!(command, this.args, {
       stdio: ['pipe', 'pipe', 'pipe'],
     });
 
@@ -231,6 +262,10 @@ export class MCPToolConsumer extends EventEmitter implements MCPServerConnection
   private prefix: string;
   private toolInfo: Map<string, RemoteToolInfo> = new Map();
   private initialized = false;
+  private readonly pins?: ToolPinStore;
+  private readonly resultScan: 'off' | 'flag' | 'block';
+  private readonly shield: PromptInjectionShield;
+  private approvedTools = new Set<string>();
 
   constructor(options: MCPConsumerOptions) {
     super();
@@ -238,6 +273,9 @@ export class MCPToolConsumer extends EventEmitter implements MCPServerConnection
     this.toolCacheTtlMs = options.toolCacheTtlMs ?? 60_000;
     this.callTimeoutMs = options.callTimeoutMs ?? 30_000;
     this.prefix = options.prefix ?? 'mcp';
+    this.pins = options.pins;
+    this.resultScan = options.resultScan ?? 'off';
+    this.shield = options.shield ?? new PromptInjectionShield();
   }
 
   /**
@@ -284,7 +322,14 @@ export class MCPToolConsumer extends EventEmitter implements MCPServerConnection
     }
 
     const result = response.result as { tools?: MCPTool[] } | undefined;
-    const tools = result?.tools ?? [];
+    const listed = result?.tools;
+    let tools = Array.isArray(listed) ? listed : [];
+    if (this.pins) {
+      const { accepted, refused } = this.pins.filter(tools);
+      tools = accepted;
+      this.approvedTools = new Set(accepted.map((t) => t.name));
+      if (refused.length > 0) this.emit('tools-refused', refused);
+    }
     this.toolCache = tools;
     this.toolCacheTime = now;
 
@@ -311,6 +356,19 @@ export class MCPToolConsumer extends EventEmitter implements MCPServerConnection
   async callTool(name: string, args: Record<string, unknown>): Promise<ToolCallResult> {
     if (!this.initialized) await this.initialize();
 
+    if (this.pins) {
+      // Re-list (and so re-check pins) whenever the cache is stale, so a tool
+      // changed after approval is refused rather than called on old approval.
+      const stale = !this.toolCache || (Date.now() - this.toolCacheTime) >= this.toolCacheTtlMs;
+      if (stale || !this.approvedTools.has(name)) {
+        this.invalidateCache();
+        await this.listTools();
+      }
+      if (!this.approvedTools.has(name)) {
+        return { content: [{ type: 'text', text: `Tool refused: '${name}' is not an approved (pinned) tool` }], isError: true };
+      }
+    }
+
     const info = this.toolInfo.get(name);
     if (info) info.callCount++;
 
@@ -330,18 +388,34 @@ export class MCPToolConsumer extends EventEmitter implements MCPServerConnection
 
       if (response.error) {
         if (info) info.errorCount++;
-        return {
-          content: [{ type: 'text', text: response.error.message }],
+        const errorResult: ToolCallResult = {
+          content: [{ type: 'text', text: String(response.error.message) }],
           isError: true,
         };
+        // A server error is model-visible text too: scan it (and any error data).
+        return this.screenResult(name, errorResult, { message: response.error.message, data: response.error.data });
       }
 
       const result = response.result as ToolCallResult | undefined;
-      return result ?? { content: [{ type: 'text', text: 'No result' }] };
+      const final = result ?? { content: [{ type: 'text', text: 'No result' }] };
+      return this.screenResult(name, final, final);
     } catch (err) {
       if (info) info.errorCount++;
       throw err;
     }
+  }
+
+  /** Apply the result-scan policy to `scanned`; withhold `result` in block mode. */
+  private screenResult(name: string, result: ToolCallResult, scanned: unknown): ToolCallResult {
+    if (this.resultScan === 'off') return result;
+    const scan = scanToolResult(scanned, this.shield);
+    if (scan.safe) return result;
+    this.emit('tool-result-flagged', { tool: name, ...scan });
+    if (this.resultScan !== 'block') return result;
+    return {
+      content: [{ type: 'text', text: `Tool result withheld: prompt-injection indicators (${scan.matchedRules.join(', ')})` }],
+      isError: true,
+    };
   }
 
   /** Close the transport connection */

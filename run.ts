@@ -68,8 +68,8 @@ function runDemo(file: string): Promise<void> {
     console.log();
 
     const proc = spawn(
-      'npx', ['ts-node', file],
-      { stdio: 'inherit', shell: true, cwd: process.cwd() }
+      process.execPath, [require.resolve('ts-node/dist/bin.js'), file],
+      { stdio: 'inherit', shell: false, cwd: process.cwd() }
     );
 
     proc.on('exit', code => {

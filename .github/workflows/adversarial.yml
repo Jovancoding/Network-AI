@@ -1,0 +1,57 @@
+name: Adversarial & OWASP evidence
+
+# Phase 13.13: attack suites run on every push and pull request, and weekly so a
+# dependency change cannot quietly break a control. The OWASP evidence document
+# is regenerated from the run and kept as an artifact.
+
+"on":
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  schedule:
+    - cron: '0 6 * * 1'  # Every Monday at 06:00 UTC
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  adversarial:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Setup Node.js
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce  # v6
+        with:
+          node-version: 20
+          cache: 'npm'
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Compromised-agent attacks
+        run: npm run test:adversarial
+
+      - name: Active defence controls
+        run: npm run test:defence
+
+      - name: OWASP evidence - committed document matches the controls
+        run: npm run test:owasp
+
+      - name: OWASP evidence - every cited test must pass
+        run: npm run owasp:evidence
+
+      - name: Upload evidence document
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
+        with:
+          name: owasp-evidence
+          path: docs/owasp-evidence.md
+          retention-days: 90

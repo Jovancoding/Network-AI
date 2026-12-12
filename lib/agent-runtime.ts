@@ -29,6 +29,7 @@ import type { HaltCoordinator } from './asi/shutdown';
 import type { AsiStrictConfig, FormalProof } from './asi/types';
 import type { GuardedCheck, LeaseCheck } from './perpetual/types';
 import type { ISandboxRunner, SandboxLimits, SandboxNetwork } from './perpetual/sandbox';
+import { ActionRefusedError, governorVerdict, type ActionGovernor, type GovernedAction } from './defence/blast-radius';
 
 // ============================================================================
 // ERRORS
@@ -215,6 +216,12 @@ export interface AgentRuntimeOptions {
     network?: SandboxNetwork;
     limits?: Partial<SandboxLimits>;
   };
+  /**
+   * Blast-radius governor (`BlastRadiusGovernor`, roadmap 13.1), asked before
+   * every exec, read, list, and write. A refused exec throws
+   * `ActionRefusedError`; refused file operations return `success: false`.
+   */
+  governor?: ActionGovernor;
 }
 
 // ============================================================================
@@ -963,12 +970,14 @@ export class AgentRuntime extends EventEmitter {
   private readonly lease: LeaseCheck | undefined;
   private readonly guarded: GuardedCheck | undefined;
   private readonly sandbox: AgentRuntimeOptions['sandbox'];
+  private readonly governor: ActionGovernor | undefined;
 
   constructor(opts: AgentRuntimeOptions) {
     super();
     this.lease = opts.lease;
     this.guarded = opts.guarded;
     this.sandbox = opts.sandbox;
+    this.governor = opts.governor;
     const asiConfig = opts.asi ? (opts.asi.config ?? getAsiConfig()) : undefined;
     const enforcing = asiConfig !== undefined && isAsiEnforcing(asiConfig);
     this.asi = opts.asi && asiConfig ? { ...opts.asi, config: asiConfig } : undefined;
@@ -1001,6 +1010,8 @@ export class AgentRuntime extends EventEmitter {
   async exec(command: string, agentId: string, opts: ShellOptions = {}): Promise<ShellResult> {
     this.asi?.halt?.assertNotHalted();
     this.lease?.assertActive({ tool: 'shell_exec' });
+    const refusedExec = this.governed({ agentId, kind: 'shell', resource: command.slice(0, 512) }, 'shell_execute', command);
+    if (refusedExec) throw new ActionRefusedError({ agentId, kind: 'shell' }, refusedExec);
     // Policy check
     if (!this.policy.isCommandAllowed(command)) {
       this.emit('policy:violation', agentId, command, 'Command not allowed by policy');
@@ -1048,6 +1059,8 @@ export class AgentRuntime extends EventEmitter {
 
   /** Read a file with policy + optional approval */
   async readFile(filePath: string, agentId: string): Promise<FileResult> {
+    const refused = this.governed({ agentId, kind: 'file-read', resource: resolve(this.policy.basePath, filePath) }, 'file_read', filePath);
+    if (refused) return { success: false, path: filePath, error: `Action refused: ${refused}`, durationMs: 0 };
     if (!this.policy.isPathAllowed(filePath)) {
       this.emit('policy:violation', agentId, filePath, 'Path not allowed');
       this.audit({ action: 'file_read', agentId, target: filePath, result: 'blocked' });
@@ -1088,6 +1101,8 @@ export class AgentRuntime extends EventEmitter {
         return { success: false, path: filePath, error: err instanceof Error ? err.message : 'No valid lease', durationMs: 0 };
       }
     }
+    const refused = this.governed({ agentId, kind: 'file-write', resource: resolve(this.policy.basePath, filePath) }, 'file_write', filePath);
+    if (refused) return { success: false, path: filePath, error: `Action refused: ${refused}`, durationMs: 0 };
     const guardedReason = this.guarded?.check({ kind: 'path', name: resolve(this.policy.basePath, filePath) }, content) ?? null;
     if (guardedReason) {
       this.audit({ action: 'file_write', agentId, target: filePath, result: 'blocked', details: { guarded: guardedReason } });
@@ -1130,6 +1145,8 @@ export class AgentRuntime extends EventEmitter {
 
   /** List a directory with policy check */
   async listDir(dirPath: string, agentId: string): Promise<FileResult> {
+    const refused = this.governed({ agentId, kind: 'file-read', resource: resolve(this.policy.basePath, dirPath) }, 'file_list', dirPath);
+    if (refused) return { success: false, path: dirPath, error: `Action refused: ${refused}`, durationMs: 0 };
     if (!this.policy.isPathAllowed(dirPath)) {
       this.emit('policy:violation', agentId, dirPath, 'Path not allowed');
       this.audit({ action: 'file_list', agentId, target: dirPath, result: 'blocked' });
@@ -1148,6 +1165,16 @@ export class AgentRuntime extends EventEmitter {
   /** Get the internal audit log */
   getAuditLog(): ReadonlyArray<RuntimeAuditEntry> {
     return this.auditLog;
+  }
+
+  /** Ask the governor; returns the refusal reason (audited) or `null`. */
+  private governed(action: GovernedAction, auditAction: RuntimeAuditEntry['action'], target: string): string | null {
+    if (!this.governor) return null;
+    const verdict = governorVerdict(this.governor, action);
+    if (verdict.allowed) return null;
+    const reason = verdict.reason ?? 'refused';
+    this.audit({ action: auditAction, agentId: action.agentId, target, result: 'blocked', details: { governor: reason } });
+    return reason;
   }
 
   /** Arguments a `shell_exec` proof must bind to: the canonical command. */

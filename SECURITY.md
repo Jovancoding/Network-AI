@@ -173,6 +173,35 @@ Network-AI includes built-in security features:
   - *Description-Behavior Mismatch (Medium)* — `ensure_data_dir()` always created the fixed top-level `data/` directory, ignoring `NETWORK_AI_ENV`, breaking environment isolation when env-scoped paths were active. **Fixed**: `ensure_data_dir()` now delegates to `_resolve_data_dir()` so audit log and grant files are always written to the correct env-scoped directory.
 - **CodeQL #174 (CWE-377, Medium) — Insecure temporary file path in `AuthGuardian`**: `trustConfigPath` accepted a caller-supplied path (including `os.tmpdir()` from tests) and passed it directly to `writeFile()`. `path.resolve()` in the constructor does not satisfy CodeQL's taint analysis — the taint still flows from `os.tmpdir()` through `resolve()` to `writeFile()`. **Fixed in v5.11.0**: All `join(tmpdir(), ...)` calls in `test-claim-verifier.ts` replaced with `join('.', 'data', ...)` paths, eliminating the taint source entirely. `AuthGuardian` constructor retains `path.resolve()` for defense-in-depth.
 
+## Incident-Driven Hardening
+
+Attackers aim at the gaps between controls, and the gaps change with every new
+technique. Network-AI closes them in a loop rather than once:
+
+1. **Watch.** Every week `threat-intel.yml` checks the dependency tree against OSV
+   and GitHub advisories, and the CISA Known Exploited Vulnerabilities catalogue for
+   new entries touching the runtime, sandbox, or AI-agent stack. Findings go to one
+   tracking issue (label `threat-intel`) that only re-notifies when they change.
+2. **Map.** For each relevant incident or advisory, ask which enforcement point the
+   attack would have to pass: egress proxy, `AgentRuntime`, `LockedBlackboard`,
+   `AgentChannel`, `AdapterRegistry`, MCP tool consumer, or the Claude Code hook. An
+   attack that reaches none of them is outside Network-AI's boundary (see
+   `THREAT_MODEL.md` §5) and is handled by host security.
+3. **Attack.** Reproduce the technique as a case in `test-adversarial.ts`, written
+   from the compromised agent's side. It must fail against the current code; if it
+   succeeds, it is a vulnerability and follows the disclosure policy below.
+4. **Generalise.** Search for the same mistake everywhere (`THREAT_MODEL.md` §7). If
+   the pattern is visible in source, add a CodeQL query in `.github/codeql/queries/`
+   so it cannot return unnoticed.
+5. **Prove.** Cite the new test in `lib/owasp-compliance.ts` and run
+   `npm run owasp:evidence`. `adversarial.yml` re-runs every attack and regenerates
+   [`docs/owasp-evidence.md`](docs/owasp-evidence.md) on each push and weekly.
+
+At runtime, the same events reach your security team through `SiemSink` (OCSF, CEF,
+syslog, OTLP), and `network-ai incident contain | snapshot | export | verify` contains
+an agent and preserves signed evidence. These are architecture controls tested by
+the project itself; they are not an independent penetration test.
+
 ## Security Scan Results
 
 - **VirusTotal**: Benign (0/64 engines)
