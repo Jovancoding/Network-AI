@@ -334,30 +334,39 @@ export class DashboardAuth {
       return true;
     }
     const method = (req.method ?? 'GET').toUpperCase();
-    if (method === 'GET') {
-      const token = query.get('token');
-      if (token === null) {
-        this.loginPage(res, 200);
-        return true;
-      }
-      const key = token.length <= 128 ? secretDigest(token).toString('hex') : '';
-      const expires = this.loginTokens.get(key);
-      this.loginTokens.delete(key);
-      if (expires === undefined || expires <= this.now()) {
-        this.loginPage(res, 401, 'This sign-in link is invalid, expired, or already used.');
-        return true;
-      }
-      this.startSession(res);
+    if (method === 'POST') {
+      this.acceptSignInForm(req, res);
       return true;
     }
-    if (method !== 'POST') {
+    if (method !== 'GET') {
       res.writeHead(405, { ...SECURITY_HEADERS, Allow: 'GET, POST' }).end();
       return true;
     }
+    // The only decision is server-side: whether this exact single-use link was issued and is unexpired.
+    if (this.redeemSignInLink(query.get('token'))) {
+      this.startSession(res);
+      return true;
+    }
+    const linkGiven = query.has('token');
+    this.signInPage(res, linkGiven ? 401 : 200, linkGiven ? 'This sign-in link is invalid, expired, or already used.' : undefined);
+    return true;
+  }
+
+  /** Consume a single-use sign-in link; `true` only if it was issued here and has not expired. */
+  private redeemSignInLink(token: string | null): boolean {
+    if (token === null || token.length > 128) return false;
+    const key = secretDigest(token).toString('hex');
+    const expires = this.loginTokens.get(key);
+    this.loginTokens.delete(key);
+    return expires !== undefined && expires > this.now();
+  }
+
+  /** Check a submitted sign-in form (rate-limited, 4 KiB body cap) and start a session on the right secret. */
+  private acceptSignInForm(req: IncomingMessage, res: ServerResponse): void {
     if (this.tooManyFailures()) {
       res.writeHead(429, { ...SECURITY_HEADERS, 'Content-Type': 'text/plain', 'Retry-After': '60' }).end('Too many failed sign-in attempts; try again in a minute.');
       req.resume();
-      return true;
+      return;
     }
     const chunks: Buffer[] = [];
     let size = 0;
@@ -375,14 +384,13 @@ export class DashboardAuth {
     req.on('end', () => {
       if (aborted) return;
       const secret = new URLSearchParams(Buffer.concat(chunks).toString('utf8')).get('secret');
-      if (!matchesSecret(secret, this.digest)) {
-        this.failedLogins.push(this.now());
-        this.loginPage(res, 401, 'Wrong secret.');
+      if (matchesSecret(secret, this.digest)) {
+        this.startSession(res);
         return;
       }
-      this.startSession(res);
+      this.failedLogins.push(this.now());
+      this.signInPage(res, 401, 'Wrong secret.');
     });
-    return true;
   }
 
   /** Answer an unauthenticated request: browsers go to `/login`, API clients get 401. */
@@ -405,7 +413,7 @@ export class DashboardAuth {
     res.writeHead(303, { ...SECURITY_HEADERS, Location: '/', 'Set-Cookie': cookie }).end();
   }
 
-  private loginPage(res: ServerResponse, status: number, error?: string): void {
+  private signInPage(res: ServerResponse, status: number, error?: string): void {
     const html = `<!doctype html><html><head><meta charset="utf-8"><title>Network-AI sign-in</title>`
       + `<style>body{font-family:system-ui,sans-serif;background:#0f172a;color:#e2e8f0;display:flex;align-items:center;justify-content:center;height:100vh;margin:0}`
       + `form{background:#1e293b;padding:2rem;border-radius:8px;min-width:280px}input,button{width:100%;box-sizing:border-box;padding:.6rem;margin-top:.6rem;border-radius:4px;border:1px solid #334155}`
