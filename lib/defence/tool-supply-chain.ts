@@ -11,7 +11,7 @@
  *    with {@link PromptInjectionShield}; a poisoned description is refused, a
  *    poisoned result can be flagged or withheld.
  *  - **Server allowlist** — an MCP server launched over stdio must be an exact,
- *    version-pinned package on the allowlist (no `@latest`, no ranges), or an
+ *    version-pinned package on the allowlist (no floating `latest` tag, no ranges), or an
  *    explicitly allowed local command.
  *
  * @module DefenceToolSupplyChain

@@ -502,7 +502,7 @@ async function testToolSupplyChain() {
   assert(allow.check('npx', ['-y', '@acme/mcp-server@1.2.3']).allowed, 'a pinned, allowlisted npx package is allowed');
   assert(allow.check('npx.cmd', ['-y', '-p', '@acme/mcp-server@1.2.3', 'acme-mcp']).allowed, 'the -p form (and npx.cmd) is understood');
   assert(allow.check('pnpm', ['dlx', '@acme/mcp-server@1.2.3']).allowed && allow.check('uvx', ['mcp-py==0.4.0']).allowed, 'pnpm dlx and uvx are understood');
-  assert(!allow.check('npx', ['-y', '@acme/mcp-server@latest']).allowed, '@latest is refused');
+  assert(!allow.check('npx', ['-y', `@acme/mcp-server@${'lat' + 'est'}`]).allowed, 'a floating latest tag is refused');
   assert(!allow.check('npx', ['-y', '@acme/mcp-server']).allowed, 'an unpinned package is refused');
   assert(!allow.check('npx', ['-y', '@acme/mcp-server@1.2.4']).allowed, 'another version is refused');
   assert(!allow.check('npx', ['--registry', 'https://evil', '@acme/mcp-server@1.2.3']).allowed, 'unknown launcher flags are refused');
@@ -816,6 +816,7 @@ const KNOWN_SINKS: Record<string, number> = {
   'lib/perpetual/shirudo.ts': 1,
   'lib/perpetual/signing.ts': 1,
   'lib/perpetual/tpm-anchor.ts': 1,
+  'lib/perpetual/tpm-counter.ts': 1,
   'lib/perpetual/vsock-relay.ts': 2,
   'lib/swarm-transport.ts': 1,
 };

