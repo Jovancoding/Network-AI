@@ -3,7 +3,7 @@
  * Dashboard CLI entry point
  *
  * Launches the live agent topology dashboard (loopback by default).
- * Usage: npx -y -p network-ai@7.4.1 network-ai-dashboard [--port 4820] [--host 127.0.0.1] [--demo]
+ * Usage: npx -y -p network-ai@7.4.2 network-ai-dashboard [--port 4820] [--host 127.0.0.1] [--demo]
  *
  * Binding any other address needs a sign-in secret in
  * NETWORK_AI_DASHBOARD_SECRET (16+ characters; never pass secrets as

@@ -83,9 +83,9 @@ High-risk policies (`elevated` tier, `self_improve`, or a granted financial rout
 Run on every control-plane host before starting anything:
 
 ```bash
-npx -y network-ai@7.4.1 perpetual doctor --role authority --operator-pub operator.pub --key /keys/authority.key \
+npx -y network-ai@7.4.2 perpetual doctor --role authority --operator-pub operator.pub --key /keys/authority.key \
   --agent-user nai-agent --host 0.0.0.0 --allow-remote --tls-terminated --authority-threshold 2
-npx -y network-ai@7.4.1 perpetual doctor --role agent --node-flags "$(node -p 'process.execArgv.join(" ")')"
+npx -y network-ai@7.4.2 perpetual doctor --role agent --node-flags "$(node -p 'process.execArgv.join(" ")')"
 ```
 
 `perpetual authority` and `perpetual proxy` run the same checks and refuse to start on a failure unless you pass `--accept-risk <check-id>`, which is written to the audit log.
@@ -109,9 +109,9 @@ npx -y network-ai@7.4.1 perpetual doctor --role agent --node-flags "$(node -p 'p
 ### 6. Tripwires
 
 ```bash
-npx -y network-ai@7.4.1 perpetual tripwires --workspace /srv/agent/workspace --manifest /etc/nai/tripwires.json
-npx -y network-ai@7.4.1 perpetual proxy ... --tripwires /etc/nai/tripwires.json      # NETWORK_AI_LEASE_SENTRY_SECRET_PROXY set
-npx -y network-ai@7.4.1 perpetual sentry --id files --audit-log ... --tripwires /etc/nai/tripwires.json
+npx -y network-ai@7.4.2 perpetual tripwires --workspace /srv/agent/workspace --manifest /etc/nai/tripwires.json
+npx -y network-ai@7.4.2 perpetual proxy ... --tripwires /etc/nai/tripwires.json      # NETWORK_AI_LEASE_SENTRY_SECRET_PROXY set
+npx -y network-ai@7.4.2 perpetual sentry --id files --audit-log ... --tripwires /etc/nai/tripwires.json
 ```
 
 Decoy credentials and files look real. Any request carrying a decoy is refused (generic 403, never forwarded) and reported as `sentry:proxy`; with `stopWhen.tripwire` every run is revoked at once and the authority latches — no new run gets a lease until an operator runs `perpetual resume`.
@@ -119,7 +119,7 @@ Decoy credentials and files look real. Any request carrying a decoy is refused (
 ### 7. Human checkpoints
 
 ```bash
-npx -y network-ai@7.4.1 perpetual checkpoint --all --key operator.key --policy policy.signed.json --authority-url https://a1 …
+npx -y network-ai@7.4.2 perpetual checkpoint --all --key operator.key --policy policy.signed.json --authority-url https://a1 …
 ```
 
 Checkpoints are bound to the reviewed policy hash, expire within an hour of signing, and are single-use. Without one, renewal stops at `humanCheckpointEveryMs` and the run halts within one lease.

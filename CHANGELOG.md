@@ -7,8 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [7.4.2] - 2026-12-12
+
 ### Security
-- **`ApprovalInbox` no longer crashes on a malformed request** — it parsed the request with `new URL(req.url, 'http://' + Host)`, which throws on targets such as `//%5B` or an invalid `Host` header; the exception escaped the handler and ended the process, before any authentication. Malformed targets now get 400. Found by variant analysis of the 7.4.1 dashboard fix.
+- **`ApprovalInbox` no longer crashes on a malformed request** (GHSA-89vw-fgg5-q7vh, CWE-248 / CWE-400, Medium) —  it parsed the request with `new URL(req.url, 'http://' + Host)`, which throws on targets such as `//%5B` or an invalid `Host` header; the exception escaped the handler and ended the process, before any authentication. Malformed targets now get 400. Found by variant analysis of the 7.4.1 dashboard fix.
 - **One hardened boundary for every server.** All HTTP servers in `lib/` (dashboards, MCP SSE and Streamable HTTP, A2A, approval inbox, swarm transport, lease authority, egress proxy) are now built by `createHardenedServer`: 10 s to send headers, 30 s per request, 5 s keep-alive idle, at most 256 connections, and only the first 100 headers parsed, so slow or idle clients can no longer hold connections open. Request bodies go through one bounded reader (413 with `Connection: close`, checked against `Content-Length` before reading) and one JSON parser (objects only, at most 64 levels, no `__proto__` key at any depth); request targets through one parser (400, never a crash); unauthenticated non-loopback binds are refused in one place.
 - **Constant-time agent tokens** — `SharedBlackboard` compared agent tokens with `===`; it now stores SHA-256 digests and compares with `timingSafeEqual`. Audit-log MAC verification is constant-time too. The source scan that guards against this now covers tokens, passwords, API keys, and credentials, not only variables named `secret`.
 - **Durable blackboard commits.** The WAL record, the new blackboard file, and its directory are flushed to disk (`fsync`) before a commit returns, so an acknowledged commit survives power loss, and every blackboard write is now an atomic replace (the sweep path wrote in place). `durability: 'none'`, `NETWORK_AI_FSYNC=0`, or `NETWORK_AI_MINIMAL=1` turn flushing off.
