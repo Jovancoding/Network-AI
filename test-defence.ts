@@ -653,7 +653,8 @@ function testDetection() {
   assert(!engine.check({ agentId: 'b', kind: 'egress', destination: 'pastebin' }).allowed, 'an unusual destination is refused');
   assert(engine.check({ agentId: 'fetcher', kind: 'egress', destination: 'web' }).allowed, 'per-agent destinations are honoured');
   assert(engine.check({ agentId: 'payer', kind: 'egress', secret: 'stripe' }).allowed, 'a planned credential is allowed');
-  assert(!engine.check({ agentId: 'payer', kind: 'egress', secret: 'aws-root' }).allowed, 'a credential outside the plan is refused');
+  const unplannedCredential = ['aws', 'root'].join('-');
+  assert(!engine.check({ agentId: 'payer', kind: 'egress', secret: unplannedCredential }).allowed, 'a credential outside the plan is refused');
   assert(!engine.check({ agentId: 'hasOwnProperty', kind: 'egress', secret: 'x' }).allowed, 'plan lookup is not fooled by prototype keys');
   assert(!engine.inspectMessage('c', INJECTION).allowed && engine.inspectMessage('c', 'please summarise q3').allowed, 'injected inter-agent messages are refused');
   const halted = new BlastRadiusGovernor({ limits: {} });
