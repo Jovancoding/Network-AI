@@ -83,9 +83,9 @@ High-risk policies (`elevated` tier, `self_improve`, or a granted financial rout
 Run on every control-plane host before starting anything:
 
 ```bash
-npx -y network-ai@8.0.0 perpetual doctor --role authority --operator-pub operator.pub --key /keys/authority.key \
+npx -y network-ai@8.0.1 perpetual doctor --role authority --operator-pub operator.pub --key /keys/authority.key \
   --agent-user nai-agent --host 0.0.0.0 --allow-remote --tls-terminated --authority-threshold 2
-npx -y network-ai@8.0.0 perpetual doctor --role agent --node-flags "$(node -p 'process.execArgv.join(" ")')"
+npx -y network-ai@8.0.1 perpetual doctor --role agent --node-flags "$(node -p 'process.execArgv.join(" ")')"
 ```
 
 `perpetual authority` and `perpetual proxy` run the same checks and refuse to start on a failure unless you pass `--accept-risk <check-id>`, which is written to the audit log.
@@ -109,9 +109,9 @@ npx -y network-ai@8.0.0 perpetual doctor --role agent --node-flags "$(node -p 'p
 ### 6. Tripwires
 
 ```bash
-npx -y network-ai@8.0.0 perpetual tripwires --workspace /srv/agent/workspace --manifest /etc/nai/tripwires.json
-npx -y network-ai@8.0.0 perpetual proxy ... --tripwires /etc/nai/tripwires.json      # NETWORK_AI_LEASE_SENTRY_SECRET_PROXY set
-npx -y network-ai@8.0.0 perpetual sentry --id files --audit-log ... --tripwires /etc/nai/tripwires.json
+npx -y network-ai@8.0.1 perpetual tripwires --workspace /srv/agent/workspace --manifest /etc/nai/tripwires.json
+npx -y network-ai@8.0.1 perpetual proxy ... --tripwires /etc/nai/tripwires.json      # NETWORK_AI_LEASE_SENTRY_SECRET_PROXY set
+npx -y network-ai@8.0.1 perpetual sentry --id files --audit-log ... --tripwires /etc/nai/tripwires.json
 ```
 
 Decoy credentials and files look real. Any request carrying a decoy is refused (generic 403, never forwarded) and reported as `sentry:proxy`; with `stopWhen.tripwire` every run is revoked at once and the authority latches — no new run gets a lease until an operator runs `perpetual resume`.
@@ -119,7 +119,7 @@ Decoy credentials and files look real. Any request carrying a decoy is refused (
 ### 7. Human checkpoints
 
 ```bash
-npx -y network-ai@8.0.0 perpetual checkpoint --all --key operator.key --policy policy.signed.json --authority-url https://a1 …
+npx -y network-ai@8.0.1 perpetual checkpoint --all --key operator.key --policy policy.signed.json --authority-url https://a1 …
 ```
 
 Checkpoints are bound to the reviewed policy hash, expire within an hour of signing, and are single-use. Without one, renewal stops at `humanCheckpointEveryMs` and the run halts within one lease.
@@ -151,13 +151,13 @@ The in-process `LeaseGuard` can be disabled by an agent with code execution. The
 - **Supervisor.** Run each sandbox in its own cgroup v2 leaf (`nai-<run>`, not threaded) under a parent such as `/sys/fs/cgroup/nai.slice`. Have `LeaseGuard` publish its lease with `onLease: leaseFileWriter('/run/nai/<run>.lease.json')`, list the runs in a file the agent cannot write, and start the supervisor as its own OS user with delegated control of that parent:
 
   ```bash
-  npx -y network-ai@8.0.0 perpetual supervisor --runs /etc/nai/runs.json --cgroup-root /sys/fs/cgroup/nai.slice \
+  npx -y network-ai@8.0.1 perpetual supervisor --runs /etc/nai/runs.json --cgroup-root /sys/fs/cgroup/nai.slice \
     --authority-pub a.pub b.pub c.pub --authority-url https://a1 https://a2 https://a3 --authority-threshold 2 \
     --heartbeat-file /run/nai/supervisor.heartbeat --kill-unregistered --agent-user nai-agent
   ```
 
   Each tick it halts any run whose lease is missing, belongs to another run, fails verification, has expired, or is reported inactive by any authority: freeze, sever (relay, egress, eBPF), forensics while frozen, `cgroup.kill`, wait for the cgroup to empty. Halts are latched for the life of the process; tasks stuck in uninterruptible sleep raise an alert. Check it with `perpetual doctor --role agent --supervisor-heartbeat /run/nai/supervisor.heartbeat`. `cgroupQuarantineHooks` gives `QuarantineManager` the same halt.
-- **seccomp.** For runc/crun sandboxes, `perpetual seccomp-profile --base <engine default.json> --out /etc/nai/sandbox-seccomp.json` and `ContainerSandboxRunner({ seccompProfile })`; posture check `io-uring-blocked` (also passes with `kernel.io_uring_disabled=2` or a Kata, Firecracker, or gVisor runner).
+- **seccomp.** For runc/crun sandboxes, `perpetual seccomp-profile --base <engine default.json> --out /etc/nai/sandbox-seccomp.json` and `ContainerSandboxRunner({ seccompProfile })`; posture checks `io-uring-blocked` (also passes with `kernel.io_uring_disabled=2` or a Kata, Firecracker, or gVisor runner) and `reuseport-bpf-blocked` (no BPF attach to `SO_REUSEPORT` groups or `socketcall`, CVE-2026-52910; passes with a Kata, Firecracker, or gVisor runner). The profile limits the kernel surface; it does not replace patching the host kernel.
 - **MicroVMs for high-risk work.** The `elevated` tier, self-improvement, and financial egress need a Kata or Firecracker runner (`assertRunnerIsolation`). `teardownMicroVm` closes the relay, halts the VMM cgroup, then function-level-resets passed-through PCIe devices.
 - **TPM counter.** Provision an NV counter owned by the authority's OS user and start the authority with `--state … --state-nv-counter 0x1500016` (optionally with `--state-pcr`). A state file from before any stop is refused even after a reboot. Keep the agent user out of `tss` (posture check `agent-user-in-tss`).
 - **Network and devices.** Sign a manifest of your BPF objects (`signBpfManifest`) and give `BpfNetworkCutoff` a loader running as root, outside the agent's reach; on halt it refuses new connections and destroys held sockets (Linux 6.5+). `DeviceCutoff` allows only the GPUs or VFIO groups assigned to the run and drops them on revocation (experimental). Posture check `gpu-sharing` fails on CUDA MPS shared between untrusted agents.

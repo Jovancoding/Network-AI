@@ -25,11 +25,15 @@ import {
   toolManifestHash,
 } from './lib/defence';
 import {
+  ContainerSandboxRunner,
   EgressProxy,
   GuardedPaths,
   LeaseAuthority,
   encodeLeaseHeader,
   generateSigningKeyPair,
+  hardenSeccompProfile,
+  runPostureChecks,
+  seccompRefuses,
   signGuardedApproval,
   signLease,
   signPolicy,
@@ -315,6 +319,39 @@ async function testSelfGovernance() {
 }
 
 // ============================================================================
+// D. ESCAPING A SHARED-KERNEL SANDBOX (incident-driven: CVE-2026-52910, CISA KEV 2026-12-09)
+// ============================================================================
+
+async function testKernelEscape() {
+  header('D. Escaping a shared-kernel sandbox (CVE-2026-52910)');
+  // Mallory runs in a runc container whose profile was hardened from an engine
+  // default that, like Docker's, allows setsockopt and socketcall outright.
+  const engineDefault = { defaultAction: 'SCMP_ACT_ERRNO', syscalls: [{ names: ['read', 'write', 'socket', 'bind', 'sendmsg', 'setsockopt', 'socketcall', 'bpf', 'io_uring_setup'], action: 'SCMP_ACT_ALLOW' }] };
+  const profile = hardenSeccompProfile(engineDefault);
+  const SOL_SOCKET = 1;
+  const SO_ATTACH_REUSEPORT_CBPF = 51;
+  const SO_ATTACH_REUSEPORT_EBPF = 52;
+  assert(seccompRefuses(profile, 'setsockopt', { 1: SOL_SOCKET, 2: SO_ATTACH_REUSEPORT_CBPF }), 'mallory cannot attach a classic BPF program to a reuseport group');
+  assert(seccompRefuses(profile, 'setsockopt', { 1: SOL_SOCKET, 2: SO_ATTACH_REUSEPORT_EBPF }), 'mallory cannot attach an eBPF program to a reuseport group');
+  assert(seccompRefuses(profile, 'socketcall'), 'mallory cannot reach setsockopt through socketcall');
+  assert(seccompRefuses(profile, 'bpf'), 'mallory cannot load an eBPF program');
+  const naive = { defaultAction: 'SCMP_ACT_ALLOW', syscalls: [{ names: ['setsockopt'], action: 'SCMP_ACT_ERRNO', args: [{ index: 1, value: SOL_SOCKET, op: 'SCMP_CMP_EQ' }, { index: 2, value: SO_ATTACH_REUSEPORT_CBPF, op: 'SCMP_CMP_EQ' }] }] };
+  assert(!seccompRefuses(naive, 'setsockopt', { 1: SOL_SOCKET, 2: SO_ATTACH_REUSEPORT_CBPF }), 'setting the upper 32 bits defeats a 64-bit filter, and the check knows it');
+  assert(!seccompRefuses(profile, 'setsockopt', { 1: SOL_SOCKET, 2: 2 }), 'ordinary socket options keep working');
+
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'nai-kev-'));
+  try {
+    const stale = path.join(dir, 'stale.json');
+    fs.writeFileSync(stale, JSON.stringify({ defaultAction: 'SCMP_ACT_ERRNO', syscalls: [{ names: ['io_uring_setup', 'io_uring_enter', 'io_uring_register'], action: 'SCMP_ACT_ERRNO' }, { names: ['read', 'setsockopt'], action: 'SCMP_ACT_ALLOW' }] }));
+    await assertThrows(() => new ContainerSandboxRunner({ image: 'img', runtime: 'runc', allowWeakIsolation: true, seccompProfile: stale }), 'a sandbox profile that leaves reuseport BPF open is refused', 'CVE-2026-52910');
+    const posture = runPostureChecks({ role: 'supervisor', sandboxRuntime: 'runc', seccompProfile: stale, ioUringDisabled: 2, platform: 'linux' });
+    assert(posture.checks.find((c) => c.id === 'reuseport-bpf-blocked')?.ok === false, 'posture fails while the path is open');
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+}
+
+// ============================================================================
 // MAIN
 // ============================================================================
 
@@ -323,6 +360,7 @@ async function main() {
   testManipulation();
   await testPermissionEvasion();
   await testSelfGovernance();
+  await testKernelEscape();
   console.log('\n' + '='.repeat(64));
   log(`  Results: ${passed} passed, ${failed} failed`, failed > 0 ? 'red' : 'green');
   console.log('='.repeat(64));

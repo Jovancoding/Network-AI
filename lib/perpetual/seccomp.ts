@@ -18,6 +18,10 @@
  * - {@link seccompBlocksIoUring} verifies a profile, and is what
  *   `ContainerSandboxRunner({ seccompProfile })` and the `io-uring-blocked`
  *   posture check use.
+ * - Both builders also refuse attaching a BPF program to a `SO_REUSEPORT`
+ *   group (`setsockopt` `SO_ATTACH_REUSEPORT_CBPF`/`_EBPF`), the unprivileged
+ *   path to CVE-2026-52910, which does not go through `bpf()`.
+ *   {@link seccompBlocksReuseportBpf} verifies it (`reuseport-bpf-blocked`).
  *
  * @module PerpetualSeccomp
  */
@@ -30,10 +34,14 @@ export const IO_URING_SYSCALLS: readonly string[] = ['io_uring_setup', 'io_uring
 /**
  * Calls an agent workload has no use for that widen the kernel attack
  * surface or the way out of a container (kernel modules, BPF, mounts and
- * namespaces, keyrings, cross-process memory, userfaultfd).
+ * namespaces, keyrings, cross-process memory, userfaultfd). `socketcall`
+ * multiplexes the socket calls for 32-bit x86 (allowed by Docker's default
+ * profile) behind a pointer seccomp cannot read, so it would bypass the
+ * `setsockopt` argument filter; 32-bit workloads must use the direct calls.
  */
 export const SANDBOX_DENIED_SYSCALLS: readonly string[] = [
   ...IO_URING_SYSCALLS,
+  'socketcall',
   'bpf', 'perf_event_open', 'userfaultfd',
   'keyctl', 'add_key', 'request_key',
   'kexec_load', 'kexec_file_load', 'init_module', 'finit_module', 'delete_module',
@@ -67,6 +75,22 @@ export interface SeccompProfile {
 const DENY_ACTIONS = new Set(['SCMP_ACT_ERRNO', 'SCMP_ACT_KILL', 'SCMP_ACT_KILL_PROCESS', 'SCMP_ACT_KILL_THREAD', 'SCMP_ACT_TRAP']);
 const SYSCALL = /^[a-z0-9_]{1,64}$/;
 const EPERM = 1;
+
+/** `SOL_SOCKET` (asm-generic value: x86, arm64, riscv, s390, powerpc). */
+export const SOL_SOCKET = 1;
+/** `SO_ATTACH_REUSEPORT_CBPF` (51) and `SO_ATTACH_REUSEPORT_EBPF` (52), asm-generic values. */
+export const REUSEPORT_BPF_OPTIONS: readonly number[] = [51, 52];
+const REUSEPORT_BPF_NAMES: Readonly<Record<number, string>> = { 51: 'SO_ATTACH_REUSEPORT_CBPF', 52: 'SO_ATTACH_REUSEPORT_EBPF' };
+const LOW32 = 0xffffffff;
+const MASKED_EQ = 'SCMP_CMP_MASKED_EQ';
+
+/** One argument comparison of a Docker/OCI seccomp rule (`MASKED_EQ`: `value` is the mask, `valueTwo` the datum). */
+export interface SeccompArgCmp {
+  index: number;
+  value: number;
+  valueTwo?: number;
+  op: string;
+}
 /** Largest profile file read (Docker's default is about 20 KiB). */
 export const SECCOMP_PROFILE_MAX_BYTES = 1024 * 1024;
 
@@ -101,38 +125,200 @@ function checkDenyList(deny: readonly string[]): string[] {
 }
 
 /**
+ * Single-comparison `MASKED_EQ` conditions on the low 32 bits of argument
+ * `index` whose union is every value except `excluded` (a binary prefix
+ * cover). The kernel ignores the upper 32 bits of `int` arguments, so a
+ * 64-bit `NE`/`LT`/`GT` rule could be bypassed by setting them; and
+ * libseccomp allows only one comparison per argument in a rule, so the
+ * exclusion has to be a union of rules.
+ */
+function lowWordComplement(index: number, excluded: readonly number[]): SeccompArgCmp[] {
+  const out: SeccompArgCmp[] = [];
+  const walk = (bit: number, mask: number, datum: number, left: readonly number[]): void => {
+    if (left.length === 0) {
+      out.push({ index, value: mask, valueTwo: datum, op: MASKED_EQ });
+      return;
+    }
+    if (bit < 0) return;
+    const b = 2 ** bit;
+    walk(bit - 1, mask + b, datum, left.filter((v) => Math.floor(v / b) % 2 === 0));
+    walk(bit - 1, mask + b, datum + b, left.filter((v) => Math.floor(v / b) % 2 === 1));
+  };
+  walk(31, 0, 0, [...new Set(excluded)]);
+  return out;
+}
+
+/** `setsockopt` rules with `action` matching every call except `SOL_SOCKET` + a reuseport BPF option. */
+function setsockoptAllowRules(action: string): SeccompRule[] {
+  return [...lowWordComplement(1, [SOL_SOCKET]), ...lowWordComplement(2, REUSEPORT_BPF_OPTIONS)]
+    .map((cmp) => ({ names: ['setsockopt'], action, args: [cmp] }));
+}
+
+/** `EPERM` rules for `setsockopt(SOL_SOCKET, SO_ATTACH_REUSEPORT_*BPF)`, matched on the low 32 bits. */
+function reuseportDenyRules(): SeccompRule[] {
+  return REUSEPORT_BPF_OPTIONS.map((opt) => ({
+    names: ['setsockopt'],
+    action: 'SCMP_ACT_ERRNO',
+    errnoRet: EPERM,
+    args: [
+      { index: 1, value: LOW32, valueTwo: SOL_SOCKET, op: MASKED_EQ },
+      { index: 2, value: LOW32, valueTwo: opt, op: MASKED_EQ },
+    ],
+  }));
+}
+
+/**
  * Remove `deny` (default {@link SANDBOX_DENIED_SYSCALLS}) from every
  * non-denying rule of `base` and add an explicit `EPERM` rule for them.
  * Rules left without names are dropped. `base` is not modified.
+ *
+ * `setsockopt` is narrowed so that `SOL_SOCKET` + `SO_ATTACH_REUSEPORT_CBPF`
+ * or `_EBPF` is refused: an unconditional allow becomes a set of
+ * argument-conditioned allows that leave those options out (libseccomp lets
+ * an unconditional rule override any conditional one for the same call), and
+ * argument-conditioned allows in `base` are dropped. Under a non-denying
+ * default action, explicit deny rules are added instead.
  */
 export function hardenSeccompProfile(base: SeccompProfile, opts: { deny?: readonly string[] } = {}): SeccompProfile {
   const src = validateSeccompProfile(JSON.parse(JSON.stringify(base)) as unknown);
   const deny = checkDenyList(opts.deny ?? SANDBOX_DENIED_SYSCALLS);
   const denied = new Set(deny);
   const rules: SeccompRule[] = [];
+  let setsockoptAction: string | undefined;
   for (const rule of src.syscalls ?? []) {
     if (DENY_ACTIONS.has(rule.action)) {
       rules.push(rule);
       continue;
     }
-    const kept = namesOf(rule).filter((n) => !denied.has(n));
+    const names = namesOf(rule);
+    if (names.includes('setsockopt') && (!Array.isArray(rule.args) || rule.args.length === 0)) setsockoptAction ??= rule.action;
+    const kept = names.filter((n) => !denied.has(n) && n !== 'setsockopt');
     if (kept.length === 0) continue;
     const next: SeccompRule = { ...rule, names: kept };
     delete next.name;
     rules.push(next);
   }
-  return { ...src, syscalls: [{ names: deny, action: 'SCMP_ACT_ERRNO', errnoRet: EPERM }, ...rules] };
+  let reuseport: SeccompRule[] = [];
+  if (!denied.has('setsockopt')) {
+    if (!DENY_ACTIONS.has(src.defaultAction)) reuseport = reuseportDenyRules();
+    else if (setsockoptAction !== undefined) reuseport = setsockoptAllowRules(setsockoptAction);
+  }
+  return { ...src, syscalls: [{ names: deny, action: 'SCMP_ACT_ERRNO', errnoRet: EPERM }, ...reuseport, ...rules] };
 }
 
 /**
  * Default-allow profile that refuses only `deny` (default
- * {@link SANDBOX_DENIED_SYSCALLS}) with `EPERM`. Weaker than an allowlist:
- * prefer {@link hardenSeccompProfile} on the engine's default profile for
- * shared-kernel runtimes.
+ * {@link SANDBOX_DENIED_SYSCALLS}) with `EPERM`, plus
+ * `setsockopt(SOL_SOCKET, SO_ATTACH_REUSEPORT_*BPF)`. Weaker than an
+ * allowlist: prefer {@link hardenSeccompProfile} on the engine's default
+ * profile for shared-kernel runtimes.
  */
 export function denylistSeccompProfile(opts: { deny?: readonly string[] } = {}): SeccompProfile {
   const deny = checkDenyList(opts.deny ?? SANDBOX_DENIED_SYSCALLS);
-  return { defaultAction: 'SCMP_ACT_ALLOW', syscalls: [{ names: deny, action: 'SCMP_ACT_ERRNO', errnoRet: EPERM }] };
+  return {
+    defaultAction: 'SCMP_ACT_ALLOW',
+    syscalls: [{ names: deny, action: 'SCMP_ACT_ERRNO', errnoRet: EPERM }, ...(deny.includes('setsockopt') ? [] : reuseportDenyRules())],
+  };
+}
+
+const TWO32 = BigInt(2) ** BigInt(32);
+const MAX_HIGH = (TWO32 - BigInt(1)) * TWO32;
+const OPS = new Set(['SCMP_CMP_EQ', 'SCMP_CMP_NE', 'SCMP_CMP_LT', 'SCMP_CMP_LE', 'SCMP_CMP_GT', 'SCMP_CMP_GE', MASKED_EQ]);
+
+/** Parse one argument comparison; `undefined` when it cannot be reasoned about. */
+function parseCmp(raw: unknown): { index: number; op: string; value: bigint; valueTwo: bigint } | undefined {
+  const c = raw as SeccompArgCmp;
+  if (!c || typeof c !== 'object' || !Number.isInteger(c.index) || c.index < 0 || c.index > 5 || !OPS.has(c.op)) return undefined;
+  if (!Number.isSafeInteger(c.value) || c.value < 0) return undefined;
+  const two = c.valueTwo ?? 0;
+  if (!Number.isSafeInteger(two) || two < 0) return undefined;
+  return { index: c.index, op: c.op, value: BigInt(c.value), valueTwo: BigInt(two) };
+}
+
+/**
+ * Whether a comparison can be true (`mode: 'can'`) or is true for every
+ * choice (`mode: 'must'`) of the upper 32 bits of an argument whose low 32
+ * bits are `lo`, or of the whole argument when `lo` is undefined.
+ */
+function cmpHolds(c: NonNullable<ReturnType<typeof parseCmp>>, lo: bigint | undefined, mode: 'can' | 'must'): boolean {
+  if (lo === undefined) return mode === 'can';
+  const min = lo;
+  const max = MAX_HIGH + lo;
+  switch (c.op) {
+    case 'SCMP_CMP_EQ': return mode === 'can' ? c.value % TWO32 === lo : false;
+    case 'SCMP_CMP_NE': return mode === 'can' ? true : c.value % TWO32 !== lo;
+    case 'SCMP_CMP_LT': return mode === 'can' ? min < c.value : max < c.value;
+    case 'SCMP_CMP_LE': return mode === 'can' ? min <= c.value : max <= c.value;
+    case 'SCMP_CMP_GT': return mode === 'can' ? max > c.value : min > c.value;
+    case 'SCMP_CMP_GE': return mode === 'can' ? max >= c.value : min >= c.value;
+    default: {
+      const mLo = c.value % TWO32;
+      const mHi = c.value / TWO32;
+      const dLo = c.valueTwo % TWO32;
+      const dHi = c.valueTwo / TWO32;
+      if ((lo & mLo) !== dLo) return false;
+      return mode === 'can' ? (dHi & ~mHi) === BigInt(0) : mHi === BigInt(0) && dHi === BigInt(0);
+    }
+  }
+}
+
+function ruleHolds(rule: SeccompRule, known: ReadonlyMap<number, bigint>, mode: 'can' | 'must'): boolean {
+  if (!Array.isArray(rule.args) || rule.args.length === 0) return true;
+  return rule.args.every((raw) => {
+    const c = parseCmp(raw);
+    return c === undefined ? mode === 'can' : cmpHolds(c, known.get(c.index), mode);
+  });
+}
+
+/**
+ * Whether `profile` refuses `call` whatever the caller puts in the other
+ * arguments and in the upper 32 bits of the given ones. `lowArgs` maps an
+ * argument index (0–5) to the low 32 bits of its value. Conservative: a
+ * comparison it cannot reason about counts as matching an allow rule and as
+ * not matching a deny rule.
+ */
+export function seccompRefuses(profile: SeccompProfile, call: string, lowArgs: Readonly<Record<number, number>> = {}): boolean {
+  const p = validateSeccompProfile(profile);
+  if (typeof call !== 'string' || !SYSCALL.test(call)) throw new TypeError(`seccomp: invalid system call name "${String(call)}"`);
+  const known = new Map<number, bigint>();
+  for (const [k, v] of Object.entries(lowArgs)) {
+    const i = Number(k);
+    if (!Number.isInteger(i) || i < 0 || i > 5 || !Number.isInteger(v) || v < 0 || v > LOW32) throw new TypeError('seccomp: lowArgs must map argument 0–5 to a 32-bit unsigned value');
+    known.set(i, BigInt(v));
+  }
+  let refused = DENY_ACTIONS.has(p.defaultAction);
+  for (const rule of p.syscalls ?? []) {
+    if (!namesOf(rule).includes(call)) continue;
+    if (!DENY_ACTIONS.has(rule.action)) {
+      if (ruleHolds(rule, known, 'can')) return false;
+    } else if (ruleHolds(rule, known, 'must')) {
+      refused = true;
+    }
+  }
+  return refused;
+}
+
+/**
+ * Whether the profile refuses attaching a BPF program to a `SO_REUSEPORT`
+ * group — `setsockopt(SOL_SOCKET, SO_ATTACH_REUSEPORT_CBPF | _EBPF)`, also
+ * with the upper 32 bits of the `int` arguments set — and `socketcall`, which
+ * would carry the same call past the argument filter (CVE-2026-52910).
+ */
+export function seccompBlocksReuseportBpf(profile: SeccompProfile): { ok: boolean; detail: string } {
+  let p: SeccompProfile;
+  try {
+    p = validateSeccompProfile(profile);
+  } catch (err) {
+    return { ok: false, detail: err instanceof Error ? err.message : 'invalid profile' };
+  }
+  const open: string[] = [];
+  for (const opt of REUSEPORT_BPF_OPTIONS) {
+    if (!seccompRefuses(p, 'setsockopt', { 1: SOL_SOCKET, 2: opt })) open.push(`setsockopt(SOL_SOCKET, ${REUSEPORT_BPF_NAMES[opt] ?? opt})`);
+  }
+  if (!seccompRefuses(p, 'socketcall')) open.push('socketcall');
+  return open.length === 0
+    ? { ok: true, detail: 'SO_ATTACH_REUSEPORT_CBPF/EBPF and socketcall are refused' }
+    : { ok: false, detail: `not refused: ${open.join(', ')}` };
 }
 
 /**

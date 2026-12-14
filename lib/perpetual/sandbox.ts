@@ -15,7 +15,7 @@ import { spawn } from 'child_process';
 import { createHash, randomBytes } from 'crypto';
 import { isAbsolute, resolve } from 'path';
 import { statSync } from 'fs';
-import { loadSeccompProfile, seccompBlocksIoUring } from './seccomp';
+import { loadSeccompProfile, seccompBlocksIoUring, seccompBlocksReuseportBpf } from './seccomp';
 
 /** Resource limits for one sandboxed run. */
 export interface SandboxLimits {
@@ -167,7 +167,8 @@ export interface ContainerSandboxOptions {
   /**
    * Absolute path of a seccomp profile (Docker/OCI JSON) passed as
    * `--security-opt seccomp=<path>`. It is read and checked at construction
-   * and must refuse every `io_uring` call (see `hardenSeccompProfile`).
+   * and must refuse every `io_uring` call and reuseport BPF attach
+   * (see `hardenSeccompProfile`, `seccompBlocksReuseportBpf`).
    * Recommended for shared-kernel runtimes; without it the engine default applies.
    */
   seccompProfile?: string;
@@ -275,8 +276,11 @@ export class ContainerSandboxRunner implements ISandboxRunner {
     if (options.nodeProfile === 'hardened') hardenedNodeArgs(options.nodeHardening);
     if (options.seccompProfile !== undefined) {
       if (typeof options.seccompProfile !== 'string' || !isAbsolute(options.seccompProfile) || /[\0\r\n]/.test(options.seccompProfile)) throw new TypeError('ContainerSandboxRunner: seccompProfile must be an absolute path');
-      const verdict = seccompBlocksIoUring(loadSeccompProfile(options.seccompProfile));
+      const profile = loadSeccompProfile(options.seccompProfile);
+      const verdict = seccompBlocksIoUring(profile);
       if (!verdict.ok) throw new TypeError(`ContainerSandboxRunner: seccompProfile does not block io_uring (${verdict.detail})`);
+      const reuseport = seccompBlocksReuseportBpf(profile);
+      if (!reuseport.ok) throw new TypeError(`ContainerSandboxRunner: seccompProfile does not block reuseport BPF attach, CVE-2026-52910 (${reuseport.detail}); regenerate it with \`network-ai perpetual seccomp-profile\``);
     }
     this.name = `container:${this.runtime}`;
     this.isolation = this.runtime === 'runsc' ? 'gvisor' : /^(kata|io\.containerd\.kata)/.test(this.runtime) ? 'microvm' : 'shared-kernel';

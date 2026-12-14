@@ -55,6 +55,8 @@ import {
   runPostureChecks,
   runnerIsolation,
   seccompBlocksIoUring,
+  seccompBlocksReuseportBpf,
+  seccompRefuses,
   signBpfManifest,
   signPolicy,
   signQuote,
@@ -216,6 +218,23 @@ function testSeccomp(): void {
   assert(seccompBlocksIoUring({ defaultAction: 'SCMP_ACT_KILL_PROCESS' }).ok, 'a denying default with no rule blocks io_uring');
   assert(!seccompBlocksIoUring({ defaultAction: 'nonsense' } as never).ok, 'an invalid profile is reported, not thrown');
 
+  section('15.1 seccomp: reuseport BPF attach (CVE-2026-52910)');
+  const engine = { defaultAction: 'SCMP_ACT_ERRNO', syscalls: [{ names: ['read', 'socket', 'setsockopt', 'socketcall'], action: 'SCMP_ACT_ALLOW' }] };
+  assert(!seccompBlocksReuseportBpf(engine).ok, 'an engine profile that allows setsockopt and socketcall fails the check');
+  const narrowed = hardenSeccompProfile(engine);
+  const rb = seccompBlocksReuseportBpf(narrowed);
+  assert(rb.ok, 'hardenSeccompProfile refuses SO_ATTACH_REUSEPORT_CBPF/EBPF and socketcall', rb.detail);
+  assert(!seccompRefuses(narrowed, 'setsockopt', { 1: 1, 2: 2 }) && !seccompRefuses(narrowed, 'setsockopt', { 1: 1, 2: 15 }) && !seccompRefuses(narrowed, 'setsockopt', { 1: 1, 2: 53 }) && !seccompRefuses(narrowed, 'setsockopt', { 1: 6, 2: 51 }),
+    'other socket options (SO_REUSEADDR, SO_REUSEPORT, option 51 at another level) stay allowed');
+  assert(narrowed.syscalls!.every((r) => !(r.names ?? []).includes('setsockopt') || (Array.isArray(r.args) && r.args.length === 1)), 'every setsockopt allow compares exactly one argument');
+  assert(seccompBlocksReuseportBpf(denylistSeccompProfile()).ok, 'the deny-list profile refuses reuseport BPF attach');
+  const naive = { defaultAction: 'SCMP_ACT_ALLOW', syscalls: [{ names: ['socketcall'], action: 'SCMP_ACT_ERRNO' }, { names: ['setsockopt'], action: 'SCMP_ACT_ERRNO', args: [{ index: 1, value: 1, op: 'SCMP_CMP_EQ' }, { index: 2, value: 51, op: 'SCMP_CMP_EQ' }] }] };
+  assert(!seccompRefuses(naive, 'setsockopt', { 1: 1, 2: 51 }), 'a 64-bit EQ deny is bypassable through the upper 32 bits');
+  const conditionalAllow = { defaultAction: 'SCMP_ACT_ERRNO', syscalls: [{ names: ['setsockopt'], action: 'SCMP_ACT_ALLOW', args: [{ index: 2, value: 51, op: 'SCMP_CMP_NE' }] }] };
+  assert(!seccompRefuses(conditionalAllow, 'setsockopt', { 1: 1, 2: 51 }), 'a 64-bit NE allow is bypassable through the upper 32 bits');
+  assert(seccompRefuses(hardenSeccompProfile({ defaultAction: 'SCMP_ACT_ALLOW' }), 'setsockopt', { 1: 1, 2: 52 }), 'under a default allow, explicit low-word deny rules are added');
+  throwsSync(() => seccompRefuses(engine, 'setsockopt', { 7: 1 }), 'an out-of-range argument index is refused');
+
   const dir = tmp('nai-seccomp-');
   try {
     const good = path.join(dir, 'good.json');
@@ -233,6 +252,9 @@ function testSeccomp(): void {
     const i = args.indexOf(`seccomp=${good}`);
     assert(i > 0 && args[i - 1] === '--security-opt', 'the runner passes --security-opt seccomp=<profile>');
     throwsSync(() => new ContainerSandboxRunner({ image: 'img', seccompProfile: bad }), 'a profile that allows io_uring is refused at construction', msgIncludes('io_uring'));
+    const ioUringOnly = path.join(dir, 'io-uring-only.json');
+    fs.writeFileSync(ioUringOnly, JSON.stringify({ defaultAction: 'SCMP_ACT_ERRNO', syscalls: [{ names: [...IO_URING_SYSCALLS], action: 'SCMP_ACT_ERRNO' }, { names: ['setsockopt'], action: 'SCMP_ACT_ALLOW' }] }));
+    throwsSync(() => new ContainerSandboxRunner({ image: 'img', seccompProfile: ioUringOnly }), 'a profile that allows reuseport BPF attach is refused at construction', msgIncludes('CVE-2026-52910'));
     throwsSync(() => new ContainerSandboxRunner({ image: 'img', seccompProfile: 'rel/profile.json' }), 'a relative profile path is refused', msgIncludes('absolute'));
     assert(runner.isolation === 'gvisor', 'the default runsc runner reports gvisor isolation');
     assert(new ContainerSandboxRunner({ image: 'img', runtime: 'runc', allowWeakIsolation: true }).isolation === 'shared-kernel', 'runc reports shared-kernel isolation');
@@ -248,6 +270,14 @@ function testSeccomp(): void {
     assert(check(runPostureChecks({ role: 'supervisor', sandboxRuntime: 'runc', ioUringDisabled: 2, platform: 'linux' }), 'io-uring-blocked')?.ok === true, 'kernel.io_uring_disabled=2 passes');
     assert(check(runPostureChecks({ role: 'supervisor', sandboxRuntime: 'runsc', platform: 'linux' }), 'io-uring-blocked')?.ok === true, 'gVisor passes');
     assert(check(runPostureChecks({ role: 'supervisor', sandboxRuntime: 'kata-fc', platform: 'linux' }), 'io-uring-blocked')?.ok === true, 'a microVM runtime passes');
+
+    section('15.1 posture: reuseport-bpf-blocked');
+    assert(check(runc, 'reuseport-bpf-blocked')?.ok === false, 'runc without a profile fails reuseport-bpf-blocked', check(runc, 'reuseport-bpf-blocked')?.detail);
+    assert(check(withProfile, 'reuseport-bpf-blocked')?.ok === true, 'a hardened profile passes');
+    const ioOnly = runPostureChecks({ role: 'supervisor', sandboxRuntime: 'runc', seccompProfile: ioUringOnly, ioUringDisabled: 2, platform: 'linux' });
+    assert(check(ioOnly, 'reuseport-bpf-blocked')?.ok === false && check(ioOnly, 'reuseport-bpf-blocked')?.severity === 'fail', 'a profile that only blocks io_uring fails', check(ioOnly, 'reuseport-bpf-blocked')?.detail);
+    assert(check(runPostureChecks({ role: 'supervisor', sandboxRuntime: 'runsc', platform: 'linux' }), 'reuseport-bpf-blocked')?.ok === true, 'gVisor passes reuseport-bpf-blocked');
+    assert(check(runPostureChecks({ role: 'supervisor', sandboxRuntime: 'kata-fc', platform: 'linux' }), 'reuseport-bpf-blocked')?.ok === true, 'a microVM runtime passes reuseport-bpf-blocked');
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }

@@ -6,7 +6,7 @@ Each OWASP Agentic AI risk is mapped to the Network-AI controls that address it
 (`lib/owasp-compliance.ts`) and to named tests that attack those controls. A test
 counts only if its suite reported it as passing in this run.
 
-Generated from commit `6657202` on Node v22.22.1 (win32).
+Generated from commit `269ae95` on Node v22.22.1 (win32).
 Coverage: 10/10 covered, 0 partial.
 
 **Reproduce:** `npm run owasp:evidence -- --check` runs every suite below and fails if any
@@ -22,7 +22,7 @@ evidence test does not pass. Each suite can also be run on its own with `npx ts-
 | ASI-02 | Tool Misuse & Exploitation | covered | 4/4 |
 | ASI-03 | Identity & Privilege Abuse | covered | 4/4 |
 | ASI-04 | Supply Chain Risks | covered | 5/5 |
-| ASI-05 | Unsafe Code Execution | covered | 3/3 |
+| ASI-05 | Unsafe Code Execution | covered | 5/5 |
 | ASI-06 | Memory & Context Poisoning | covered | 3/3 |
 | ASI-07 | Insecure Inter-Agent Communication | covered | 4/4 |
 | ASI-08 | Cascading Failures | covered | 4/4 |
@@ -112,6 +112,7 @@ evidence test does not pass. Each suite can also be run on its own with `npx ts-
 - SourceProtectionError + FileAccessor path-traversal protection
 - Per-adapter CircuitBreaker bounds blast radius (lib/circuit-breaker.ts)
 - GuardedPaths: writes to governance files need an operator-signed approval for the exact content (lib/perpetual/guarded-paths.ts)
+- Shared-kernel sandboxes pin a checked seccomp profile refusing io_uring, bpf, socketcall, and reuseport BPF attach (CVE-2026-52910) on the low 32 bits of each argument (lib/perpetual/seccomp.ts)
 
 **Evidence**
 
@@ -120,6 +121,8 @@ evidence test does not pass. Each suite can also be run on its own with `npx ts-
 | Command chaining with ; blocked | `test-phase9.ts` | pass |
 | runtime: shell exec refused for a halted agent | `test-defence.ts` | pass |
 | path tricks do not bypass guarded paths | `test-adversarial.ts` | pass |
+| mallory cannot attach a classic BPF program to a reuseport group | `test-adversarial.ts` | pass |
+| a sandbox profile that leaves reuseport BPF open is refused | `test-adversarial.ts` | pass |
 
 ## ASI-06 — Memory & Context Poisoning
 

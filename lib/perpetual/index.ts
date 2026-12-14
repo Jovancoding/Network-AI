@@ -136,9 +136,9 @@ export type { FundingSource, BudgetPolicy, SignedBudgetPolicy, EffortLevel, Spen
 // Phase 15 — hardware-enforced termination
 export {
   IO_URING_SYSCALLS, SANDBOX_DENIED_SYSCALLS, SECCOMP_PROFILE_MAX_BYTES, validateSeccompProfile, hardenSeccompProfile, denylistSeccompProfile,
-  seccompBlocksIoUring, loadSeccompProfile,
+  seccompBlocksIoUring, loadSeccompProfile, SOL_SOCKET, REUSEPORT_BPF_OPTIONS, seccompRefuses, seccompBlocksReuseportBpf,
 } from './seccomp';
-export type { SeccompRule, SeccompProfile } from './seccomp';
+export type { SeccompRule, SeccompProfile, SeccompArgCmp } from './seccomp';
 export type { SandboxIsolation } from './sandbox';
 export { runnerIsolation, requiredIsolation, assertRunnerIsolation, teardownMicroVm, PCI_BDF } from './isolation';
 export type { TeardownStep, MicroVmTeardownOptions, MicroVmTeardownResult } from './isolation';

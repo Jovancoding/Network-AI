@@ -18,7 +18,7 @@ import { isLoopbackHost } from '../http-guards';
 import { keyIdOf } from './signing';
 import { readBounded, readKeyPair } from './files';
 import { checkHardenedNode } from './sandbox';
-import { loadSeccompProfile, seccompBlocksIoUring } from './seccomp';
+import { loadSeccompProfile, seccompBlocksIoUring, seccompBlocksReuseportBpf } from './seccomp';
 import { checkSupervisorHeartbeat } from './supervisor';
 import { algOf, ED25519_ALG, legacyEd25519Allowed, pemHasPostQuantumSeed, type PublicKeyLike } from '../pq-crypto';
 
@@ -37,6 +37,7 @@ export type PostureCheckId =
   | 'single-authority'
   | 'agent-user-unset'
   | 'io-uring-blocked'
+  | 'reuseport-bpf-blocked'
   | 'agent-user-in-tss'
   | 'supervisor-heartbeat'
   | 'gpu-sharing';
@@ -45,7 +46,7 @@ export type PostureCheckId =
 export const POSTURE_CHECK_IDS: readonly PostureCheckId[] = [
   'operator-key-present', 'key-file-mode', 'post-quantum-keys', 'runs-as-agent-user', 'runs-as-root', 'weak-secret', 'duplicate-secret',
   'remote-bind-no-tls', 'weak-sandbox-runtime', 'hardened-node', 'single-authority', 'agent-user-unset',
-  'io-uring-blocked', 'agent-user-in-tss', 'supervisor-heartbeat', 'gpu-sharing',
+  'io-uring-blocked', 'reuseport-bpf-blocked', 'agent-user-in-tss', 'supervisor-heartbeat', 'gpu-sharing',
 ];
 
 /** One check result. `severity: 'fail'` blocks startup unless accepted; `'warn'` never blocks. */
@@ -80,7 +81,7 @@ export interface PostureInput {
   nodeExecArgv?: readonly string[];
   /** Configured lease-authority quorum threshold (k) */
   authorityThreshold?: number;
-  /** seccomp profile file the sandbox uses (checked by `io-uring-blocked`) */
+  /** seccomp profile file the sandbox uses (checked by `io-uring-blocked` and `reuseport-bpf-blocked`) */
   seccompProfile?: string;
   /** Value of `kernel.io_uring_disabled` (default: read from procfs on Linux; 2 disables io_uring host-wide) */
   ioUringDisabled?: number;
@@ -227,6 +228,8 @@ export function runPostureChecks(input: PostureInput): PostureReport {
   if (input.sandboxRuntime !== undefined || input.seccompProfile !== undefined) {
     const r = ioUringPosture(input, platform);
     add('io-uring-blocked', r.ok, 'fail', r.detail);
+    const b = reuseportBpfPosture(input);
+    add('reuseport-bpf-blocked', b.ok, 'fail', b.detail);
   }
 
   if (input.tpm !== undefined || (input.agentUser !== undefined && platform === 'linux')) {
@@ -263,6 +266,19 @@ function ioUringPosture(input: PostureInput, platform: NodeJS.Platform): { ok: b
   if (input.seccompProfile === undefined) return { ok: false, detail: `${rt ? `runtime ${rt} shares the host kernel` : 'shared kernel'} and no seccomp profile refuses io_uring (\`perpetual seccomp-profile\`, or sysctl kernel.io_uring_disabled=2)` };
   try {
     const v = seccompBlocksIoUring(loadSeccompProfile(input.seccompProfile));
+    return { ok: v.ok, detail: `${input.seccompProfile}: ${v.detail}` };
+  } catch (err) {
+    return { ok: false, detail: err instanceof Error ? err.message : String(err) };
+  }
+}
+
+function reuseportBpfPosture(input: PostureInput): { ok: boolean; detail: string } {
+  const rt = input.sandboxRuntime ?? '';
+  if (/^(kata|io\.containerd\.kata|firecracker)/.test(rt)) return { ok: true, detail: `runtime ${rt} runs its own guest kernel` };
+  if (rt === 'runsc') return { ok: true, detail: 'gVisor handles socket options in its own kernel' };
+  if (input.seccompProfile === undefined) return { ok: false, detail: `${rt ? `runtime ${rt} shares the host kernel` : 'shared kernel'} and no seccomp profile refuses SO_ATTACH_REUSEPORT_CBPF/EBPF (CVE-2026-52910; \`perpetual seccomp-profile\`)` };
+  try {
+    const v = seccompBlocksReuseportBpf(loadSeccompProfile(input.seccompProfile));
     return { ok: v.ok, detail: `${input.seccompProfile}: ${v.detail}` };
   } catch (err) {
     return { ok: false, detail: err instanceof Error ? err.message : String(err) };

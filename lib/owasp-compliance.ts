@@ -139,11 +139,14 @@ export const OWASP_AGENTIC_TOP10_2026: readonly OwaspControl[] = Object.freeze([
       'SourceProtectionError + FileAccessor path-traversal protection',
       'Per-adapter CircuitBreaker bounds blast radius (lib/circuit-breaker.ts)',
       'GuardedPaths: writes to governance files need an operator-signed approval for the exact content (lib/perpetual/guarded-paths.ts)',
+      'Shared-kernel sandboxes pin a checked seccomp profile refusing io_uring, bpf, socketcall, and reuseport BPF attach (CVE-2026-52910) on the low 32 bits of each argument (lib/perpetual/seccomp.ts)',
     ],
     evidence: [
       { suite: 'test-phase9.ts', test: 'Command chaining with ; blocked' },
       { suite: 'test-defence.ts', test: 'runtime: shell exec refused for a halted agent' },
       { suite: 'test-adversarial.ts', test: 'path tricks do not bypass guarded paths' },
+      { suite: 'test-adversarial.ts', test: 'mallory cannot attach a classic BPF program to a reuseport group' },
+      { suite: 'test-adversarial.ts', test: 'a sandbox profile that leaves reuseport BPF open is refused' },
     ],
   },
   {

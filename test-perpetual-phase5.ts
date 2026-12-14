@@ -556,7 +556,7 @@ function testPosture(): void {
     }
 
     const v = postureVerdict(bad, ['operator-key-present', 'runs-as-agent-user', 'weak-secret', 'remote-bind-no-tls']);
-    assert(!v.ok && v.blocking.map((c) => c.id).join() === 'weak-sandbox-runtime,io-uring-blocked' && v.accepted.length === 4, 'accept-risk unblocks only the named checks');
+    assert(!v.ok && v.blocking.map((c) => c.id).join() === 'weak-sandbox-runtime,io-uring-blocked,reuseport-bpf-blocked' && v.accepted.length === 4, 'accept-risk unblocks only the named checks');
     throwsSync(() => postureVerdict(bad, ['operator-key-presnt']), 'a misspelled accept-risk id is an error, never a silent accept', msgIncludes('unknown posture check'));
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });

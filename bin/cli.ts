@@ -4,7 +4,7 @@
  * Imports core classes directly (Option B: no server required).
  *
  * Usage:
- *   npx -y network-ai@8.0.0 <command> [options]
+ *   npx -y network-ai@8.0.1 <command> [options]
  *   network-ai <command> [options]      (after npm install -g network-ai)
  */
 
@@ -50,6 +50,7 @@ import {
   denylistSeccompProfile,
   loadSeccompProfile,
   seccompBlocksIoUring,
+  seccompBlocksReuseportBpf,
   readRoleSecrets,
   signBudgetPolicy,
   signCheckpoint,
@@ -938,7 +939,7 @@ perpetualCmd.command('doctor')
   .option('--allow-remote', 'remote bind is intended')
   .option('--tls-terminated', 'a TLS terminator fronts the remote bind')
   .option('--runtime <name>', 'sandbox OCI runtime (runsc, kata-*, firecracker)')
-  .option('--seccomp-profile <file>', 'seccomp profile the sandbox uses (must block io_uring)')
+  .option('--seccomp-profile <file>', 'seccomp profile the sandbox uses (must block io_uring and reuseport BPF attach)')
   .option('--supervisor-heartbeat <file>', 'lease supervisor heartbeat file that must be fresh')
   .option('--node-flags <flags>', 'agent Node flags to check (space separated; default: this process)')
   .option('--authority-threshold <k>', 'lease-authority quorum threshold', (v) => parseInt(v, 10))
@@ -1293,7 +1294,7 @@ perpetualCmd.command('proxy')
   });
 
 perpetualCmd.command('seccomp-profile')
-  .description('Write a seccomp profile that blocks io_uring and other sandbox-escape syscalls (for the sandbox runner\'s seccompProfile)')
+  .description('Write a seccomp profile that blocks io_uring, reuseport BPF attach (CVE-2026-52910), and other sandbox-escape syscalls (for the sandbox runner\'s seccompProfile)')
   .option('--base <file>', 'harden this profile (e.g. the container runtime default) instead of writing a deny-list profile')
   .requiredOption('--out <file>', 'output file')
   .option('--force', 'overwrite --out if it exists')
@@ -1302,8 +1303,10 @@ perpetualCmd.command('seccomp-profile')
       const profile = opts.base ? hardenSeccompProfile(loadSeccompProfile(path.resolve(opts.base))) : denylistSeccompProfile();
       const check = seccompBlocksIoUring(profile);
       if (!check.ok) die(check.detail);
+      const reuseport = seccompBlocksReuseportBpf(profile);
+      if (!reuseport.ok) die(reuseport.detail);
       fs.writeFileSync(path.resolve(opts.out), `${JSON.stringify(profile, null, 2)}\n`, { mode: 0o644, flag: opts.force ? 'w' : 'wx' });
-      process.stdout.write(`seccomp profile written to ${path.resolve(opts.out)} (${check.detail})\n`);
+      process.stdout.write(`seccomp profile written to ${path.resolve(opts.out)} (${check.detail}; ${reuseport.detail})\n`);
     } catch (err) {
       die(err instanceof Error ? err.message : String(err));
     }
