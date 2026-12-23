@@ -99,10 +99,57 @@ function testTextPins(): void {
   assert(latest.length === 0, 'no `@latest` anywhere', latest.slice(0, 10).join(', '));
 }
 
+function testClawHubTags(): void {
+  section('ClawHub tags (offline)');
+  // Loading the publish script must only export; it publishes when run directly.
+  // eslint-disable-next-line @typescript-eslint/no-require-imports
+  const { PUBLISH_TAGS, buildPublishArgs } = require('./scripts/clawhub-publish.js') as {
+    PUBLISH_TAGS: string[];
+    buildPublishArgs: (folder: string, version: string) => string[];
+  };
+  // eslint-disable-next-line @typescript-eslint/no-require-imports
+  const { findTagProblems } = require('./scripts/clawhub-tags-check.js') as {
+    findTagProblems: (record: unknown, expected: string) => string[];
+  };
+  const wanted = ['latest', 'audit', 'autogen', 'blackboard', 'crewai', 'langchain', 'mcp', 'multi-agent', 'orchestration', 'permissions', 'security', 'swarm'];
+  assert(wanted.every((t) => PUBLISH_TAGS.includes(t)) && new Set(PUBLISH_TAGS).size === PUBLISH_TAGS.length, 'the publish list holds latest and the 11 keyword tags', PUBLISH_TAGS.join(','));
+  const args = buildPublishArgs('stage', '8.0.1');
+  assert(args[args.indexOf('--tags') + 1] === PUBLISH_TAGS.join(','), 'a publish passes every tag in the list', args.join(' '));
+
+  const record = (tags: unknown) => ({ skill: { slug: 'network-ai', tags } });
+  const all = (v: string, over: Record<string, unknown> = {}) => record({ ...Object.fromEntries(PUBLISH_TAGS.map((t) => [t, v])), ...over });
+
+  assert(findTagProblems(all('8.0.1'), '8.0.1').length === 0, 'all tags on the current version pass');
+  assert(findTagProblems(all('8.0.1', { latest: '8.0.2' }), '8.0.1').length === 0, 'a newer tag passes');
+
+  const stale = findTagProblems(all('8.0.1', { swarm: '4.0.4', mcp: '8.0.0' }), '8.0.1');
+  assert(stale.length === 2 && stale.some((p) => p.startsWith('swarm ')) && stale.some((p) => p.startsWith('mcp ')), 'every older tag is reported by name', stale.join('; '));
+  assert(findTagProblems(all('8.0.1', { extra: '4.0.4' }), '8.0.1').length === 1, 'a stale tag outside the list is reported too');
+  assert(findTagProblems(all('9.9.9'), '10.0.0').length === PUBLISH_TAGS.length, 'versions compare as numbers, not text');
+  assert(findTagProblems(all('10.0.0'), '9.9.9').length === 0, 'a two-digit major version is newer than 9.x');
+
+  const missing = findTagProblems(record({ latest: '8.0.1' }), '8.0.1');
+  assert(missing.length === PUBLISH_TAGS.length - 1, 'every missing listed tag is reported', missing.join('; '));
+  const okTags = all('8.0.1').skill.tags;
+  for (const bad of [null, 'text', {}, { skill: null }, { skill: { slug: 'other', tags: okTags } }, record(undefined), record([])]) {
+    assert(findTagProblems(bad, '8.0.1').length > 0, `an unreadable record fails: ${JSON.stringify(bad)?.slice(0, 50)}`);
+  }
+  for (const bad of [null, 'v8', '8.0']) {
+    assert(findTagProblems(all('8.0.1', { swarm: bad }), '8.0.1').length === 1, `an unreadable tag version fails: ${JSON.stringify(bad)}`);
+  }
+  assert(findTagProblems(all('8.0.1'), 'next').length === 1, 'an unreadable skill.json version fails');
+
+  const scripts = json<{ scripts: Record<string, string> }>('package.json').scripts;
+  assert(scripts['clawhub:tags'] === 'node scripts/clawhub-tags-check.js', 'npm run clawhub:tags runs the check');
+  const beforePublish = `${scripts['clawhub:check']} ${scripts['clawhub:publish']} ${scripts['prepublishOnly']}`;
+  assert(!beforePublish.includes('clawhub-tags-check') && !beforePublish.includes('clawhub:tags'), 'the tag check never runs before a publish, when latest is still behind');
+}
+
 function main(): void {
   process.stdout.write(`Release pins — ${PIN}\n`);
   testManifests();
   testTextPins();
+  testClawHubTags();
   process.stdout.write(`\n${passed} passed, ${failed} failed\n`);
   if (failed > 0) {
     for (const f of failures) process.stdout.write(`  - ${f}\n`);
