@@ -77,7 +77,8 @@
     "socket:check:local": "node scripts/socket-check.js --local",
     "codeql:check": "node scripts/codeql-check.js",
     "clawhub:check": "node scripts/clawhub-check.js",
-    "clawhub:publish": "node scripts/clawhub-publish.js"
+    "clawhub:publish": "node scripts/clawhub-publish.js",
+    "clawhub:tags": "node scripts/clawhub-tags-check.js"
   },
   "keywords": [
     "ai-agents",

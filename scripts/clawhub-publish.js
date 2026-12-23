@@ -45,6 +45,38 @@ const STAGE_FILES = [
 const SKILL_NAME = 'Network-AI';
 const SKILL_SLUG = 'network-ai';
 
+// Every tag a release moves to the new version. This is the only list:
+// clawhub-tags-check.js reads it too.
+const PUBLISH_TAGS = [
+  'latest',
+  'audit',
+  'autogen',
+  'blackboard',
+  'crewai',
+  'langchain',
+  'mcp',
+  'multi-agent',
+  'orchestration',
+  'permissions',
+  'security',
+  'swarm',
+];
+
+/** Arguments for `clawhub` that publish the staged folder as `version`. */
+function buildPublishArgs(folder, version) {
+  return ['skill', 'publish', folder,
+    '--slug',    SKILL_SLUG,
+    '--name',    SKILL_NAME,
+    '--version', version,
+    '--tags',    PUBLISH_TAGS.join(','),
+  ];
+}
+
+module.exports = { PUBLISH_TAGS, SKILL_SLUG, buildPublishArgs };
+
+// Loaded by another script or a test: export the list, publish nothing.
+if (require.main !== module) return;
+
 const c = {
   reset: '\x1b[0m', bold: '\x1b[1m', red: '\x1b[31m',
   green: '\x1b[32m', cyan: '\x1b[36m', gray: '\x1b[90m',
@@ -102,12 +134,7 @@ function findNpxCli() {
   return candidates.find((p) => p && fs.existsSync(p)) || null;
 }
 
-const cmd = ['clawhub', 'skill', 'publish', stage,
-  '--slug',    SKILL_SLUG,
-  '--name',    SKILL_NAME,
-  '--version', version,
-  '--tags',    'latest',
-];
+const cmd = ['clawhub', ...buildPublishArgs(stage, version)];
 if (changelog)    cmd.push('--changelog',      changelog);
 if (sourceRepo)   cmd.push('--source-repo',    sourceRepo);
 if (sourceCommit) cmd.push('--source-commit',  sourceCommit);
@@ -118,6 +145,7 @@ console.log(`\n${c.bold}ClawHub Skill Publish${c.reset}`);
 console.log(`${'─'.repeat(50)}`);
 console.log(`  Skill  : ${SKILL_NAME}  (${SKILL_SLUG})`);
 console.log(`  Version: ${version}${dryRun ? '  [dry-run]' : ''}`);
+console.log(`  Tags   : ${PUBLISH_TAGS.join(', ')}`);
 console.log(`  Commit : ${sourceCommit || '(unknown)'}`);
 console.log(`  Ref    : ${sourceRef    || '(unknown)'}`);
 console.log(`  Staged : ${STAGE_FILES.length} files → ${stage}`);
