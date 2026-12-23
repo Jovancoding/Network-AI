@@ -66,6 +66,7 @@ import {
 } from './lib/perpetual';
 import { signWith } from './lib/perpetual/signing';
 import { tightenAsiConfig } from './lib/asi/config';
+import { PQ_FIXTURE_MESSAGE, PQ_FIXTURES_0_7_1 } from './test-pq-fixtures';
 import type { AsiEvent } from './lib/asi/types';
 
 let passed = 0;
@@ -537,6 +538,21 @@ function testKeyFilesAndPosture(): void {
   }
 }
 
+/** Signatures made before a library update must stay valid after it. */
+function testEarlierSignatures(): void {
+  section('Signatures made with @noble/post-quantum 0.7.1');
+  const message = Buffer.from(PQ_FIXTURE_MESSAGE);
+  for (const f of PQ_FIXTURES_0_7_1) {
+    const key = parsePublicKeyPem(f.publicKeyPem);
+    const sig = Buffer.from(f.signature, 'base64');
+    assert(keyIdOf(key) === f.keyId, `${f.scheme}: the public key parses to the same key id`);
+    assert(verifyBytes(message, sig, key), `${f.scheme}: the signature verifies`);
+    const changed = Buffer.from(sig);
+    changed[changed.length - 1] ^= 1;
+    assert(!verifyBytes(message, changed, key) && !verifyBytes(message, sig.subarray(0, -1), key) && !verifyBytes(Buffer.from('other'), sig, key), `${f.scheme}: a changed, shortened, or misapplied signature does not`);
+  }
+}
+
 async function main(): Promise<void> {
   process.stdout.write('Post-quantum tests (hybrid signatures, split signing, TLS key exchange)\n');
   const legacyWarnings: string[] = [];
@@ -546,6 +562,7 @@ async function main(): Promise<void> {
   testLegacyGate();
   testPem();
   testKnownAnswer();
+  testEarlierSignatures();
   testSlhDsa();
   testSplitSigner();
   await testPqTls();

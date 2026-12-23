@@ -23,7 +23,6 @@ import {
   readdirSync,
   readFileSync,
   writeFileSync,
-  copyFileSync,
   statSync,
   lstatSync,
   rmSync,
@@ -33,6 +32,7 @@ import {
 } from 'fs';
 import { join, resolve, dirname } from 'path';
 import { InputSanitizer } from '../security';
+import { copyFileNoLinks, isRealPathInside, readTextFile, realPathOf, UnsafePathError, writeFileNoLinks } from './safe-fs';
 import { randomUUID } from 'crypto';
 
 // ============================================================================
@@ -293,12 +293,21 @@ export class EnvironmentManager {
       throw new Error(`Promotion to '${to}' requires approvedBy (gate: approval)`);
     }
 
+    // Check every source before anything is written, so a refusal cannot leave the target half promoted.
+    const sources = new Map<string, string>();
+    for (const file of PROMOTE_INCLUDE) {
+      const src = join(this.getDataDir(from), file);
+      if (!existsSync(src)) continue;
+      const real = realPathOf(src);
+      if (real === null || !isRealPathInside(this.getDataDir(from), real)) throw new UnsafePathError(`'${file}' in '${from}' leads outside the environment through a link`);
+      sources.set(file, real);
+    }
+
     // Auto-backup destination before overwriting
     if (existsSync(this.getDataDir(to))) {
       this.backup(to);
     }
 
-    const fromDir = this.getDataDir(from);
     const toDir = this.getDataDir(to);
     this.init(to);
 
@@ -307,10 +316,10 @@ export class EnvironmentManager {
 
     // Copy only promotion-safe config files
     for (const file of PROMOTE_INCLUDE) {
-      const src = join(fromDir, file);
+      const src = sources.get(file);
       const dst = join(toDir, file);
-      if (existsSync(src)) {
-        copyFileSync(src, dst);
+      if (src !== undefined) {
+        copyFileNoLinks(src, dst, { refuseHardLinks: false });
         copied.push(file);
       } else {
         skipped.push(file);
@@ -329,7 +338,7 @@ export class EnvironmentManager {
 
     // Write promotion record so enforcePromotionChain can verify this hop later
     const record = { from, to, timestamp: result.timestamp, approvedBy: options.approvedBy, confirmedBy: options.confirmedBy };
-    writeFileSync(join(toDir, '.promotion-record.json'), JSON.stringify(record, null, 2));
+    writeFileNoLinks(join(toDir, '.promotion-record.json'), JSON.stringify(record, null, 2));
 
     return result;
   }
@@ -436,7 +445,7 @@ export class EnvironmentManager {
    */
   backup(env: EnvName): BackupResult {
     const envDir = this.getDataDir(env);
-    const backupsDir = join(envDir, '.backups');
+    const backupsDir = this._backupsDir(env);
     mkdirSync(backupsDir, { recursive: true, mode: 0o700 });
 
     const backupId = new Date().toISOString().replace(/[:.]/g, '-') + '_' + randomUUID().slice(0, 8);
@@ -448,7 +457,7 @@ export class EnvironmentManager {
       const src = join(envDir, rel);
       const dst = join(backupPath, rel);
       mkdirSync(join(backupPath, rel.includes('/') ? rel.substring(0, rel.lastIndexOf('/')) : '.'), { recursive: true });
-      try { copyFileSync(src, dst); } catch { /* skip unreadable */ }
+      try { copyFileNoLinks(src, dst, { refuseHardLinks: false }); } catch { /* skip unreadable */ }
     }
 
     // Write manifest
@@ -475,7 +484,7 @@ export class EnvironmentManager {
    */
   restore(env: EnvName, backupId: string): RestoreResult {
     const envDir = this.getDataDir(env);
-    const backupsDir = join(envDir, '.backups');
+    const backupsDir = this._backupsDir(env);
 
     // Reject IDs with path separators, dots, or other traversal characters (GHSA-48x2-6pr9-2jjf)
     if (!/^[\w\-]+$/.test(backupId)) {
@@ -489,6 +498,7 @@ export class EnvironmentManager {
     if (!existsSync(backupPath)) {
       throw new Error(`Backup '${backupId}' not found for environment '${env}'`);
     }
+    if (!isRealPathInside(backupsDir, backupPath)) throw new UnsafePathError(`backup '${backupId}' leads outside the backups directory through a link`);
 
     // Create a safety backup of the current state before restoring
     this.backup(env);
@@ -500,8 +510,10 @@ export class EnvironmentManager {
       const src = join(backupPath, rel);
       const dst = join(envDir, rel);
       try {
-        mkdirSync(join(envDir, rel.includes('/') ? rel.substring(0, rel.lastIndexOf('/')) : '.'), { recursive: true });
-        copyFileSync(src, dst);
+        // A linked directory in the live environment must not send restored files elsewhere.
+        if (!isRealPathInside(envDir, dirname(dst))) continue;
+        mkdirSync(dirname(dst), { recursive: true });
+        copyFileNoLinks(src, dst, { refuseHardLinks: false });
         restored++;
       } catch { /* skip */ }
     }
@@ -513,8 +525,7 @@ export class EnvironmentManager {
    * Lists all backups for an environment, newest first.
    */
   listBackups(env: EnvName): BackupEntry[] {
-    const envDir = this.getDataDir(env);
-    const backupsDir = join(envDir, '.backups');
+    const backupsDir = this._backupsDir(env);
     if (!existsSync(backupsDir)) return [];
 
     const entries: BackupEntry[] = [];
@@ -522,7 +533,7 @@ export class EnvironmentManager {
       const manifest = join(backupsDir, name, '_manifest.json');
       if (existsSync(manifest)) {
         try {
-          const entry = JSON.parse(readFileSync(manifest, 'utf-8')) as BackupEntry;
+          const entry = JSON.parse(readTextFile(manifest)) as BackupEntry;
           entries.push(entry);
         } catch { /* corrupt manifest, skip */ }
       }
@@ -541,7 +552,7 @@ export class EnvironmentManager {
     if (all.length <= keep) return 0;
 
     const toDelete = all.slice(keep);
-    const resolvedBackupsDir = resolve(join(this.getDataDir(env), '.backups'));
+    const resolvedBackupsDir = this._backupsDir(env);
     let deleted = 0;
     for (const entry of toDelete) {
       try {
@@ -561,6 +572,14 @@ export class EnvironmentManager {
   // --------------------------------------------------------------------------
   // Private helpers
   // --------------------------------------------------------------------------
+
+  /** `<env>/.backups`, refused when a link makes it lead outside the environment. */
+  private _backupsDir(env: EnvName): string {
+    const envDir = this.getDataDir(env);
+    const dir = join(envDir, '.backups');
+    if (!isRealPathInside(envDir, dir)) throw new UnsafePathError(`the backups directory of '${env}' leads outside the environment through a link`);
+    return dir;
+  }
 
   private _loadEnvConfig(): void {
     const configPath = join(this.baseDir, 'env-config.json');

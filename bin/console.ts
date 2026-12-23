@@ -9,7 +9,7 @@
  * Options:
  *   --base-path <dir>    Base directory for agent sandbox (default: cwd)
  *   --auto-approve       Auto-approve all operations (DANGEROUS)
- *   --allow <patterns>   Comma-separated command whitelist (e.g. "npm *,node *,git status")
+ *   --allow <patterns>   Comma-separated command whitelist (e.g. "npm test,npm run *,git status")
  *   --budget <tokens>    Budget ceiling in tokens (default: 100000)
  *   --pipe               Pipe mode: read JSON commands from stdin, write JSON to stdout
  *   --board <name>       Named blackboard to use (default: main)

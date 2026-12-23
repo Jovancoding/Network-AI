@@ -431,7 +431,7 @@ const guard = new LeaseGuard({
 await guard.start();
 
 const guarded = new GuardedPaths({ operatorPublicKey: readPublicKey('operator.pub') });
-const runtime = new AgentRuntime({ policy: { basePath: '.', allowedCommands: ['npm *'] }, lease: guard, guarded });
+const runtime = new AgentRuntime({ policy: { basePath: '.', allowedCommands: ['npm test', 'npm run *'] }, lease: guard, guarded });
 ```
 
 Keep the operator private key off the agent hosts, and run the authority, proxy, and sentries where agents cannot write or signal — the guarantees depend on it.

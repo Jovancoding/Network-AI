@@ -27,10 +27,11 @@
  */
 
 import { EventEmitter } from 'events';
-import { readFile, writeFile, readdir, unlink, mkdir, stat } from 'fs/promises';
+import { readdir, unlink, mkdir, stat } from 'fs/promises';
 import { join } from 'path';
 import { randomBytes } from 'crypto';
 import { InputSanitizer } from '../security';
+import { readTextFile, writeFileNoLinks } from './safe-fs';
 
 // ============================================================================
 // TYPES
@@ -159,6 +160,7 @@ export interface IJobStore {
  *
  * Job IDs must be 1-128 characters of `[A-Za-z0-9_.-]` (no `..`); any other
  * ID throws a `SecurityError` so it can never address a file outside `dir`.
+ * A symbolic link in `dir` is not read as a job and never written through.
  */
 export class FileJobStore implements IJobStore {
   constructor(private readonly dir: string) {}
@@ -177,13 +179,13 @@ export class FileJobStore implements IJobStore {
 
   async save(job: JobRecord): Promise<void> {
     const filePath = this.jobPath(job.id);
-    await writeFile(filePath, JSON.stringify(job, null, 2), 'utf-8');
+    writeFileNoLinks(filePath, JSON.stringify(job, null, 2));
   }
 
   async get(id: string): Promise<JobRecord | null> {
     const filePath = this.jobPath(id);
     try {
-      const raw = await readFile(filePath, 'utf-8');
+      const raw = readTextFile(filePath);
       return JSON.parse(raw) as JobRecord;
     } catch {
       return null;
@@ -206,7 +208,7 @@ export class FileJobStore implements IJobStore {
     for (const file of files) {
       if (!file.endsWith('.json')) continue;
       try {
-        const raw = await readFile(join(this.dir, file), 'utf-8');
+        const raw = readTextFile(join(this.dir, file));
         const job = JSON.parse(raw) as JobRecord;
         if (job.status === status) jobs.push(job);
       } catch {

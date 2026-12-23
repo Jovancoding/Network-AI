@@ -30,6 +30,7 @@ import type { MCPToolDefinition, BlackboardToolResult } from './mcp-blackboard-t
 import type { McpToolProvider } from './mcp-transport-sse';
 import { McpCombinedBridge } from './mcp-transport-sse';
 import { isLoopbackHost } from './http-guards';
+import { isAsiEnforcing } from './asi/config';
 import { PACKAGE_VERSION } from './package-version';
 import { bearerToken, createHardenedServer, matchesSecret, parseJsonObject, parseRequestTarget, readRequestBody, RequestBodyTooLargeError, secretDigest } from './server-guards';
 
@@ -281,7 +282,8 @@ export class McpStreamableServer {
     const origin = req.headers['origin'] ?? '';
     const isLocalOrigin = /^https?:\/\/(localhost|127\.0\.0\.1)(:\d+)?$/.test(origin);
     // A localhost Origin implies same-host only when this server is itself on loopback (GHSA-jw52-p54c-w7hj).
-    if (isLocalOrigin && isLoopbackHost(this._opts.host)) {
+    // Another local page is not a trusted origin in strict mode, so nothing is reflected there.
+    if (isLocalOrigin && isLoopbackHost(this._opts.host) && !isAsiEnforcing()) {
       res.setHeader('Access-Control-Allow-Origin', origin);
       res.setHeader('Vary', 'Origin');
     }

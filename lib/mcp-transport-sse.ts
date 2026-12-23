@@ -43,6 +43,7 @@ import {
 import type { MCPToolDefinition, BlackboardToolResult } from './mcp-blackboard-tools';
 import type { ProofGate } from './asi/proof-gate';
 import type { FormalProof } from './asi/types';
+import { isAsiEnforcing } from './asi/config';
 import { PACKAGE_VERSION } from './package-version';
 import { bearerToken, createHardenedServer, matchesSecret, parseJsonObject, parseRequestTarget, readRequestBody, RequestBodyTooLargeError, secretDigest } from './server-guards';
 
@@ -408,7 +409,8 @@ export class McpSseServer {
     // bind a localhost Origin no longer implies same-host (GHSA-4pvg-m42h-c3x2).
     const origin = req.headers['origin'] ?? '';
     const isLocalOrigin = /^https?:\/\/(localhost|127\.0\.0\.1)(:\d+)?$/.test(origin);
-    if (isLocalOrigin && this._isLoopbackBind()) {
+    // Another local page is not a trusted origin in strict mode, so nothing is reflected there.
+    if (isLocalOrigin && this._isLoopbackBind() && !isAsiEnforcing()) {
       res.setHeader('Access-Control-Allow-Origin', origin);
       res.setHeader('Vary', 'Origin');
     }
