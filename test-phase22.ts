@@ -129,7 +129,7 @@ async function testAssuranceSnapshot(): Promise<void> {
   assert(r.receipt!.changeHash === assuranceChangeHash({ ...base, value: { a: { b: 1 } } } as never), 'a value changed during the review does not end up in the receipt');
   const meddling = new AssuranceGate({ checks: [{ name: 'edit', check: (c) => { (c.value as { x: number }).x = 2; return { allow: true }; } }], signingKey: key });
   assert(!(await meddling.review({ ...base, value: { x: 1 } } as never)).allowed, 'a check cannot alter the change either');
-  for (const [label, value] of [['a function', () => 1], ['a Map', new Map([['x', 'harmless']])], ['a Set', new Set([1])], ['a nested Map', { a: [new Map()] }], ['an invalid date', new Date(NaN)], ['a buffer', { b: Buffer.from('IGNORE') }], ['a data view', new DataView(new ArrayBuffer(2))], ['an array with a hidden property', Object.assign([1], { note: 'IGNORE' })]] as const) {
+  for (const [label, value] of [['a function', () => 1], ['a Map', new Map([['x', 'harmless']])], ['a Set', new Set([1])], ['a nested Map', { a: [new Map()] }], ['an invalid date', new Date(NaN)], ['a buffer', { b: Buffer.from('IGNORE') }], ['a data view', new DataView(new ArrayBuffer(2))], ['an array with a hidden property', Object.assign([1], { note: 'IGNORE' })], ['an array with a number that is no index', Object.assign([1], { 4294967295: 'IGNORE' })]] as const) {
     const r2 = await gate.review({ ...base, value } as never);
     assert(!r2.allowed && r2.results[0]?.name === 'snapshot' && r2.receipt === undefined, `a value holding ${label} is vetoed, because the checks could not see it`);
   }

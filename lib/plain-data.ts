@@ -41,7 +41,8 @@ export function frozenPlainCopy<T>(value: T, label: string): T {
       }
       seen.add(v);
       if (Array.isArray(v)) {
-        if (Reflect.ownKeys(v).some((k) => k !== 'length' && !(typeof k === 'string' && /^(?:0|[1-9]\d*)$/.test(k)))) throw new TypeError(`${label} contains an array with named properties`);
+        const { length } = v;
+        if (Reflect.ownKeys(v).some((k) => k !== 'length' && !(typeof k === 'string' && /^(?:0|[1-9]\d*)$/.test(k) && Number(k) < length))) throw new TypeError(`${label} contains an array with named properties`);
       } else if (types.isMap(v) || types.isSet(v) || !isPlainObject(v)) {
         throw new TypeError(`${label} may hold only plain objects, arrays, and simple values (found ${v.constructor?.name ?? 'another object'})`);
       }
