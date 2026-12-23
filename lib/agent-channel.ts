@@ -43,7 +43,7 @@
 
 import { createCipheriv, createDecipheriv, createHash, hkdfSync, randomBytes } from 'crypto';
 import { canonicalHash, canonicalJson } from './asi/canonical';
-import { asiViolation, getAsiConfig, isAsiActive, isAsiEnforcing } from './asi/config';
+import { asiViolation, getAsiConfig, onAsiTightened, isAsiActive, isAsiEnforcing } from './asi/config';
 import type { AsiStrictConfig } from './asi/types';
 import { algOf, exportPublicKeyPem, isPostQuantumAlg, parsePublicKeyPem, type PublicKeyLike } from './pq-crypto';
 import { generateSigningKeyPair, keyIdOf, signWith, verifyCanonical, type SigningKeyPair, type Signer } from './perpetual/signing';
@@ -303,6 +303,11 @@ export class AgentDirectory {
     this.prekeys.delete(agentId);
   }
 
+  /** When the prekey held for `agentId` was issued, or `null`. */
+  prekeyIssuedAt(agentId: string): number | null {
+    return this.prekeys.get(agentId)?.issuedAt ?? null;
+  }
+
   /** Remove an agent and refuse every card issued for it up to now. */
   revoke(agentId: string): void {
     if (typeof agentId !== 'string' || !AGENT.test(agentId)) throw new TypeError('AgentDirectory.revoke: invalid agentId');
@@ -385,7 +390,7 @@ export interface OpenedAgentMessage {
 
 /** Something a channel reports through `onEvent` (never secrets or payloads). */
 export interface AgentChannelEvent {
-  type: 'plaintext-sent' | 'plaintext-received' | 'prekey-rotated';
+  type: 'plaintext-sent' | 'plaintext-received' | 'prekey-rotated' | 'prekey-failed';
   at: number;
   /** The other agent for messages; this agent for prekey rotations */
   agentId: string;
@@ -410,7 +415,10 @@ export interface AgentChannelOptions {
    * Only use prekeys: refuse to send to an agent without a current prekey,
    * and refuse received messages that are plaintext or encrypted to the
    * long-term card key (default false: forward secrecy needs every agent to
-   * publish prekeys, so it stays opt-in).
+   * publish prekeys, so it stays opt-in). Always on under
+   * `ASI_STRICT_MODE=enforce`, where each channel also publishes a prekey
+   * when it is created and replaces it on a schedule. Use one live channel per
+   * agent and directory, and {@link AgentChannel.close} one before replacing it.
    */
   requireForwardSecrecy?: boolean;
   /** Lifetime of prekeys created by {@link AgentChannel.rotatePrekey} (default 1 h, 5 min – 24 h) */
@@ -458,6 +466,19 @@ function hasProtoKey(value: unknown, depth = 0): boolean {
 
 const SEEN_KEY = /^[A-Za-z0-9_.:@-]{1,128}\0[0-9a-f]{32}$/;
 
+/** Channels created before strict mode was turned on; they start publishing prekeys when it is. */
+const LIVE_CHANNELS = new Set<WeakRef<AgentChannel>>();
+const DROPPED = new FinalizationRegistry<WeakRef<AgentChannel>>((ref) => { LIVE_CHANNELS.delete(ref); });
+onAsiTightened(() => {
+  for (const ref of [...LIVE_CHANNELS]) {
+    LIVE_CHANNELS.delete(ref);
+    const channel = ref.deref();
+    if (!channel) continue;
+    channel.startPrekeySchedule();
+    LIVE_CHANNELS.add(ref);
+  }
+});
+
 /** One agent's end of authenticated, replay-protected, encrypted messaging. */
 export class AgentChannel {
   readonly agentId: string;
@@ -475,6 +496,10 @@ export class AgentChannel {
   /** Erases prekey secrets on time even when no message arrives (unref'd: never keeps the process alive) */
   private pruneTimer: ReturnType<typeof setTimeout> | null = null;
   private nextPruneAt = 0;
+  private closed = false;
+  private liveRef: WeakRef<AgentChannel> | null = null;
+  /** Replaces the prekey on time in strict mode (unref'd) */
+  private rotateTimer: ReturnType<typeof setInterval> | null = null;
   private readonly perSenderCap: number;
   private readonly defaultTtl: number;
   private readonly maxTtl: number;
@@ -504,6 +529,55 @@ export class AgentChannel {
     if (!Number.isInteger(this.prekeyTtl) || this.prekeyTtl < PREKEY_MIN_TTL_MS || this.prekeyTtl > PREKEY_MAX_TTL_MS) throw new TypeError('AgentChannel: prekeyTtlMs must be between 5 minutes and 24 hours');
     const own = this.directory.lookup(this.agentId);
     if (!own || own.keyId !== keyIdOf(k.signing.publicKey)) throw new Error('AgentChannel: the directory has no current card for this agent\'s signing key');
+    if (isAsiEnforcing(this.asiConfig())) {
+      // Prekeys are kept until messages to them can no longer arrive; the schedule must not run into the limit.
+      const live = Math.ceil((this.prekeyTtl + this.maxTtl + this.skew) / (this.prekeyTtl / 2)) + 1;
+      if (live >= MAX_LIVE_PREKEYS) throw new TypeError('AgentChannel: maxTtlMs is too long for this prekeyTtlMs under ASI strict mode (too many prekeys would be live at once)');
+      this.startPrekeySchedule();
+    } else {
+      this.liveRef = new WeakRef(this);
+      LIVE_CHANNELS.add(this.liveRef);
+      DROPPED.register(this, this.liveRef);
+    }
+  }
+
+  /** @internal Publish a prekey now and keep replacing it. Used in strict mode, also when it is turned on later. */
+  startPrekeySchedule(): void {
+    if (this.rotateTimer || this.closed || !isAsiEnforcing(this.asiConfig())) return;
+    try {
+      // The newest channel of an agent takes over; an older one stands down (see rotatePrekeyIfDue).
+      this.rotatePrekey();
+    } catch {
+      this.emit({ type: 'prekey-failed', at: this.now(), agentId: this.agentId });
+    }
+    // Checked four times per lifetime, so a prekey is replaced soon after half of it has passed.
+    // The timer holds the channel weakly: one that was dropped without close() must not live on.
+    const ref = new WeakRef(this);
+    const timer = setInterval(() => {
+      const channel = ref.deref();
+      if (channel) channel.rotatePrekeyIfDue();
+      else clearInterval(timer);
+    }, this.prekeyTtl / 4);
+    timer.unref?.();
+    this.rotateTimer = timer;
+  }
+
+  /**
+   * Make sure the directory holds a fresh prekey for this agent: publish a new
+   * one when half of its lifetime has passed, and the current one again when
+   * the directory lost it. Does nothing while another channel of the same
+   * agent holds a valid prekey there. Strict mode calls this on a schedule. A
+   * failure is reported as `prekey-failed` and retried at the next call.
+   */
+  rotatePrekeyIfDue(): void {
+    try {
+      const held = this.directory.lookup(this.agentId)?.kemKeyId;
+      if (held !== undefined && held !== this.current?.prekey.kemKeyId) return;
+      const mine = this.currentPrekey();
+      if (this.directory.lookup(this.agentId)?.kemKeyId === undefined) this.directory.publishPrekey(mine);
+    } catch {
+      this.emit({ type: 'prekey-failed', at: this.now(), agentId: this.agentId });
+    }
   }
 
   /**
@@ -522,7 +596,8 @@ export class AgentChannel {
     const seed = new Uint8Array(randomBytes(KEM_SECRET_BYTES));
     const { publicKey, secretKey } = kem().keygen(seed);
     seed.fill(0);
-    const issuedAt = Math.max(now, (this.current?.prekey.issuedAt ?? -Infinity) + 1);
+    // Strictly newer than any prekey held, including one from an earlier channel of this agent.
+    const issuedAt = Math.max(now, (this.current?.prekey.issuedAt ?? -Infinity) + 1, (this.directory.prekeyIssuedAt(this.agentId) ?? -Infinity) + 1);
     const prekey: AgentPrekey = {
       v: 'nai-agent-prekey-v1',
       agentId: this.agentId,
@@ -556,6 +631,12 @@ export class AgentChannel {
   close(): void {
     if (this.pruneTimer) clearTimeout(this.pruneTimer);
     this.pruneTimer = null;
+    this.closed = true;
+    if (this.liveRef) LIVE_CHANNELS.delete(this.liveRef);
+    if (this.rotateTimer) clearInterval(this.rotateTimer);
+    this.rotateTimer = null;
+    // Senders sharing this directory must not keep encrypting to a key that is gone.
+    if (this.current && this.directory.lookup(this.agentId)?.kemKeyId === this.current.prekey.kemKeyId) this.directory.dropPrekey(this.agentId);
     for (const entry of this.prekeySecrets.values()) entry.secretKey.fill(0);
     this.prekeySecrets.clear();
     this.current = null;
@@ -596,7 +677,7 @@ export class AgentChannel {
       const recipient = this.directory.lookup(to);
       // Never fall back to plaintext: a recipient without a key-exchange key is refused.
       if (!recipient?.kemPublicKey) throw new Error(`AgentChannel.seal: no key-exchange key for ${to} in the directory (reissue its card with generateAgentKeys() keys)`);
-      if (this.opts.requireForwardSecrecy === true && !recipient.kemKeyId) throw new Error(`AgentChannel.seal: no current prekey for ${to} (requireForwardSecrecy)`);
+      if (this.forwardSecrecyRequired && !recipient.kemKeyId) throw new Error(`AgentChannel.seal: no current prekey for ${to} (requireForwardSecrecy)`);
       const kemKeyId = recipient.kemKeyId;
       const { cipherText, sharedSecret } = kem().encapsulate(recipient.kemPublicKey);
       const key = messageKey(sharedSecret, cipherText, header, kemKeyId);
@@ -667,7 +748,7 @@ export class AgentChannel {
       const b = m.body;
       if (b.kemKeyId !== undefined && (typeof b.kemKeyId !== 'string' || !PREKEY_ID.test(b.kemKeyId))) throw new AgentMessageError('malformed', 'kemKeyId is malformed');
       kemKeyId = b.kemKeyId;
-      if (!kemKeyId && this.opts.requireForwardSecrecy === true) throw new AgentMessageError('forward-secrecy-required', 'messages encrypted to the long-term key are refused on this channel');
+      if (!kemKeyId && this.forwardSecrecyRequired) throw new AgentMessageError('forward-secrecy-required', 'messages encrypted to the long-term key are refused on this channel');
       const secretKey = kemKeyId ? this.prekeySecret(kemKeyId, now) : this.keys.kemSecretKey;
       if (!secretKey) throw new AgentMessageError('decrypt-failed', 'message is encrypted to an unknown or retired prekey');
       const header = { v: m.v, id: m.id, from: m.from, to: m.to, kind: m.kind, issuedAt: m.issuedAt, expiresAt: m.expiresAt };
@@ -709,6 +790,11 @@ export class AgentChannel {
   /** Whether the channel policy requires encryption (the default since 8.0). */
   private requiresEncryption(): boolean {
     return this.opts.requireEncryption !== false || this.opts.requireForwardSecrecy === true;
+  }
+
+  /** Whether only messages encrypted to a prekey are sent and accepted (channel policy or ASI enforce mode). */
+  get forwardSecrecyRequired(): boolean {
+    return this.opts.requireForwardSecrecy === true || isAsiEnforcing(this.asiConfig());
   }
 
   /** Whether every message this channel sends is encrypted and received plaintext is refused (channel policy or ASI enforce mode). */
@@ -756,9 +842,18 @@ export class AgentChannel {
     if (earliest === Infinity) return;
     // At least 1 s apart, so an injected clock that lags real time cannot cause a busy loop.
     const delay = Math.min(Math.max(earliest - this.now() + 1, 1_000), 2_147_483_647);
+    // Held weakly, like the rotation schedule. Once the channel is gone nobody can use its secrets, so all are erased.
+    const ref = new WeakRef(this);
+    const secrets = this.prekeySecrets;
     this.pruneTimer = setTimeout(() => {
-      this.pruneTimer = null;
-      this.prunePrekeys(this.now());
+      const channel = ref.deref();
+      if (!channel) {
+        for (const entry of secrets.values()) entry.secretKey.fill(0);
+        secrets.clear();
+        return;
+      }
+      channel.pruneTimer = null;
+      channel.prunePrekeys(channel.now());
     }, delay);
     this.pruneTimer.unref?.();
   }

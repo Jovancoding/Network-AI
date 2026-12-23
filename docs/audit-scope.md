@@ -140,8 +140,9 @@ revocation.
 - `close()` erases every prekey secret at once.
 - At most 64 live prekeys; publishing backs off after a failure.
 - Messages without `kemKeyId` use the long-term card key; there is no
-  forward secrecy for those. `requireForwardSecrecy` refuses them. It stays
-  **opt-in in 8.0**, because it needs every agent to publish prekeys and
+  forward secrecy for those. `requireForwardSecrecy` refuses them. It is
+  always on under `ASI_STRICT_MODE=enforce` (since 8.1), where channels publish
+  and replace prekeys on a schedule; otherwise it stays **opt-in**, because it needs every agent to publish prekeys and
   `SwarmTransport` to fetch them.
 
 **Questions.**

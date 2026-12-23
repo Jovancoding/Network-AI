@@ -202,7 +202,13 @@ export class ProofGate {
 
   /** Returns `null` when the proof is valid, otherwise the rejection reason. */
   private async evaluate(request: ProofGateRequest): Promise<string | null> {
-    const proof = request.proof;
+    // Judge one plain-data copy: the caller's object must not be able to answer differently on a later read.
+    let proof: FormalProof | undefined;
+    try {
+      proof = request.proof === undefined ? undefined : (JSON.parse(JSON.stringify(request.proof)) as FormalProof);
+    } catch {
+      return 'proof is not plain data';
+    }
     if (!proof || typeof proof !== 'object' || !proof.binding) return `tool "${request.tool}" requires a formal proof`;
 
     const b = proof.binding;
@@ -240,6 +246,12 @@ export class ProofGate {
       }
     }
 
+    // Verification is asynchronous: the proof may have expired meanwhile (its nonce is then no
+    // longer remembered), or another call may have spent it.
+    const done = Date.now();
+    if (done > b.expiresAt) return 'proof expired';
+    if (done - b.issuedAt > (this.policy.maxProofAgeMs ?? 300_000)) return 'proof too old';
+    if (this.usedNonces.has(b.nonce)) return 'proof already used (replay)';
     this.usedNonces.set(b.nonce, b.expiresAt);
     return null;
   }
