@@ -587,7 +587,7 @@ npx -y -p network-ai@8.0.1 network-ai-console
 npx -y -p network-ai@8.0.1 network-ai-console --pipe
 
 # Console with custom settings
-npx -y -p network-ai@8.0.1 network-ai-console --base-path ./workspace --budget 50000 --allow "npm *,git status"
+npx -y -p network-ai@8.0.1 network-ai-console --base-path ./workspace --budget 50000 --allow "npm test,npm run *,git status"
 ```
 
 To persist `OPENAI_API_KEY` across sessions, add it to your PowerShell profile or set it via *System Properties → Environment Variables*.

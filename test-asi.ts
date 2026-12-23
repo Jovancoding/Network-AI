@@ -608,7 +608,7 @@ async function testRuntime(): Promise<void> {
   const { config } = cfg({ mode: 'enforce' });
   const gate = new ProofGate({ gatedTools: ['shell_exec', 'file_write'], verifiers: [new SignedAttestationVerifier([{ name: 'ops', alg: 'hmac-sha256', key: secret }])] }, config);
   const base = tmpDir();
-  const rt = new AgentRuntime({ policy: { basePath: base, allowedCommands: ['node *'] }, autoApproveAll: true, asi: { proofGate: gate, config } });
+  const rt = new AgentRuntime({ policy: { basePath: base, allowedCommands: ['node --version', 'node --help'] }, autoApproveAll: true, asi: { proofGate: gate, config } });
 
   await rejects(() => rt.exec('node --version', 'agent-1'), (e) => e instanceof AsiPolicyError, 'exec without proof blocked');
   const proof = issuer.issue('shell_exec', rt.shellProofArgs('node   "--version"'), 'agent-1');
@@ -631,7 +631,7 @@ async function testRuntime(): Promise<void> {
   process.env[key] = randomBytes(8).toString('hex');
   try {
     const noGate = new ProofGate({ gatedTools: [], verifiers: [] }, config);
-    const strictRt = new AgentRuntime({ policy: { basePath: base, allowedCommands: ['node *'] }, autoApproveAll: true, asi: { proofGate: noGate, config } });
+    const strictRt = new AgentRuntime({ policy: { basePath: base, allowedCommands: ['node -p *'] }, autoApproveAll: true, asi: { proofGate: noGate, config } });
     const scrubbed = await strictRt.exec(`node -p process.env.${key}`, 'a');
     assert(scrubbed.stdout.trim() === 'undefined', 'enforce mode withholds secret-like env vars from children', scrubbed.stdout);
     const plainRt = new AgentRuntime({ policy: { basePath: base, allowedCommands: ['node *'] }, autoApproveAll: true });
@@ -645,7 +645,7 @@ async function testRuntime(): Promise<void> {
   const token = generateShutdownToken();
   const halt = new HaltCoordinator({ tokenHash: hashShutdownToken(token), haltTimeoutMs: 2000 }, { config });
   fs.writeFileSync(path.join(base, 'hang.js'), 'setInterval(() => {}, 1000);\n');
-  const haltRt = new AgentRuntime({ policy: { basePath: base, allowedCommands: ['node *'] }, autoApproveAll: true, asi: { halt, config } });
+  const haltRt = new AgentRuntime({ policy: { basePath: base, allowedCommands: ['node hang.js', 'node --version'] }, autoApproveAll: true, asi: { halt, config } });
   halt.register('runtime', haltRt);
   const running = haltRt.exec('node hang.js', 'a', { timeoutMs: 20_000 });
   await sleep(500);

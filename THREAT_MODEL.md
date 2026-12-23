@@ -63,7 +63,7 @@ or hijack another agent's goal.
 - Justification hardening rejects prompt-injection patterns, keyword stuffing, repetition, and structural incoherence.
 - Agent trust levels are stored in `data/trust_levels.json`; modifications are audit-logged.
 - `ComplianceMonitor` detects behavioural anomalies in real time.
-- `ShellExecutor` runs commands with `spawn(shell: false)` using a parsed argv; `SandboxPolicy` rejects unquoted shell metacharacters before the allowlist match, so a scoped allow such as `git *` cannot be escaped into arbitrary execution (v5.11.0, GHSA-qw6v-5fcf-5666).
+- `ShellExecutor` runs commands with `spawn(shell: false)` using a parsed argv; `SandboxPolicy` rejects unquoted shell metacharacters before the allowlist match, so a scoped allow cannot be chained into another command (v5.11.0, GHSA-qw6v-5fcf-5666). Rules are matched one glob per argument. A rule that leaves an interpreter, shell, package runner, or git open (`node *`, `git *`) still allows any program by design; it warns, and `ASI_STRICT_MODE=enforce` refuses it.
 - **Adversarial assurance (opt-in, 7.1+)**: with an `AssuranceGate`, no write reaches shared state without a signed receipt that every veto check passed (sentry detectors, hallucination/quality validator, multi-family BFT consensus, a randomly assigned reviewer). The proposer can never review its own change; direct writes are refused; receipts bind the exact change and cannot be replayed or borrowed. Residual risk: a subtly wrong answer that every check and every evaluator accepts (e.g. a blind spot shared by all model families) still commits — later Phase 7 controls (known-answer spot checks, commit-reveal cross-checks, staged commits) reduce this further.
 
 ### 3.3 Blackboard Poisoning / Context Injection
@@ -259,7 +259,8 @@ operators must address them at the infrastructure layer:
 | `propose → validate → commit` | `lib/locked-blackboard.ts` | Adversary 3.2 |
 | AuthGuardian weighted scoring | `lib/auth-guardian.ts` | Adversary 3.2 |
 | Shell-free command execution (`shell: false` + metacharacter rejection) | `lib/agent-runtime.ts` | Adversary 3.2 |
-| Canonicalized command matching (blocklist/allowlist/approval/risk match the tokenized, quote-stripped form the executor runs — GHSA-9v4f-j8cv-fhxw) | `lib/agent-runtime.ts` | Adversary 3.2 |
+| Canonicalized command matching (blocklist/allowlist/approval/risk match the tokenized, quote-stripped form the executor runs — GHSA-9v4f-j8cv-fhxw), one glob per argument | `lib/agent-runtime.ts`, `lib/command-policy.ts` | Adversary 3.2 |
+| Link-safe file access (real-path containment, no reads through symbolic links, no writes through any link) | `lib/safe-fs.ts` | Adversary 3.2 |
 | Full-target deny/allow pattern matching (no truncation before the security decision — GHSA-743h-jr5x-mpcr) | `lib/claude-hooks.ts` | Adversary 3.2 |
 | Justification hardening | `lib/auth-guardian.ts` | Adversary 3.2, 3.3 |
 | BlackboardValidator schema | `lib/blackboard-validator.ts` | Adversary 3.3 |

@@ -30,9 +30,10 @@
  * @version 1.0.0
  */
 
-import { readFile, writeFile, mkdir, stat } from 'fs/promises';
+import { mkdir, stat } from 'fs/promises';
 import { createHash } from 'crypto';
 import { InputSanitizer } from '../security';
+import { readTextFile, writeFileNoLinks } from './safe-fs';
 
 // ============================================================================
 // TYPES
@@ -168,11 +169,12 @@ export class AgentVCR {
    * Load a cassette from disk.
    *
    * @param name Cassette name: 1-128 characters of `[A-Za-z0-9_.-]`, no `..`.
-   * @throws SecurityError if `name` could address a file outside `cassettePath`.
+   * @throws SecurityError if `name` could address a file outside `cassettePath`;
+   *   `UnsafePathError` if the cassette is a symbolic link.
    */
   async load(name: string): Promise<VCRCassette> {
     const filePath = InputSanitizer.safeChildPath(this.config.cassettePath, name, '.json');
-    const raw = await readFile(filePath, 'utf-8');
+    const raw = readTextFile(filePath);
     this.cassette = JSON.parse(raw) as VCRCassette;
     this.replayIndex = 0;
     return this.cassette;
@@ -197,7 +199,7 @@ export class AgentVCR {
       await mkdir(this.config.cassettePath, { recursive: true });
     }
 
-    await writeFile(filePath, JSON.stringify(this.cassette, null, 2), 'utf-8');
+    writeFileNoLinks(filePath, JSON.stringify(this.cassette, null, 2));
   }
 
   /** Get the current cassette */

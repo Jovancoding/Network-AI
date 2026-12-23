@@ -135,7 +135,7 @@ import { createAsiConfig, ProofGate, CapabilityIssuer, SignedAttestationVerifier
 const config = createAsiConfig({ mode: 'enforce', auditors: ['auditor-1'] });
 const key = { name: 'ops', alg: 'hmac-sha256' as const, key: process.env.CAPABILITY_KEY! };
 const proofGate = new ProofGate({ gatedTools: ['shell_exec', 'file_write'], verifiers: [new SignedAttestationVerifier([key])] }, config);
-const runtime = new AgentRuntime({ policy: { basePath: '.', allowedCommands: ['npm *'] }, asi: { proofGate, config } });
+const runtime = new AgentRuntime({ policy: { basePath: '.', allowedCommands: ['npm test'] }, asi: { proofGate, config } });
 
 // The approval service (outside the agent's process) mints a one-shot capability:
 const issuer = new CapabilityIssuer('ops', { alg: 'hmac-sha256', secret: process.env.CAPABILITY_KEY! });

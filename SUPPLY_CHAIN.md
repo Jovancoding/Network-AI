@@ -137,7 +137,7 @@ instance with an explicit `allowedCommands` allowlist.
 
 | Control | Implementation |
 |---------|---------------|
-| Command allowlist | `SandboxPolicy.allowedCommands` — deny-all by default; operator must explicitly add patterns |
+| Command allowlist | `SandboxPolicy.allowedCommands` — deny-all by default; operator must explicitly add patterns, matched one glob per argument. Patterns that leave an interpreter, shell, package runner, or git open (`node *`) warn, and are refused under `ASI_STRICT_MODE=enforce` |
 | Shell metacharacter rejection | `parseCommandLine()` rejects any command containing `;`, `&`, `\|`, `$`, backtick, or redirection outside of quotes |
 | `shell: false` | `child_process.spawn()` is called with `shell: false` — no shell interpreter is ever invoked |
 | Argument arrays | Commands are tokenized into `[file, ...args]` before `spawn()` — no string concatenation passed to a shell |

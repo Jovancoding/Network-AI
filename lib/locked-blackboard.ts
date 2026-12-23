@@ -36,7 +36,7 @@ import { randomUUID, createHash } from 'crypto';
 import { Logger } from './logger';
 import { LockAcquisitionError } from './errors';
 import type { SecureAuditLogger } from '../security';
-import { asiViolation, getAsiConfig, isAsiActive, trustRank } from './asi/config';
+import { asiViolation, getAsiConfig, isAsiActive, isAsiEnforcing, trustRank } from './asi/config';
 import type { BlackboardValidator, ReceiptSigner } from './asi/receipts';
 import type { AsiStrictConfig, TrustResolver, ValidationReceipt } from './asi/types';
 import type { GuardedCheck, LeaseCheck } from './perpetual/types';
@@ -90,12 +90,14 @@ export interface LockedBlackboardOptions {
    * returns, so an acknowledged commit survives power loss. `'none'` leaves
    * flushing to the OS: faster, but the last commits can be lost on a crash.
    * `NETWORK_AI_MINIMAL=1` or `NETWORK_AI_FSYNC=0` select `'none'`.
+   * Refused under `ASI_STRICT_MODE=enforce`, however it was selected.
    */
   durability?: 'fsync' | 'none';
   /**
    * What to do when the data directory is on a network filesystem (NFS,
    * SMB/CIFS, AFS, Coda), where the exclusive-create lock file is not
-   * reliable across hosts: `'warn'` (default) logs once, `'refuse'` throws.
+   * reliable across hosts: `'warn'` logs once, `'refuse'` throws. Default:
+   * `'warn'`, or `'refuse'` under `ASI_STRICT_MODE=enforce`.
    */
   networkFilesystem?: 'warn' | 'refuse';
   /**
@@ -555,7 +557,7 @@ export class LockedBlackboard {
   private sweepTimer: ReturnType<typeof setInterval> | null = null;
   private disableWal = false;
   private durable = true;
-  private networkFilesystem: 'warn' | 'refuse' = 'warn';
+  private networkFilesystem: 'warn' | 'refuse';
   private walDirSynced = false;
   private asi: (LockedBlackboardAsiOptions & { config: AsiStrictConfig }) | undefined;
   private lease: LeaseCheck | undefined;
@@ -574,6 +576,7 @@ export class LockedBlackboard {
     //   new LockedBlackboard(path, options)
     let env: string | undefined;
     let asi: LockedBlackboardAsiOptions | undefined;
+    let networkFilesystem: 'warn' | 'refuse' | undefined;
     if (auditLoggerOrOptions && typeof auditLoggerOrOptions === 'object' && ('conflictResolution' in auditLoggerOrOptions || 'throttleMs' in auditLoggerOrOptions || 'env' in auditLoggerOrOptions || 'disableWal' in auditLoggerOrOptions || 'asi' in auditLoggerOrOptions || 'lease' in auditLoggerOrOptions || 'guarded' in auditLoggerOrOptions || 'assurance' in auditLoggerOrOptions || 'identity' in auditLoggerOrOptions || 'durability' in auditLoggerOrOptions || 'networkFilesystem' in auditLoggerOrOptions || 'governor' in auditLoggerOrOptions)) {
       const opts = auditLoggerOrOptions as LockedBlackboardOptions;
       this.conflictResolution = opts.conflictResolution ?? 'first-commit-wins';
@@ -581,7 +584,7 @@ export class LockedBlackboard {
       env = opts.env;
       this.disableWal = opts.disableWal ?? false;
       this.durable = (opts.durability ?? 'fsync') === 'fsync';
-      this.networkFilesystem = opts.networkFilesystem ?? 'warn';
+      networkFilesystem = opts.networkFilesystem;
       asi = opts.asi;
       this.lease = opts.lease;
       this.guarded = opts.guarded;
@@ -595,7 +598,7 @@ export class LockedBlackboard {
       env = options?.env;
       this.disableWal = options?.disableWal ?? false;
       this.durable = (options?.durability ?? 'fsync') === 'fsync';
-      this.networkFilesystem = options?.networkFilesystem ?? 'warn';
+      networkFilesystem = options?.networkFilesystem;
       asi = options?.asi;
       this.lease = options?.lease;
       this.guarded = options?.guarded;
@@ -622,6 +625,11 @@ export class LockedBlackboard {
       this.durable = false;
     }
     if (process.env['NETWORK_AI_FSYNC'] === '0') this.durable = false;
+    const enforcing = isAsiEnforcing(this.asi?.config ?? getAsiConfig());
+    if (enforcing && !this.durable) {
+      throw new Error("LockedBlackboard: durability 'none' (also set by NETWORK_AI_MINIMAL=1 or NETWORK_AI_FSYNC=0) is refused under ASI_STRICT_MODE=enforce");
+    }
+    this.networkFilesystem = networkFilesystem ?? (enforcing ? 'refuse' : 'warn');
     if (this.networkFilesystem !== 'warn' && this.networkFilesystem !== 'refuse') {
       throw new TypeError("LockedBlackboard: networkFilesystem must be 'warn' or 'refuse'");
     }

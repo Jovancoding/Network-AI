@@ -7,6 +7,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Security
+- **Command rules are matched per argument** (`SandboxPolicy`). An allow rule must cover the whole command, one glob per argument, and `*` no longer crosses from one argument into the next; a final `*` still stands for the remaining arguments. Blocked and approval-required rules now apply to any command that starts with them, also when the program is written with a path or `.exe`, or has options before the subcommand (`git -C dir push`); a command such as `git --no-pager log push` may therefore ask for approval where it did not. No command is allowed that was refused before.
+- **A stop also wins over a pending approval.** `AgentRuntime` checks the halt switch and the lease again after an approval, before it runs the command or writes the file.
+- **Proofs bind to the exact arguments.** `canonicalCommand` / `shellProofArgs` quote arguments that contain spaces or quotes, so `rm "a b"` and `rm a b` need different proofs.
+- **Files reached through links.** `FileAccessor` and `AgentRuntime` check where a path really leads: a link that leaves the allowed paths, enters a blocked path, or gives a guarded file a second name is refused. A link listed as an allowed path keeps working. The file that was checked is the file that is written, also when an approval takes a while. On Windows, short names, alternate data streams, and trailing dots or spaces no longer reach a blocked or guarded file under another name. A command's working directory may not leave the base directory through a link. `FileJobStore`, `AgentVCR`, and `EnvironmentManager` do not read through a symbolic link and never write through a symbolic or hard link; `EnvironmentManager` refuses a `.backups` directory that links outside its environment. Path checks ignore case on Windows.
+
+### Added
+- Warning `NAI_OPEN_COMMAND_RULE` (once per rule) for allowed commands that leave an interpreter, shell, package runner, or git completely open, such as `node *`, `npm *`, or `git *`. Name the subcommand instead: `npm test`, `npm run *`.
+- Regression test that signatures made with `@noble/post-quantum` 0.7.1 (ML-DSA-65 and SLH-DSA) still verify.
+
+### Changed
+- Under `ASI_STRICT_MODE=enforce`: open-ended rules such as `node *`, and rules with a wildcard in the program name such as `*`, no longer allow a program on their own; a rule ending in an attached `*` (`git diff*`) needs a separate `*` for extra arguments; the common git options that run a program, load configuration, or write a chosen file are refused; hard-linked files are not read; `LockedBlackboard` refuses `durability: 'none'` (also from `NETWORK_AI_MINIMAL=1` or `NETWORK_AI_FSYNC=0`) and defaults to `networkFilesystem: 'refuse'`; the MCP servers do not reflect `localhost` origins. `audit` mode reports the command cases as `would-deny`.
+- `@noble/post-quantum` 0.7.1 → 0.8.0. Keys, signatures, and encrypted messages are compatible in both directions.
+- Dependabot updates of runtime dependencies are no longer merged automatically.
+
 ## [8.0.1] - 2026-12-14
 
 ### Security

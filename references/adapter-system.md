@@ -606,7 +606,7 @@ import { AgentRuntime } from 'network-ai';
 const runtime = new AgentRuntime({
   policy: {
     basePath: '/workspace',
-    allowedCommands: ['npm *', 'node *', 'git status'],
+    allowedCommands: ['npm test', 'npm run *', 'git status'],
     allowedPaths: ['.', 'src'],
     autoApproveReads: true,
   },

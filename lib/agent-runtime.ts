@@ -18,12 +18,16 @@
 import { spawn } from 'child_process';
 import type { ChildProcess } from 'child_process';
 import { createHash } from 'crypto';
-import { readFile, writeFile, readdir, stat, mkdir } from 'fs/promises';
-import { join, normalize, isAbsolute, resolve, dirname, sep } from 'path';
+import { close, readFile } from 'fs';
+import { readdir, stat, mkdir } from 'fs/promises';
+import { join, normalize, isAbsolute, relative, resolve, dirname } from 'path';
+import { promisify } from 'util';
 import { EventEmitter } from 'events';
 import type { ExecutionReceipt } from '../security';
-import { SecureTokenManager } from '../security';
-import { getAsiConfig, isAsiActive, isAsiEnforcing, AsiPolicyError } from './asi/config';
+import { InputSanitizer, SecureTokenManager } from '../security';
+import { asiViolation, getAsiConfig, isAsiActive, isAsiEnforcing, AsiPolicyError } from './asi/config';
+import { allowRuleMatches, canonicalArgv, denyMatcher, gitOptionInjection, isOpenRuleFor, openEndedRule } from './command-policy';
+import { openForRead, realPathOf, writeFileNoLinks } from './safe-fs';
 import type { ProofGate } from './asi/proof-gate';
 import type { HaltCoordinator } from './asi/shutdown';
 import type { AsiStrictConfig, FormalProof } from './asi/types';
@@ -109,9 +113,17 @@ export interface FileResult {
 export interface SandboxPolicyConfig {
   /** Base directory agents are scoped to */
   basePath: string;
-  /** Allowed command patterns (globs). Empty = deny all. */
+  /**
+   * Allowed command patterns (globs). Empty = deny all. A pattern must cover
+   * the whole command, one glob per argument; a final `*` stands for one or
+   * more remaining arguments. Patterns that leave an interpreter, shell,
+   * package runner, or git fully open (`node *`, `npm *`, `git *`) allow
+   * any program to run: they warn once, and are refused under
+   * `ASI_STRICT_MODE=enforce`, as is any pattern with a wildcard in the
+   * program name (`*`). Name the subcommand instead (`npm test`).
+   */
   allowedCommands: string[];
-  /** Blocked command patterns (override allowed). Always enforced. */
+  /** Blocked command patterns (override allowed). Always enforced; a pattern also applies to longer commands that start with it. */
   blockedCommands: string[];
   /** Allowed directory paths for file access (relative to basePath) */
   allowedPaths: string[];
@@ -123,7 +135,7 @@ export interface SandboxPolicyConfig {
   defaultTimeoutMs: number;
   /** Default max output bytes (default: 1MB) */
   defaultMaxOutputBytes: number;
-  /** Commands that always require approval (patterns) */
+  /** Commands that always require approval (patterns, matched like `blockedCommands`) */
   approvalRequired: string[];
   /** Whether read-only file operations auto-approve (default: true) */
   autoApproveReads: boolean;
@@ -354,7 +366,7 @@ const DEFAULT_POLICY: Omit<SandboxPolicyConfig, 'basePath'> = {
  * ```typescript
  * const policy = new SandboxPolicy({
  *   basePath: '/project',
- *   allowedCommands: ['npm *', 'node *', 'git status'],
+ *   allowedCommands: ['npm test', 'npm run *', 'git status'],
  * });
  * policy.isCommandAllowed('npm test'); // true
  * policy.isCommandAllowed('rm -rf /'); // false
@@ -362,10 +374,21 @@ const DEFAULT_POLICY: Omit<SandboxPolicyConfig, 'basePath'> = {
  */
 export class SandboxPolicy {
   private readonly config: SandboxPolicyConfig;
+  private readonly asi: AsiStrictConfig | undefined;
 
-  constructor(config: Partial<SandboxPolicyConfig> & { basePath: string }) {
+  /**
+   * @param asi  ASI strict-mode config (default: the process-wide
+   *   `ASI_STRICT_MODE` config, read on each use).
+   */
+  constructor(config: Partial<SandboxPolicyConfig> & { basePath: string }, asi?: AsiStrictConfig) {
     this.config = { ...DEFAULT_POLICY, ...config };
     this.config.basePath = resolve(this.config.basePath);
+    this.asi = asi;
+    this.config.allowedCommands.forEach(warnOpenEndedRule);
+  }
+
+  private asiConfig(): AsiStrictConfig {
+    return this.asi ?? getAsiConfig();
   }
 
   /** Check if a command matches the policy's allowed list and isn't blocked */
@@ -377,21 +400,28 @@ export class SandboxPolicy {
     // Commands run with `shell: false`, but a scoped allowlist entry such as
     // `git *` must never be escapable into arbitrary execution via `;`, `|`,
     // `&&`, `$(...)`, backticks, redirection, or newlines (GHSA-qw6v-5fcf-5666).
-    const canonical = this.canonicalize(trimmed);
-    if (canonical === null) return false;
+    const argv = this.tokenizeCommand(trimmed);
+    if (argv === null) return false;
 
-    // Blocklist/allowlist matching operates on the CANONICAL (post-tokenize)
-    // form — quotes stripped, whitespace collapsed — which is exactly what
-    // the executor runs. Matching the raw string here let quoting or extra
-    // whitespace evade both the blocklist and the allowlist while the
-    // tokenized executor ran the identical unquoted command (GHSA-9v4f-j8cv-fhxw).
-    if (this.matchesAny(canonical, this.config.blockedCommands)) return false;
+    // Blocklist/allowlist matching operates on the argv the executor runs.
+    // Matching the raw string let quoting or extra whitespace evade both lists
+    // while the tokenized executor ran the identical unquoted command
+    // (GHSA-9v4f-j8cv-fhxw).
+    if (this.config.blockedCommands.some(denyMatcher(argv))) return false;
 
-    // If no allowedCommands, deny all
-    if (this.config.allowedCommands.length === 0) return false;
+    const asi = this.asiConfig();
+    const matching = this.config.allowedCommands.filter((rule) => allowRuleMatches(rule, argv, isAsiEnforcing(asi)));
+    if (matching.length === 0) return false;
+    if (!isAsiActive(asi)) return true;
 
-    // Check allowed
-    return this.matchesAny(canonical, this.config.allowedCommands);
+    // Strict mode: an open-ended rule (`node *`) must not decide on its own, and git options must not run programs.
+    let reason: string | null = null;
+    if (matching.every((rule) => isOpenRuleFor(rule, argv))) reason = 'only an open-ended command pattern allows this program';
+    else {
+      const injected = gitOptionInjection(argv);
+      if (injected) reason = `git option can run a program or leave the repository: ${injected}`;
+    }
+    return reason === null || !asiViolation(asi, { kind: 'runtime', reason, details: { program: argv[0] } });
   }
 
   /**
@@ -413,52 +443,31 @@ export class SandboxPolicy {
   }
 
   /**
-   * Canonicalize a command into the exact representation the executor will
-   * run: quotes stripped, whitespace collapsed to single spaces, using the
-   * same tokenizer {@link tokenizeCommand} uses. Returns `null` when the
-   * command contains unquoted shell metacharacters, unterminated quoting, or
-   * no tokens at all.
-   *
-   * All security-relevant matching (blocklist, allowlist, approval
-   * requirement, risk assessment) MUST operate on this canonical form, never
-   * on the raw string — quotes and irregular whitespace are literal
-   * characters to the glob matcher but semantically invisible to the
-   * tokenizing executor, letting a crafted command evade blocklist/approval
-   * matching while running identically to its unquoted equivalent
-   * (GHSA-9v4f-j8cv-fhxw).
-   */
-  private canonicalize(command: string): string | null {
-    const parsed = parseCommandLine(command.trim());
-    if (parsed.hasUnquotedMetacharacter || parsed.unterminatedQuote || parsed.argv.length === 0) {
-      return null;
-    }
-    return parsed.argv.join(' ');
-  }
-
-  /**
    * The canonical form of `command` (what the executor runs), or `null` if
    * it is unsafe. Proofs and approvals must bind to this, not the raw string.
+   * Arguments with spaces or quotes are quoted, so two commands share a
+   * canonical form only when they run the same argv.
    */
   canonicalCommand(command: string): string | null {
-    return this.canonicalize(command);
+    const argv = this.tokenizeCommand(command);
+    return argv === null ? null : canonicalArgv(argv);
   }
 
   /** Check if a command requires human approval */
   requiresApproval(command: string): boolean {
-    const canonical = this.canonicalize(command);
-    // Fail closed: a command that cannot be safely canonicalized will be
-    // rejected by isCommandAllowed/tokenizeCommand regardless, but this
-    // method must never silently answer "no approval needed" for input it
-    // could not parse.
-    if (canonical === null) return true;
-    return this.matchesAny(canonical, this.config.approvalRequired);
+    const argv = this.tokenizeCommand(command);
+    // Fail closed: a command that cannot be safely tokenized will be
+    // rejected by isCommandAllowed regardless, but this method must never
+    // silently answer "no approval needed" for input it could not parse.
+    if (argv === null) return true;
+    return this.config.approvalRequired.some(denyMatcher(argv));
   }
 
   /** Assess risk level of a command */
   assessRisk(command: string): 'low' | 'medium' | 'high' {
-    const canonical = this.canonicalize(command);
-    if (canonical === null) return 'high'; // fail closed on unparseable input
-    const trimmed = canonical.toLowerCase();
+    const argv = this.tokenizeCommand(command);
+    if (argv === null) return 'high'; // fail closed on unparseable input
+    const trimmed = argv.join(' ').toLowerCase();
     const highRisk = ['rm ', 'del ', 'format', 'drop ', 'delete ', 'truncate ', 'git push', 'git reset', 'docker', 'kubectl'];
     const medRisk = ['git ', 'npm ', 'pip ', 'mv ', 'move ', 'cp ', 'copy ', 'chmod ', 'chown '];
 
@@ -472,33 +481,52 @@ export class SandboxPolicy {
     const normalized = this.resolvePath(filePath);
     if (!normalized) return false;
 
-    // Check blocked paths (sep-anchored prefix — GHSA-jvcm-f35g-w78p)
-    for (const blocked of this.config.blockedPaths) {
-      const blockedAbs = resolve(this.config.basePath, blocked);
-      if (normalized === blockedAbs || normalized.startsWith(blockedAbs + sep)) return false;
-    }
+    // Whole path segments (GHSA-jvcm-f35g-w78p), and case-insensitive on Windows like the file system.
+    const inside = (dir: string): boolean => InputSanitizer.isPathInside(resolve(this.config.basePath, dir), normalized);
+    return !this.config.blockedPaths.some(inside) && this.config.allowedPaths.some(inside);
+  }
 
-    // Check allowed paths (sep-anchored prefix — GHSA-jvcm-f35g-w78p)
-    for (const allowed of this.config.allowedPaths) {
-      const allowedAbs = resolve(this.config.basePath, allowed);
-      if (normalized === allowedAbs || normalized.startsWith(allowedAbs + sep)) return true;
-    }
+  /**
+   * Real working directory for a command, or `null` when `cwd` leads outside
+   * the base directory and every allowed path.
+   */
+  resolveWorkingDirectory(cwd: string): string | null {
+    const lexical = this.resolvePath(cwd);
+    const real = lexical === null ? null : realPathOf(lexical);
+    if (real === null) return null;
+    const roots = [this.config.basePath, ...this.config.allowedPaths.map((p) => resolve(this.config.basePath, p))];
+    return roots.some((r) => { const root = realPathOf(r); return root !== null && InputSanitizer.isPathInside(root, real); }) ? lexical : null;
+  }
 
-    return false;
+  /**
+   * Where an allowed path really leads once links are resolved, or `null`
+   * when that is outside every allowed path or inside a blocked one. An
+   * allowed path that is itself a link the operator set up keeps working.
+   */
+  resolveRealPath(filePath: string): string | null {
+    const lexical = this.resolvePath(filePath);
+    if (lexical === null || !this.isPathAllowed(filePath)) return null;
+    const real = realPathOf(lexical);
+    if (real === null) return null;
+    const inside = (dir: string): boolean => {
+      const root = realPathOf(resolve(this.config.basePath, dir));
+      return root !== null && InputSanitizer.isPathInside(root, real);
+    };
+    // A blocked entry that cannot be resolved still blocks by name (checked above).
+    return !this.config.blockedPaths.some(inside) && this.config.allowedPaths.some(inside) ? real : null;
   }
 
   /** Resolve and validate a path against basePath (returns null if traversal detected) */
   resolvePath(filePath: string): string | null {
+    if (process.platform === 'win32' && hasWindowsAlias(filePath)) return null;
     const normalized = normalize(filePath);
     const absolute = isAbsolute(normalized)
       ? normalized
       : join(this.config.basePath, normalized);
     const resolved = resolve(absolute);
 
-    // Traversal check — sep-anchored so '/foo/bar2' cannot match basePath '/foo/bar'
-    // (GHSA-jvcm-f35g-w78p).
-    if (resolved !== this.config.basePath && !resolved.startsWith(this.config.basePath + sep)) return null;
-    return resolved;
+    // Whole path segments, so '/foo/bar2' cannot match basePath '/foo/bar' (GHSA-jvcm-f35g-w78p).
+    return InputSanitizer.isPathInside(this.config.basePath, resolved) ? resolved : null;
   }
 
   /** Get a copy of the current policy config */
@@ -510,6 +538,7 @@ export class SandboxPolicy {
   allowCommand(pattern: string): void {
     if (!this.config.allowedCommands.includes(pattern)) {
       this.config.allowedCommands.push(pattern);
+      warnOpenEndedRule(pattern);
     }
   }
 
@@ -537,20 +566,31 @@ export class SandboxPolicy {
   get defaultTimeoutMs(): number { return this.config.defaultTimeoutMs; }
   get defaultMaxOutputBytes(): number { return this.config.defaultMaxOutputBytes; }
   get autoApproveReads(): boolean { return this.config.autoApproveReads; }
+  /** Whether `ASI_STRICT_MODE=enforce` rules apply to this policy. */
+  get strict(): boolean { return isAsiEnforcing(this.asiConfig()); }
+}
 
-  /** Simple glob matching: supports * as wildcard */
-  private matchesAny(value: string, patterns: string[]): boolean {
-    return patterns.some(pattern => this.globMatch(pattern, value));
-  }
+/**
+ * Whether a Windows path uses a spelling that names another file than it
+ * seems to: an alternate data stream (`file::$DATA`) or a segment ending in
+ * a dot or space, which Windows drops.
+ */
+function hasWindowsAlias(filePath: string): boolean {
+  const rest = filePath.replace(/^(?:[\\/]{2}\?[\\/])?[A-Za-z]:/, '');
+  return rest.includes(':') || rest.split(/[\\/]/).some((s) => s !== '.' && s !== '..' && /[. ]$/.test(s));
+}
 
-  /** Match a simple glob pattern against a string */
-  private globMatch(pattern: string, value: string): boolean {
-    // Escape regex special chars except *
-    const regexStr = pattern
-      .replace(/[.+^${}()|[\]\\]/g, '\\$&')
-      .replace(/\*/g, '.*');
-    return new RegExp(`^${regexStr}$`, 'i').test(value);
-  }
+const warnedRules = new Set<string>();
+
+/** Warn once per pattern that opens an interpreter, shell, package runner, or git completely. */
+function warnOpenEndedRule(pattern: string): void {
+  const program = openEndedRule(pattern);
+  if (program === null || warnedRules.has(pattern) || warnedRules.size >= 100) return;
+  warnedRules.add(pattern);
+  process.emitWarning(
+    `SandboxPolicy: the allowed command "${pattern}" lets ${program === '*' ? 'any program' : program} run with any arguments, which is the same as allowing every command. Name the subcommand or script instead (for example "npm test"). ASI_STRICT_MODE=enforce refuses it.`,
+    { code: 'NAI_OPEN_COMMAND_RULE' },
+  );
 }
 
 // ============================================================================
@@ -609,6 +649,9 @@ export class ShellExecutor {
     const cwd = opts.cwd
       ? (this.policy.resolvePath(opts.cwd) ?? this.policy.basePath)
       : this.policy.basePath;
+    if (opts.cwd && this.policy.resolveWorkingDirectory(cwd) === null) {
+      throw new RuntimePolicyError(`Working directory not allowed: ${opts.cwd}`);
+    }
 
     const timeoutMs = opts.timeoutMs ?? this.policy.defaultTimeoutMs;
     const maxBytes = opts.maxOutputBytes ?? this.policy.defaultMaxOutputBytes;
@@ -726,6 +769,10 @@ function scrubSecretEnv(env: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
 // FILE ACCESSOR
 // ============================================================================
 
+const LINK_OUT_OF_SCOPE = 'Path leads outside the allowed scope through a link';
+const readFileFd = promisify(readFile);
+const closeFd = promisify(close);
+
 /**
  * Policy-scoped file system accessor. All paths are validated against
  * the sandbox policy before any I/O.
@@ -733,7 +780,7 @@ function scrubSecretEnv(env: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
  * **Error contract:** All public methods (`read`, `write`, `list`) return a
  * `{success: boolean, ...}` result object — they never throw. All access-denied
  * paths (path traversal, out-of-scope under `sourceProtection`, policy-blocked
- * reads/writes, and `SourceProtectionError`) are caught at the method boundary
+ * reads/writes, links that lead out of scope, and `SourceProtectionError`) are caught at the method boundary
  * and converted to `{success: false, error: <message>}`. The `error` field
  * contains a short description without leaking internal path details.
  *
@@ -760,6 +807,7 @@ export class FileAccessor {
 
     const base = cfg.basePath;
     const env = cfg.env ?? '';
+    const real = realPathOf(resolvedPath);
 
     // The only permitted subtree under source protection is data/<env>/ (when env
     // is set) or data/ (legacy). All source code paths are blocked.
@@ -767,7 +815,9 @@ export class FileAccessor {
       ? resolve(base, 'data', env)
       : resolve(base, 'data');
 
-    if (resolvedPath.startsWith(dataEnvDir + sep) || resolvedPath === dataEnvDir) {
+    // By name and by where links lead: a link inside data/ must not reach source code.
+    const realDataDir = realPathOf(dataEnvDir);
+    if (InputSanitizer.isPathInside(dataEnvDir, resolvedPath) && real !== null && realDataDir !== null && InputSanitizer.isPathInside(realDataDir, real)) {
       return; // allowed
     }
 
@@ -795,8 +845,18 @@ export class FileAccessor {
       throw err;
     }
 
+    const real = this.policy.resolveRealPath(filePath);
+    if (!real) return { success: false, path: filePath, error: LINK_OUT_OF_SCOPE, durationMs: Date.now() - start };
+
     try {
-      const content = await readFile(resolved, 'utf-8');
+      // Links are resolved and checked above; the open refuses one planted since.
+      const fd = openForRead(real, { refuseHardLinks: this.policy.strict });
+      let content: string;
+      try {
+        content = await readFileFd(fd, 'utf-8');
+      } finally {
+        await closeFd(fd);
+      }
       return { success: true, path: resolved, content, durationMs: Date.now() - start };
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
@@ -804,8 +864,11 @@ export class FileAccessor {
     }
   }
 
-  /** Write a file within the sandbox scope */
-  async write(filePath: string, content: string, agentId: string): Promise<FileResult> {
+  /**
+   * Write a file within the sandbox scope.
+   * @param opts.expectedTarget  Real path the caller already checked; the write is refused if the name now leads elsewhere.
+   */
+  async write(filePath: string, content: string, agentId: string, opts: { expectedTarget?: string | null } = {}): Promise<FileResult> {
     const start = Date.now();
     const resolved = this.policy.resolvePath(filePath);
 
@@ -825,9 +888,15 @@ export class FileAccessor {
       throw err;
     }
 
+    const real = this.policy.resolveRealPath(filePath);
+    if (!real) return { success: false, path: filePath, error: LINK_OUT_OF_SCOPE, durationMs: Date.now() - start };
+    if (opts.expectedTarget !== undefined && real !== opts.expectedTarget) return { success: false, path: filePath, error: 'Path changed while the write was being approved', durationMs: Date.now() - start };
+
     try {
-      await mkdir(dirname(resolved), { recursive: true });
-      await writeFile(resolved, content, 'utf-8');
+      await mkdir(dirname(real), { recursive: true });
+      // Re-checked after the await: the directories must still lead to the same place.
+      if (this.policy.resolveRealPath(filePath) !== real) return { success: false, path: filePath, error: LINK_OUT_OF_SCOPE, durationMs: Date.now() - start };
+      writeFileNoLinks(real, content);
       return { success: true, path: resolved, durationMs: Date.now() - start };
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
@@ -856,11 +925,14 @@ export class FileAccessor {
       throw err;
     }
 
+    const real = this.policy.resolveRealPath(dirPath);
+    if (!real) return { success: false, path: dirPath, error: LINK_OUT_OF_SCOPE, durationMs: Date.now() - start };
+
     try {
-      const items = await readdir(resolved);
+      const items = await readdir(real);
       const entries: string[] = [];
       for (const item of items) {
-        const itemPath = join(resolved, item);
+        const itemPath = join(real, item);
         const info = await stat(itemPath);
         entries.push(info.isDirectory() ? `${item}/` : item);
       }
@@ -948,7 +1020,7 @@ export class ApprovalGate extends EventEmitter {
  * const runtime = new AgentRuntime({
  *   policy: {
  *     basePath: '/project',
- *     allowedCommands: ['npm *', 'node *', 'git status', 'git diff'],
+ *     allowedCommands: ['npm test', 'npm run *', 'git status', 'git diff'],
  *   },
  *   onApproval: async (req) => {
  *     console.log(`Approve? ${req.type}: ${req.target}`);
@@ -981,7 +1053,7 @@ export class AgentRuntime extends EventEmitter {
     const asiConfig = opts.asi ? (opts.asi.config ?? getAsiConfig()) : undefined;
     const enforcing = asiConfig !== undefined && isAsiEnforcing(asiConfig);
     this.asi = opts.asi && asiConfig ? { ...opts.asi, config: asiConfig } : undefined;
-    this.policy = new SandboxPolicy(enforcing ? { ...opts.policy, sourceProtection: true } : opts.policy);
+    this.policy = new SandboxPolicy(enforcing ? { ...opts.policy, sourceProtection: true } : opts.policy, asiConfig);
     this.shell = new ShellExecutor(this.policy, { scrubEnv: enforcing });
     this.files = new FileAccessor(this.policy);
     this.gate = new ApprovalGate(opts.onApproval, opts.autoApproveAll);
@@ -1035,6 +1107,9 @@ export class AgentRuntime extends EventEmitter {
         this.audit({ action: 'shell_execute', agentId, target: command, result: 'denied', details: { reason: decision.reason } });
         throw new RuntimeApprovalError(`Command denied: ${decision.reason ?? 'no reason given'}`);
       }
+      // An approval can take minutes; a stop issued meanwhile wins.
+      this.asi?.halt?.assertNotHalted();
+      this.lease?.assertActive({ tool: 'shell_exec' });
     }
 
     // Execute
@@ -1093,17 +1168,19 @@ export class AgentRuntime extends EventEmitter {
    */
   async writeFile(filePath: string, content: string, agentId: string, opts: { proof?: FormalProof } = {}): Promise<FileResult> {
     this.asi?.halt?.assertNotHalted();
-    if (this.lease) {
-      try {
-        this.lease.assertActive({ tool: 'file_write', path: filePath });
-      } catch (err) {
-        this.audit({ action: 'file_write', agentId, target: filePath, result: 'blocked', details: { lease: err instanceof Error ? err.message : 'no lease' } });
-        return { success: false, path: filePath, error: err instanceof Error ? err.message : 'No valid lease', durationMs: 0 };
-      }
+    // Resolved once: the checks below, the approval, and the write all concern this one file.
+    const target = realPathOf(resolve(this.policy.basePath, filePath));
+    const linked = this.linkedTarget(filePath, target);
+    const leaseRefusal = this.leaseRefusal(filePath, linked);
+    if (leaseRefusal !== null) {
+      this.audit({ action: 'file_write', agentId, target: filePath, result: 'blocked', details: { lease: leaseRefusal } });
+      return { success: false, path: filePath, error: leaseRefusal, durationMs: 0 };
     }
     const refused = this.governed({ agentId, kind: 'file-write', resource: resolve(this.policy.basePath, filePath) }, 'file_write', filePath);
     if (refused) return { success: false, path: filePath, error: `Action refused: ${refused}`, durationMs: 0 };
-    const guardedReason = this.guarded?.check({ kind: 'path', name: resolve(this.policy.basePath, filePath) }, content) ?? null;
+    let guardedReason = this.guarded?.check({ kind: 'path', name: resolve(this.policy.basePath, filePath) }, content) ?? null;
+    // A link must not give a governance file a second, unguarded name.
+    if (this.guarded && !guardedReason && linked) guardedReason = this.guarded.check({ kind: 'path', name: linked }, content);
     if (guardedReason) {
       this.audit({ action: 'file_write', agentId, target: filePath, result: 'blocked', details: { guarded: guardedReason } });
       return { success: false, path: filePath, error: guardedReason, durationMs: 0 };
@@ -1128,9 +1205,16 @@ export class AgentRuntime extends EventEmitter {
       this.audit({ action: 'file_write', agentId, target: filePath, result: 'denied' });
       return { success: false, path: filePath, error: `Write denied: ${decision.reason ?? 'no reason'}`, durationMs: 0 };
     }
+    // An approval can take minutes; a stop issued meanwhile wins, and the name must still lead to the file that was checked.
+    this.asi?.halt?.assertNotHalted();
+    const lateRefusal = this.leaseRefusal(filePath, linked);
+    if (lateRefusal !== null) {
+      this.audit({ action: 'file_write', agentId, target: filePath, result: 'blocked', details: { lease: lateRefusal } });
+      return { success: false, path: filePath, error: lateRefusal, durationMs: 0 };
+    }
 
     this.emit('file:access', agentId, filePath, 'write');
-    const result = await this.files.write(filePath, content, agentId);
+    const result = await this.files.write(filePath, content, agentId, { expectedTarget: target });
     // Issue outcome-bound receipt on successful write
     if (result.success) {
       const contentHash = createHash('sha256').update(content).digest('hex');
@@ -1160,6 +1244,32 @@ export class AgentRuntime extends EventEmitter {
       result: result.success ? 'success' : 'error', durationMs: result.durationMs,
     });
     return result;
+  }
+
+  /** Why the lease does not cover writing `filePath` (and the file a link leads to), or `null`. */
+  private leaseRefusal(filePath: string, linked: string | null): string | null {
+    if (!this.lease) return null;
+    try {
+      this.lease.assertActive({ tool: 'file_write', path: filePath });
+      if (linked) this.lease.assertActive({ tool: 'file_write', path: linked });
+      return null;
+    } catch (err) {
+      return err instanceof Error ? err.message : 'No valid lease';
+    }
+  }
+
+  /**
+   * The file a write really reaches (`real`), named under the configured base,
+   * when links or another spelling make it differ from the name given;
+   * `null` when they are the same.
+   */
+  private linkedTarget(filePath: string, real: string | null): string | null {
+    const lexical = resolve(this.policy.basePath, filePath);
+    const realBase = realPathOf(this.policy.basePath);
+    if (real === null || realBase === null) return null; // refused later by the file accessor
+    // Express it under the configured base, which may itself be reached through a link.
+    const named = InputSanitizer.isPathInside(realBase, real) ? resolve(this.policy.basePath, relative(realBase, real)) : real;
+    return InputSanitizer.isPathInside(named, lexical) && InputSanitizer.isPathInside(lexical, named) ? null : named;
   }
 
   /** Get the internal audit log */
@@ -1201,7 +1311,7 @@ export class AgentRuntime extends EventEmitter {
     const sandbox = this.sandbox!;
     const argv = this.policy.tokenizeCommand(command);
     if (!argv || argv.length === 0) throw new RuntimePolicyError(`Command rejected — shell metacharacters are not permitted: ${command}`);
-    const workspace = opts.cwd ? this.policy.resolvePath(opts.cwd) : this.policy.basePath;
+    const workspace = opts.cwd ? this.policy.resolveWorkingDirectory(opts.cwd) : this.policy.basePath;
     if (!workspace) throw new RuntimePolicyError(`Working directory not allowed: ${opts.cwd}`);
     const r = await sandbox.runner.run({
       argv,

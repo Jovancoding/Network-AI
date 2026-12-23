@@ -18,7 +18,12 @@ jobs:
         with:
           github-token: ${{ secrets.GITHUB_TOKEN }}
 
-      - name: Enable auto-merge
+      # Runtime dependencies (direct or indirect) ship to users: a person reviews and merges those.
+      - name: Enable auto-merge (development dependencies and GitHub Actions only)
+        if: >-
+          steps.metadata.outputs.package-ecosystem == 'github_actions' ||
+          (steps.metadata.outputs.dependency-type == 'direct:development' &&
+          !contains(steps.metadata.outputs.updated-dependencies-json, 'indirect'))
         run: gh pr merge --auto --squash "$PR_URL"
         env:
           PR_URL: ${{ github.event.pull_request.html_url }}
