@@ -63,7 +63,9 @@ const channel = new AgentChannel({
 key on the card, and refuses to send to an agent without a current prekey.
 It is not the default, because it needs every agent to publish prekeys
 (`rotatePrekey()` / `currentPrekey()`; `SwarmTransport` exchanges them
-automatically). Turn it on once all of your agents do that.
+automatically). Turn it on once all of your agents do that. Since 8.1 it is
+always on under `ASI_STRICT_MODE=enforce`, where channels publish and replace
+their prekeys by themselves.
 
 The static key-exchange key on key cards stays in 8.0. It is the bootstrap
 path before a prekey is known. Retiring it is a question for the external

@@ -88,6 +88,12 @@ export function createAsiConfig(input: AsiStrictConfigInput = {}): AsiStrictConf
 }
 
 let active: AsiStrictConfig | undefined;
+const tightened = new Set<() => void>();
+
+/** Run `listener` after {@link tightenAsiConfig} made the process-wide config stricter. Errors are ignored. */
+export function onAsiTightened(listener: () => void): void {
+  tightened.add(listener);
+}
 
 /**
  * The process-wide config. Read from `ASI_STRICT_MODE` on first call, then
@@ -138,6 +144,9 @@ export function tightenAsiConfig(next: AsiStrictConfigInput): AsiStrictConfig {
     requireReceiptAtOrBelow: receiptTier,
   });
   emitAsiEvent(active, { kind: 'config', outcome: 'allowed', reason: `strict mode tightened to ${mode}`, at: Date.now() });
+  for (const listener of tightened) {
+    try { listener(); } catch { /* a component that cannot adapt refuses on its own; the config still applies */ }
+  }
   return active;
 }
 

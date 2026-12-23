@@ -353,8 +353,13 @@ export class SwarmTransportServer extends EventEmitter {
           try {
             this.channel.directory.publishPrekey(theirs);
           } catch {
-            // An invalid or stale prekey is ignored; the reply falls back to the caller's card key.
+            // An invalid or stale prekey is ignored; the reply falls back to the caller's card key, unless forward secrecy is required.
           }
+        }
+        // Refused before the handler runs: its reply could not be sent, and the caller would run it again.
+        if (this.channel.forwardSecrecyRequired && !this.channel.directory.lookup(caller.from)?.kemKeyId) {
+          this.sendResponse(res, { jsonrpc: '2.0', id: envelope.id, error: { code: -32006, message: 'Agent message refused: caller prekey required' } });
+          return;
         }
       }
 
@@ -474,6 +479,8 @@ export class SwarmTransportClient extends EventEmitter {
   private readonly encrypt: boolean;
   /** Earliest time to ask the server for its prekey again (after a failed or unsupported request) */
   private prekeyRetryAt = 0;
+  /** The request for the server's prekey that is under way, if any */
+  private prekeyFetch: Promise<string | null> | null = null;
   /** Our prekey id the server has replied with, so it no longer needs sending */
   private ownPrekeyAcked: string | null = null;
 
@@ -519,7 +526,16 @@ export class SwarmTransportClient extends EventEmitter {
       const serverId = this.serverId as string;
       const encrypt = this.encrypt || channel.encryptionRequired;
       if (encrypt) {
-        if (!channel.directory.lookup(serverId)?.kemKeyId && Date.now() >= this.prekeyRetryAt) await this.fetchServerPrekey();
+        if (!channel.directory.lookup(serverId)?.kemKeyId && (this.prekeyFetch || Date.now() >= this.prekeyRetryAt)) {
+          // Calls that start together share one request.
+          this.prekeyFetch ??= this.fetchServerPrekey().finally(() => { this.prekeyFetch = null; });
+          const problem = await this.prekeyFetch;
+          // Without a prekey nothing can be sent here, so say why instead of failing later.
+          if (channel.forwardSecrecyRequired && !channel.directory.lookup(serverId)?.kemKeyId) {
+            this.prekeyRetryAt = 0;
+            throw new Error(`no prekey from ${serverId}, and forward secrecy is required: ${problem ?? 'the server offered none'}`);
+          }
+        }
         usedServerPrekey = channel.directory.lookup(serverId)?.kemKeyId !== undefined;
         const mine = channel.currentPrekey();
         if (this.ownPrekeyAcked !== mine.prekey.kemKeyId) meta.prekey = mine;
@@ -535,11 +551,12 @@ export class SwarmTransportClient extends EventEmitter {
     if (this.channel) {
       // Only a response signed by the expected server counts; an unsigned error's text and code are not trusted.
       if (!data.message) {
-        // The server may have restarted and lost the prekey we used; fall back to its card key and refetch.
+        // Whatever went wrong, the server may not hold our prekey: send it again next time.
+        this.ownPrekeyAcked = null;
+        // It may also have restarted and lost the prekey we used: forget that one and ask again.
         if (usedServerPrekey && data.error?.code === -32006) {
           this.channel.directory.dropPrekey(this.serverId as string);
           this.prekeyRetryAt = 0;
-          this.ownPrekeyAcked = null;
         }
         const err = new Error('unsigned response from server');
         (err as unknown as Record<string, unknown>)['code'] = -32006;
@@ -593,14 +610,16 @@ export class SwarmTransportClient extends EventEmitter {
   }
 
   /** Ask the server for its prekey; servers without prekeys (e.g. 7.3) are asked again after a minute. */
-  private async fetchServerPrekey(): Promise<void> {
+  private async fetchServerPrekey(): Promise<string | null> {
     this.prekeyRetryAt = Date.now() + PREKEY_RETRY_MS;
     try {
       const meta: TransportMeta = { correlationId: randomBytes(8).toString('hex'), sourceNode: this.channel?.agentId ?? this.config.nodeId, timestamp: Date.now(), ttlMs: this.config.ttlMs };
       const data = await this.post(randomBytes(8).toString('hex'), PREKEY_METHOD, {}, meta);
       this.learnServerPrekey((data.result as { prekey?: SignedAgentPrekey } | undefined)?.prekey);
-    } catch {
-      // Unreachable or no prekey support: the call goes to the server's card key instead.
+      return null;
+    } catch (err) {
+      // Unreachable or no prekey support: the call goes to the server's card key instead, unless forward secrecy is required.
+      return err instanceof Error ? err.message : 'request failed';
     }
   }
 

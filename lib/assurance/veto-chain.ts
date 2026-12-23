@@ -25,6 +25,7 @@
  * @module AssuranceVetoChain
  */
 
+import { frozenPlainCopy } from '../plain-data';
 import { randomInt } from 'crypto';
 import { canonicalHash } from '../asi/canonical';
 import { algOf, isPostQuantumAlg, parsePublicKeyPem, type PublicKeyLike, type SignatureAlg } from '../pq-crypto';
@@ -175,7 +176,19 @@ export class AssuranceGate {
   }
 
   /** Run every veto check on `change`; sign a receipt only if all allow. */
-  async review(change: AssuranceChange): Promise<AssuranceDecision> {
+  async review(changeInput: AssuranceChange): Promise<AssuranceDecision> {
+    // One frozen copy is checked, hashed, and signed, so the caller's object cannot change in between.
+    let change: AssuranceChange;
+    let changeHash = '';
+    let problem: string | null = null;
+    try {
+      change = frozenPlainCopy(changeInput, 'the change');
+      // Before the checks run: they receive the copy, and buffers in it cannot be frozen.
+      if (change && typeof change === 'object') changeHash = assuranceChangeHash(change);
+    } catch (err) {
+      problem = err instanceof Error ? err.message : 'the change is not plain data';
+      change = Object.freeze({ change_id: changeInput?.change_id, key: changeInput?.key, source_agent: changeInput?.source_agent, value: null }) as AssuranceChange;
+    }
     if (!change || typeof change.change_id !== 'string' || typeof change.key !== 'string' || typeof change.source_agent !== 'string') {
       throw new TypeError('AssuranceGate.review: malformed change');
     }
@@ -186,6 +199,7 @@ export class AssuranceGate {
       this.emit({ action: 'veto', change, reviewer: reviewer ?? 'none', check, reason });
       return { allowed: false, reviewer: reviewer ?? 'none', results };
     };
+    if (problem !== null) return veto('snapshot', problem);
     if (reviewer === null) return veto('separation-of-duties', 'no eligible reviewer other than the proposer');
     for (const c of this.checks) {
       let verdict: VetoVerdict;
@@ -202,7 +216,7 @@ export class AssuranceGate {
       v: 'nai-assurance-v1' as const,
       changeId: change.change_id,
       key: change.key,
-      changeHash: assuranceChangeHash(change),
+      changeHash,
       proposer: change.source_agent,
       reviewer,
       checks: this.checks.map((c) => c.name),
@@ -245,7 +259,14 @@ export class AssuranceVerifier {
   }
 
   /** Reason `receipt` does not authorize committing `change` (validated by `validatedBy`), or `null`. */
-  check(receiptInput: unknown, change: AssuranceChange, validatedBy?: string): string | null {
+  check(receiptInput: unknown, changeInput: AssuranceChange, validatedBy?: string): string | null {
+    let change: AssuranceChange;
+    try {
+      // The same copy rules as review(), so a receipt never matches content the checks could not see.
+      change = frozenPlainCopy(changeInput, 'the change');
+    } catch (err) {
+      return err instanceof Error ? err.message : 'the change is not plain data';
+    }
     // Verify one plain-data snapshot: a caller-supplied object must not be able to answer differently on later reads.
     let r: AssuranceReceipt | undefined;
     try {

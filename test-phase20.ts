@@ -870,6 +870,9 @@ async function testAgentChannel() {
   const enforceAlice = new AgentChannel({ keys: alice, directory: dir, requireEncryption: false, asi: enforce });
   assert(refused(() => enforceBob.open(aliceLegacy.seal('bob', { a: 2 }, { encrypt: false }))) === 'encryption-required' && enforceAlice.seal('bob', { a: 3 }, { encrypt: false }).body.enc === AGENT_MESSAGE_ENCRYPTION && enforceAlice.encryptionRequired,
     'ASI enforce mode overrides requireEncryption: false: it refuses plaintext and ignores encrypt: false');
+  // Strict channels publish prekeys of their own; end them before other channels for the same agents use this directory.
+  enforceBob.close();
+  enforceAlice.close();
 
   testAgentPrekeys(directoryKey, refused);
 

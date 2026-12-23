@@ -35,6 +35,7 @@ import { join, dirname, resolve } from 'path';
 import { randomUUID, createHash } from 'crypto';
 import { Logger } from './logger';
 import { LockAcquisitionError } from './errors';
+import { frozenPlainCopy } from './plain-data';
 import type { SecureAuditLogger } from '../security';
 import { asiViolation, getAsiConfig, isAsiActive, isAsiEnforcing, trustRank } from './asi/config';
 import type { BlackboardValidator, ReceiptSigner } from './asi/receipts';
@@ -181,19 +182,7 @@ export interface AgentAuthenticator {
 
 /** Deep copy, then deep freeze: the value can no longer be changed through any reference. */
 function sealValue<T>(value: T): T {
-  let copy: T;
-  try {
-    copy = structuredClone(value);
-  } catch {
-    throw new TypeError('LockedBlackboard: with assurance on, values must be plain cloneable data');
-  }
-  const freeze = (v: unknown, depth: number): void => {
-    if (v === null || typeof v !== 'object' || Object.isFrozen(v) || depth > 64) return;
-    Object.freeze(v);
-    for (const k of Reflect.ownKeys(v as object)) freeze((v as Record<string | symbol, unknown>)[k], depth + 1);
-  };
-  freeze(copy, 0);
-  return copy;
+  return frozenPlainCopy(value, 'LockedBlackboard: with assurance on, a value');
 }
 
 /** Verifies assurance receipts at commit (structurally `AssuranceVerifier`). */
