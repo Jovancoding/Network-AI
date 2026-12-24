@@ -1,0 +1,7 @@
+{
+  "protocol": "geometric-median",
+  "maxFaulty": 1,
+  "minModelFamilies": 2,
+  "minApprovingFamilies": 2,
+  "familyBalanced": true
+}

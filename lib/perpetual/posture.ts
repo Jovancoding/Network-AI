@@ -400,7 +400,7 @@ export function postureVerdict(report: PostureReport, acceptRisk: readonly strin
 }
 
 /** Human-readable report lines. */
-export function formatPosture(report: PostureReport): string[] {
+export function formatPosture(report: { checks: readonly { id: string; ok: boolean; severity: 'fail' | 'warn'; detail: string }[] }): string[] {
   return report.checks.map((c) => `${c.ok ? 'PASS' : c.severity === 'warn' ? 'WARN' : 'FAIL'}  ${c.id.padEnd(22)} ${c.detail}`);
 }
 

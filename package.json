@@ -146,6 +146,7 @@
     "types/",
     "scripts/",
     "!scripts/__pycache__",
+    "profiles/",
     "socket.json",
     "README.md",
     "QUICKSTART.md",

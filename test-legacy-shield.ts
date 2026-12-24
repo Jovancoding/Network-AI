@@ -11,6 +11,7 @@ import * as fs from 'fs';
 import * as net from 'net';
 import * as os from 'os';
 import * as path from 'path';
+import { spawnSync } from 'child_process';
 import { randomBytes } from 'crypto';
 import {
   bindSql, buildArgv, checkSlots, checkValues, defineSchema, defineTemplate, ExtractedRecord, HttpLegacyClient, LegacyMediator, LegacyShield, needsApproval,
@@ -21,8 +22,10 @@ import { fieldOf } from './lib/legacy-shield/extractor';
 import { LegacyShieldAdapter } from './adapters/legacy-shield-adapter';
 import { AuthorizationVerifier, PlanRegistry, signAuthorization } from './lib/assurance';
 import {
-  encodeLeaseHeader, generateSigningKeyPair, LeaseAuthority, signLease, signPolicy, TRIPWIRE_SOURCE, TripwireSet, VsockRelay, type LeaseClaims, type LeaseTransport, type RenewalPolicy,
+  checkLegacyShieldProfile, encodeLeaseHeader, postQuantumTlsSupported, generateSigningKeyPair, LeaseAuthority, signLease, signPolicy, TRIPWIRE_SOURCE, TripwireSet, VsockRelay, type LeaseClaims, type LeaseTransport, type ProfileInput, type RenewalPolicy,
 } from './lib/perpetual';
+import type { ConsensusPolicy } from './lib/asi/types';
+import { exportPublicKeyPem } from './lib/pq-crypto';
 import { SandboxPolicy, ShellExecutor } from './lib/agent-runtime';
 
 let passed = 0;
@@ -513,6 +516,57 @@ async function testArgv(): Promise<void> {
   }
 }
 
+function testProfile(): void {
+  section('Hardened profile: what is missing or not checked fails');
+  const root = path.join(__dirname, 'profiles');
+  const consensus = JSON.parse(fs.readFileSync(path.join(root, 'legacy-shield.consensus.json'), 'utf8')) as ConsensusPolicy;
+  const env = Object.fromEntries(fs.readFileSync(path.join(root, 'legacy-shield.env.example'), 'utf8').split(/\r?\n/).filter((l) => /^\w+=/.test(l)).map((l) => [l.slice(0, l.indexOf('=')), l.slice(l.indexOf('=') + 1)]));
+  const others = [generateSigningKeyPair(), generateSigningKeyPair()];
+  const good: RenewalPolicy = { ...leasePolicy(), humanCheckpointEveryMs: 4 * 3_600_000, authorityQuorum: { threshold: 2, keyIds: others.map((k) => k.keyId) } };
+  const signed = signPolicy(good, operator);
+  const input: ProfileInput = { role: 'authority', env, consensus, policy: signed, operatorPublicKey: operator.publicKey };
+  const failing = (over: Partial<ProfileInput>) => checkLegacyShieldProfile({ ...input, ...over }).filter((c) => !c.ok).map((c) => c.id.slice(8)).join();
+  assert(failing({}) === '' && checkLegacyShieldProfile(input).length === 8, 'the shipped files and a matching policy pass', failing({}));
+  assert(failing({ env: {}, consensus: undefined, policy: undefined }) === 'strict-mode,policy,checkpoint,tripwire,quorum,consensus', 'settings that were not given fail');
+  const cases: [string, Partial<ProfileInput>, string][] = [
+    ['audit mode', { env: { ASI_STRICT_MODE: 'audit' } }, 'strict-mode'], ['legacy keys allowed', { env: { ...env, NETWORK_AI_PQ_LEGACY: 'allow' } }, 'legacy-keys'],
+    ['no flush to disk', { env: { ...env, NETWORK_AI_FSYNC: '0' } }, 'durability'], ['minimal mode', { env: { ...env, NETWORK_AI_MINIMAL: '1' } }, 'durability'],
+    ['no human checkpoint', { policy: signPolicy({ ...good, humanCheckpointEveryMs: undefined }, operator) }, 'checkpoint'], ['decoys do not stop runs', { policy: signPolicy({ ...good, stopWhen: {} }, operator) }, 'tripwire'],
+    ['one authority', { policy: signPolicy({ ...good, authorityQuorum: undefined }, operator) }, 'quorum'], ['one approving family', { consensus: { ...consensus, minApprovingFamilies: 1 } }, 'consensus'],
+    ['families not balanced', { consensus: { ...consensus, familyBalanced: false } }, 'consensus'], ['a text instead of true', { consensus: { ...consensus, familyBalanced: 'true' as never } }, 'consensus'],
+    ['approval by a minority', { consensus: { ...consensus, agreementThreshold: 0 } }, 'consensus'], ['a threshold that is no number', { consensus: { ...consensus, agreementThreshold: 'x' as never } }, 'consensus'], ['a misspelled setting', { consensus: { ...consensus, agreementTreshold: 0.9 } as never }, 'consensus'],
+    ['a proxy whose threshold is not known', { role: 'proxy' }, 'quorum'], ['an agent whose threshold is not known', { role: 'agent' }, 'quorum'], ['a supervisor that accepts one signature', { role: 'supervisor', authorityThreshold: 1 }, 'quorum'], ['a threshold that is not a number', { role: 'proxy', authorityThreshold: NaN }, 'quorum'], ['fewer signatures than the policy asks for', { role: 'proxy', authorityThreshold: 2, policy: signPolicy({ ...good, authorityQuorum: { threshold: 3, keyIds: [...others.map((k) => k.keyId), operator.keyId] } }, operator) }, 'quorum'],
+    ['a policy changed after signing', { policy: { ...signed, policy: { ...signed.policy, humanCheckpointEveryMs: 7 * 86_400_000 } } }, 'policy,checkpoint,tripwire,quorum'], ['a policy signed by another key', { policy: signPolicy(good, others[0]!) }, 'policy,checkpoint,tripwire,quorum'],
+    ['no operator key', { operatorPublicKey: undefined }, 'policy,checkpoint,tripwire,quorum'], ['something that is not a policy', { policy: 5 as never }, 'policy,checkpoint,tripwire,quorum'],
+  ];
+  for (const [label, over, want] of cases) assert(failing(over) === want, `fails: ${label}`, failing(over));
+
+  assert(failing({ role: 'proxy', authorityThreshold: 2 }) === '' && failing({ role: 'agent', authorityThreshold: 2 }) === '' && failing({ role: 'sentry' }) === '' && failing({ consensus: { ...consensus, agreementThreshold: 0.8, minEvaluators: 5 } }) === '', 'stricter settings pass');
+
+  const file = (name: string, content: string) => { const f = path.join(dir, name); fs.writeFileSync(f, content); return f; };
+  const pub = file('operator.pub', exportPublicKeyPem(operator.publicKey));
+  const policyFile = file('policy.signed.json', JSON.stringify(signed));
+  const doctor = (args: string[], extra: Record<string, string> = {}, role = 'sentry') => {
+    const clean = { ...process.env };
+    for (const k of ['ASI_STRICT_MODE', 'NETWORK_AI_PQ_LEGACY', 'NETWORK_AI_FSYNC', 'NETWORK_AI_MINIMAL']) delete clean[k];
+    return spawnSync(process.execPath, ['-r', 'ts-node/register', path.join(__dirname, 'bin', 'cli.ts'), '--json', 'perpetual', 'doctor', '--role', role, '--agent-user', 'nai-agent', ...args], { env: { ...clean, ...extra }, encoding: 'utf8', timeout: 120_000 });
+  };
+  const idsOf = (r: { stdout: string }) => (JSON.parse(r.stdout) as { checks: { id: string; ok: boolean }[] }).checks.filter((c) => c.id.startsWith('profile-') && !c.ok).map((c) => c.id).join();
+  const all = ['--profile', 'legacy-shield', '--operator-pub', pub, '--policy', policyFile, '--consensus', path.join(root, 'legacy-shield.consensus.json')];
+  const ok = doctor(all, env);
+  const root0 = process.getuid?.() === 0; // a control plane running as root fails, as it should
+  const pass0 = postQuantumTlsSupported() && !root0 ? 0 : 1;
+  assert(idsOf(ok) === '' && ok.stdout.split('"profile-').length === 9 && ok.status === pass0, 'doctor --profile reads the files and the environment, and a deployment that meets it exits with 0', ok.stdout + ok.stderr);
+  const auth = doctor(all, env, 'authority');
+  assert(auth.status === pass0 && /"single-authority",\s*"ok": true/.test(auth.stdout), 'an authority takes its threshold from the signed policy', auth.stdout + auth.stderr);
+  const sup = doctor([...all, '--authority-threshold', '1'], env, 'supervisor');
+  assert(sup.status === 1 && idsOf(sup) === 'profile-quorum', 'a supervisor that accepts one signature fails', sup.stdout);
+  assert(doctor([...all, '--development'], env).status !== 0, 'a development machine cannot meet the profile');
+  const bad = doctor(all);
+  assert(bad.status === 1 && idsOf(bad) === 'profile-strict-mode', 'without the environment it exits with 1', bad.stdout + bad.stderr);
+  assert(doctor(['--profile', 'other']).status !== 0 && doctor(['--policy', policyFile]).status !== 0, 'an unknown profile, or a policy that would not be checked, is an error');
+}
+
 async function main(): Promise<void> {
   process.stdout.write('Legacy Software Shield\n');
   try { fs.linkSync(process.execPath, TOOL); } catch { fs.copyFileSync(process.execPath, TOOL); fs.chmodSync(TOOL, 0o755); }
@@ -523,6 +577,7 @@ process.stdin.on('data',(d)=>s+=d).on('end',out).on('error',out);`);
   assert(templates.every((t) => Object.isFrozen(defineTemplate(t))), 'templates are frozen');
   await testExtraction();
   testTemplates();
+  testProfile();
   await testArgv();
   await testMediator();
   await testApproval();

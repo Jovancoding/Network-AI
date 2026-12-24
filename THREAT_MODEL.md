@@ -379,4 +379,21 @@ Findings in the following categories will be acknowledged but closed as by-desig
 
 ---
 
+## 9. Residual Risks at a Glance
+
+What remains even when every control in this document is on. The sections named have the details.
+
+| Risk | Why it remains | What to do |
+|------|----------------|------------|
+| Calls that bypass the proxy (§3.8, §8) | Adapters use your own client. A client that opens its own connection meets no lease, limit, or receipt. | Run agents without a network (`relay-only`), so that the relay or egress proxy is the only way out. |
+| True result, wrong meaning (§8) | `ClaimVerifier` proves what ran and its exit code, not that the work is right. | Review results that matter; use acceptance tests with their own expected values. |
+| Reviewers with the same blind spot (§3.6) | Evaluators trained on similar data can miss the same thing, also across vendors. | `minApprovingFamilies` ≥ 2, `familyBalanced`, random human review. |
+| Erased keys that still exist in memory (§3.9) | JavaScript cannot guarantee that a secret is overwritten; the runtime may hold copies. | Short prekey lifetimes, no core dumps or swap on agent hosts, restart long-lived processes. |
+| Agents sharing one GPU (§3.7) | MPS and time slicing do not isolate memory and timing between tenants. | A device or MIG instance per agent; posture check `gpu-sharing`. |
+| Valid but false data (§3.10) | A wrong order number that fits the schema passes every check. | Keep the approval for commands that change data. |
+| Zero-days in the kernel, hypervisor, or hardware (§3.7) | Containment limits time and reach; it does not make compromise impossible. | Off-host authorities, short leases, human checkpoints. |
+| Whoever holds the operator key, or k authority hosts (§3.6, §3.7) | They can sign whatever the policy format allows. | Operator key in an HSM or hardware key; authorities under separate administration. |
+
+---
+
 *For active vulnerabilities, see [SECURITY.md](SECURITY.md) and the [Security Advisories](https://github.com/Jovancoding/Network-AI/security/advisories) page.*
