@@ -51,7 +51,8 @@ const cancel = defineTemplate({
 const mediator = new LegacyMediator({
   templates: [lookup, cancel],
   workingDirectory: '/var/lib/legacy',
-  authorityPublicKey, leaseActive: (id, runId) => transport.isActive(id, runId),
+  authorityPublicKeys, authorityThreshold: 2, // as many signatures as the policy requires
+  leaseActive: (id, runId) => transport.isActive(id, runId),
   plans,                                   // PlanRegistry; the plan's agent id is the run id
   credentials: { orders: () => readSecret('orders') },
   approve: (request) => askAPerson(request),
@@ -71,6 +72,26 @@ mediator.startServer(4712);                // loopback
 - Set `stopWhen.tripwire: true` in the policy and report `onTripwire` to the lease authority. A decoy credential then stops every run until an operator resumes.
 
 From a sandbox without a network, use `RelayLegacyClient` and start the host's `VsockRelay` with `legacyMediatorUrl: 'http://127.0.0.1:4712'`. Otherwise use `HttpLegacyClient`. HTTP services keep using `EgressProxy`.
+
+## Hardened profile
+
+`profiles/legacy-shield.env.example` holds the environment for a production deployment, and `profiles/legacy-shield.consensus.json` a consensus policy that needs approvals from two model families. Both are in the npm package (`node_modules/network-ai/profiles/`). Check every host before you start it:
+
+```bash
+network-ai perpetual doctor --profile legacy-shield --role proxy --authority-threshold 2 \
+  --operator-pub operator.pub --policy policy.signed.json --consensus profiles/legacy-shield.consensus.json
+```
+
+Only an authority reads the number of required signatures from the policy. For a proxy, a supervisor, and an agent, give the check the same `--authority-threshold` they use. Check the host of the `LegacyMediator` with `--role proxy` and the mediator's value. For `--role agent`, also pass `--node-flags` ([example](hardened-deployment.md#3-posture-gate)).
+
+It exits with 1 unless all of this holds, in addition to the usual posture checks:
+
+- `ASI_STRICT_MODE=enforce`, and no variable that allows legacy keys or turns off durable commits.
+- The policy is signed by the operator key and has `humanCheckpointEveryMs`, `stopWhen.tripwire: true`, and an `authorityQuorum` of at least 2.
+- The proxy, supervisor, or agent requires at least as many signatures as the policy.
+- The consensus policy has `minApprovingFamilies` of at least 2, `familyBalanced: true`, no `agreementThreshold` below 2/3, and no unknown setting.
+
+The check reads the environment it is started in and the files you name. It cannot see what your code does: whether it loads that consensus file, or which `authorityThreshold` you pass to `LegacyMediator` and `LeaseGuard`. Without that option they accept a lease with one signature.
 
 ## What it does not protect against
 

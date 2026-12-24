@@ -41,6 +41,11 @@ export function parseStrictMode(raw: string | undefined): AsiStrictModeSetting {
   return 'enforce';
 }
 
+/** The mode a given environment selects (for checks of a deployment; the running process uses {@link getAsiConfig}). */
+export function strictModeOf(env: Readonly<Record<string, string | undefined>>): AsiStrictModeSetting {
+  return parseStrictMode(env['ASI_STRICT_MODE']);
+}
+
 function isPlainObject(v: unknown): v is Record<string, unknown> {
   if (v === null || typeof v !== 'object') return false;
   const proto = Object.getPrototypeOf(v) as unknown;

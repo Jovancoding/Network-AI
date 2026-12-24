@@ -138,6 +138,18 @@ cryptographic review ([docs/audit-scope.md](docs/audit-scope.md) §A4).
   user is in the `tss` group (or can reach `/dev/tpmrm0`). Remove it from
   the group, or accept the risk with `--accept-risk agent-user-in-tss`.
 
+## Later 8.x releases
+
+**8.1**
+- **Assurance mode:** the blackboard refuses `Map`, `Set`, buffers, and similar objects, and stores a `Date` as ISO text. Store plain objects and arrays, and bytes as Base64.
+- **Command rules** are matched per argument, and blocked or approval-required rules also apply to other spellings of the same command. Under `ASI_STRICT_MODE=enforce`, replace open rules such as `node *` or `npm *` with the subcommands you need (`npm test`, `npm run *`). Run in `audit` mode first; it reports these as `would-deny`.
+- **`enforce` mode** requires forward secrecy between agents (publish prekeys if you share a directory without `SwarmTransport`) and refuses `durability: 'none'`, also from `NETWORK_AI_MINIMAL=1` or `NETWORK_AI_FSYNC=0`.
+
+**8.2**
+- **`enforce` mode:** `perpetual authority` and `perpetual proxy` need at least two lease authorities, or `--accept-risk single-authority`.
+- **TPM anchors:** a configuration PCR above 15 is refused under `enforce`, because it can be reset without a reboot.
+- `lib/legacy-shield/`, `lib/command-policy.ts`, `lib/safe-fs.ts`, and `lib/plain-data.ts` are guarded: agents need a signed approval to change them.
+
 ## Checklist
 
 - [ ] All senders on ≥ 7.4; no `plaintext-received` events for a week

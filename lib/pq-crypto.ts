@@ -129,6 +129,11 @@ export function legacyEd25519Allowed(): boolean {
   return allowed && !isAsiEnforcing();
 }
 
+/** Whether an environment sets the legacy switch at all (for checks of a deployment). */
+export function legacySwitchSet(env: Readonly<Record<string, string | undefined>>): boolean {
+  return (env['NETWORK_AI_PQ_LEGACY'] ?? '').trim() !== '';
+}
+
 let legacyWarned = false;
 
 /**

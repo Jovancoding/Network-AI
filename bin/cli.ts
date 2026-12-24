@@ -59,6 +59,7 @@ import {
   signPolicy,
   policyHash,
   runPostureChecks,
+  checkLegacyShieldProfile,
   postureVerdict,
   formatPosture,
   POSTURE_CHECK_IDS,
@@ -81,6 +82,7 @@ import {
   signKeyRotation,
   resolveRotatedKey,
 } from '../lib/perpetual';
+import type { ConsensusPolicy } from '../lib/asi/types';
 import type { BudgetPolicy, CapabilityEval, PostureInput, RenewalPolicy, RotationRole, Signer, SignedKeyRotation, SignedPolicy, SigningKey } from '../lib/perpetual';
 import { newIncidentId, signEvidence, snapshotEvidence, verifyEvidence } from '../lib/defence/evidence';
 import { createPrivateKey } from 'crypto';
@@ -929,7 +931,7 @@ function postureGate(label: string, input: PostureInput, acceptRisk: readonly st
   } catch (err) {
     die(`${err instanceof Error ? err.message : String(err)} (known ids: ${POSTURE_CHECK_IDS.join(', ')})`);
   }
-  for (const c of report.checks) if (!c.ok) process.stderr.write(`${label} posture: ${formatPosture({ ok: false, checks: [c] })[0]}\n`);
+  for (const c of report.checks) if (!c.ok) process.stderr.write(`${label} posture: ${formatPosture({ checks: [c] })[0]}\n`);
   for (const c of verdict.accepted) {
     appendJsonl(auditFile, { source: label, at: Date.now(), action: 'accept-risk', check: c.id, detail: c.detail });
   }
@@ -956,17 +958,31 @@ perpetualCmd.command('doctor')
   .option('--development', 'development machine: a resettable PCR is only a warning')
   .option('--operator-signer <kind>', 'how the operator key signs: file or external (--signer-cmd)')
   .option('--bpf-cutoff', 'the BPF network cut-off is used; check that the kernel exposes BTF')
-  .action((opts: { statePcr?: number; development?: boolean; operatorSigner?: string; bpfCutoff?: boolean; role: string; operatorPub?: string; key?: string[]; agentUser?: string; host?: string; allowRemote?: boolean; tlsTerminated?: boolean; runtime?: string; seccompProfile?: string; supervisorHeartbeat?: string; nodeFlags?: string; authorityThreshold?: number }, cmd: Command) => {
+  .option('--profile <name>', 'also check the settings of a hardened profile: legacy-shield (needs --policy, --operator-pub, and --consensus)')
+  .option('--policy <file>', 'operator-signed renewal policy (with --profile)')
+  .option('--consensus <file>', 'consensus policy JSON your code loads (with --profile)')
+  .action((opts: { profile?: string; policy?: string; consensus?: string; statePcr?: number; development?: boolean; operatorSigner?: string; bpfCutoff?: boolean; role: string; operatorPub?: string; key?: string[]; agentUser?: string; host?: string; allowRemote?: boolean; tlsTerminated?: boolean; runtime?: string; seccompProfile?: string; supervisorHeartbeat?: string; nodeFlags?: string; authorityThreshold?: number }, cmd: Command) => {
     const g = cmd.optsWithGlobals<{ json: boolean }>();
     if (!['authority', 'proxy', 'sentry', 'supervisor', 'agent'].includes(opts.role)) die('--role must be authority, proxy, sentry, supervisor, or agent');
     if (opts.operatorSigner !== undefined && opts.operatorSigner !== 'file' && opts.operatorSigner !== 'external') die('--operator-signer must be file or external');
+    if (opts.profile !== undefined && opts.profile !== 'legacy-shield') die('--profile must be legacy-shield');
+    if (opts.profile !== undefined && opts.development) die('--development cannot be used with --profile');
+    if (opts.profile === undefined && (opts.policy !== undefined || opts.consensus !== undefined)) die('--policy and --consensus are only checked with --profile');
     if (opts.statePcr !== undefined && !(Number.isInteger(opts.statePcr) && opts.statePcr >= 0 && opts.statePcr <= 23)) die('--state-pcr must be 0-23');
     try {
       const keyFiles = opts.key ? [...new Set(opts.key.flatMap((k) => [path.resolve(k), ...siblingKeyFiles(k)]))] : undefined;
-      const report = runPostureChecks({
+      const operatorPublicKey = opts.operatorPub ? readPublicKey(opts.operatorPub) : undefined;
+      const signedPolicy = opts.policy ? readJsonFile(opts.policy) as SignedPolicy : undefined;
+      const profile = opts.profile ? checkLegacyShieldProfile({
+        role: opts.role as PostureInput['role'], authorityThreshold: opts.authorityThreshold, policy: signedPolicy, operatorPublicKey, ...(opts.consensus ? { consensus: readJsonFile(opts.consensus) as ConsensusPolicy } : {}),
+      }) : [];
+      // An authority takes its threshold from the policy, once that is verified.
+      const verified = opts.role === 'authority' && profile.some((c) => c.id === 'profile-policy' && c.ok) ? signedPolicy?.policy.authorityQuorum?.threshold : undefined;
+      const posture = runPostureChecks({
+        ...(opts.profile ? { strict: true } : {}),
         role: opts.role as PostureInput['role'],
         privateKeyFiles: keyFiles,
-        operatorPublicKey: opts.operatorPub ? readPublicKey(opts.operatorPub) : undefined,
+        operatorPublicKey,
         agentUser: opts.agentUser,
         secrets: opts.role === 'agent' ? undefined : postureSecrets(),
         bind: opts.host ? { host: opts.host, allowRemote: opts.allowRemote === true, tlsTerminated: opts.tlsTerminated === true } : undefined,
@@ -974,13 +990,14 @@ perpetualCmd.command('doctor')
         ...(opts.seccompProfile ? { seccompProfile: path.resolve(opts.seccompProfile) } : {}),
         ...(opts.supervisorHeartbeat ? { supervisorHeartbeat: { file: path.resolve(opts.supervisorHeartbeat) } } : {}),
         nodeExecArgv: opts.nodeFlags !== undefined ? opts.nodeFlags.split(/\s+/).filter(Boolean) : undefined,
-        authorityThreshold: opts.authorityThreshold,
+        authorityThreshold: opts.authorityThreshold ?? verified,
         tlsRuntime: true,
         development: opts.development === true,
         ...(opts.statePcr !== undefined ? { anchorPcr: { pcr: opts.statePcr } } : {}),
         ...(opts.operatorSigner ? { operatorSigner: opts.operatorSigner as 'file' | 'external' } : {}),
         ...(opts.bpfCutoff ? { bpfCutoff: true as const } : {}),
       });
+      const report = { ok: posture.ok && profile.every((c) => c.ok), checks: [...posture.checks, ...profile] };
       if (g.json) print(report, true);
       else process.stdout.write(`${formatPosture(report).join('\n')}\n${report.ok ? '✓ posture ok' : '✗ posture checks failed'}\n`);
       if (!report.ok) process.exit(1);

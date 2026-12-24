@@ -10,7 +10,7 @@ import * as fs from 'fs';
 import * as os from 'os';
 import * as path from 'path';
 import { createPrivateKey, generateKeyPairSync, randomBytes, sign } from 'crypto';
-import { spawnSync } from 'child_process';
+import { spawn, spawnSync } from 'child_process';
 import {
   HYBRID_ALG,
   HYBRID_SLH_ALG,
@@ -335,6 +335,17 @@ async function testPqTls(): Promise<void> {
     assert(insecure.ok, 'key exchange can be probed without trust when asked explicitly');
     const refused = await checkPostQuantumTls('https://127.0.0.1:1', { timeoutMs: 3000 });
     assert(!refused.ok && refused.pqHybrid === null, 'unreachable endpoint reported as an error');
+    // The command, against the same local servers; not spawnSync, because the servers run in this process.
+    const tlsCheck = (...args: string[]) => new Promise<{ status: number | null; stdout: string }>((resolve) => {
+      const c = spawn(process.execPath, ['-r', 'ts-node/register', path.join(__dirname, 'bin', 'cli.ts'), '--json', 'perpetual', 'tls-check', ...args], { stdio: ['ignore', 'pipe', 'ignore'], timeout: 120_000 });
+      let stdout = '';
+      c.stdout.on('data', (d: Buffer) => { stdout += d.toString(); });
+      c.on('close', (status) => resolve({ status, stdout }));
+    });
+    const good = await tlsCheck(`https://localhost:${pqPort}`, '--ca', certFile);
+    assert(good.status === 0 && good.stdout.includes('"pqHybrid": true'), 'perpetual tls-check exits 0 for a post-quantum endpoint', good.stdout);
+    const mixed = await tlsCheck(`https://localhost:${pqPort}`, `https://localhost:${classicalPort}`, '--ca', certFile);
+    assert(mixed.status === 1 && mixed.stdout.includes('"pqHybrid": false'), 'perpetual tls-check exits 1 when one endpoint is classical only', mixed.stdout);
     await testProxyRequirePqTls(fs.readFileSync(keyFile), fs.readFileSync(certFile), servers);
   } finally {
     servers.forEach((s) => s.close());

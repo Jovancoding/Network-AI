@@ -71,6 +71,8 @@ export type { CosignDecision } from './lease-authority';
 export { TripwireSet, tripwireDetector } from './tripwire';
 export type { DecoyCredentialFormat, DecoyFileKind, TripwireHit, TripwireManifest } from './tripwire';
 export { runPostureChecks, postureVerdict, formatPosture, POSTURE_CHECK_IDS } from './posture';
+export { checkLegacyShieldProfile } from './profile';
+export type { ProfileCheck, ProfileCheckId, ProfileInput } from './profile';
 export type { PostureCheckId, PostureCheck, PostureInput, PostureReport } from './posture';
 export { signCheckpoint, verifyCheckpoint, MAX_CHECKPOINT_VALIDITY_MS } from './checkpoint';
 export type { Checkpoint, CheckpointScope, SignedCheckpoint } from './checkpoint';
