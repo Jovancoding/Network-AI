@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [8.3.0] - 2026-12-24
+
 ### Added
 - **Governance for large groups of agents** (opt-in, `lib/governance/`, [docs/governance.md](docs/governance.md)).
   - `EscalationLedger`: monitors report to an append-only, hash-chained ledger in a process of the operator. Agents can add evidence and raise the severity, and nobody can lower, change, or delete an entry. Repeats are grouped, critical ones are sent at once, the rest in a daily digest. Mutes need an operator signature, end after at most 7 days (24 hours for critical), and hide nothing from the record. `EscalationClient` keeps reports locally while the ledger cannot be reached. CLI: `network-ai escalations serve | verify | sign-mute | sign-revoke | mute | list`.

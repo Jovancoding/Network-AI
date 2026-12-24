@@ -7,14 +7,14 @@
     "url": "https://github.com/Jovancoding/Network-AI",
     "source": "github"
   },
-  "version": "8.2.0",
+  "version": "8.3.0",
   "websiteUrl": "https://network-ai.org",
   "packages": [
     {
       "registryType": "npm",
       "registryBaseUrl": "https://registry.npmjs.org",
       "identifier": "network-ai",
-      "version": "8.2.0",
+      "version": "8.3.0",
       "runtimeHint": "npx",
       "transport": {
         "type": "stdio"
@@ -32,7 +32,7 @@
         },
         {
           "type": "positional",
-          "value": "network-ai@8.2.0",
+          "value": "network-ai@8.3.0",
           "description": "Package name"
         },
         {
