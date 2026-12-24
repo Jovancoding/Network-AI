@@ -14,7 +14,7 @@ npm run typecheck              # Type-check (zero errors expected)
 npm run test:all              # Run all 6,014 tests across 56 suites
 npm test                      # Core orchestrator tests only
 npm run test:security         # Security module tests
-npm run test:adapters         # All 32 adapter tests
+npm run test:adapters         # All 33 adapter tests
 npm run test:priority         # Priority & preemption tests
 npm run test:cli              # CLI layer tests
 ```
@@ -51,8 +51,9 @@ All tests must pass before any commit. No test should be skipped or marked `.onl
 - `lib/pq-crypto.ts` — post-quantum signatures: hybrid Ed25519 + ML-DSA-65 (FIPS 204) or SLH-DSA (FIPS 205) keys, sign/verify (both halves must verify), strict PEM, split HSM signing, key rotation, PQ TLS check; legacy Ed25519 refused unless `NETWORK_AI_PQ_LEGACY=allow` (warned once, audited, never under `ASI_STRICT_MODE=enforce`)
 - `lib/assurance/` — Adversarial assurance (opt-in): AssuranceGate veto chain at blackboard commit (sentry, quality validator, consensus, random reviewer), signed post-quantum receipts, separation of duties; `LockedBlackboard({ assurance })` refuses commits without a receipt and direct writes
 - `lib/perpetual/` — Perpetual Runtime (opt-in): LeaseAuthority + LeaseGuard (operator-signed leases, dead-man switch), EgressProxy (credentials, financial limits), GuardedPaths, ContainerSandboxRunner, Sentry swarm (authenticated identities, quorum), ImprovementPipeline, StateSnapshotter/SelfHealer, BudgetBalancer; CLI `network-ai perpetual`. Invariants I1–I3: external stop works without agent cooperation; agents never modify their limits; spend stays inside signed ceilings
+- `lib/legacy-shield/` — Legacy Software Shield (opt-in): QuarantinedExtractor (typed values from untrusted text), command/SQL templates, LegacyMediator (credentials outside the sandbox, approval by default), LegacyShield flow; docs/legacy-shield.md
 - `lib/defence/` — Active defence (opt-in): BlastRadiusGovernor at every choke point (egress, AgentRuntime, LockedBlackboard, AgentChannel, AdapterRegistry), CapabilityStore handles, QuarantineManager, ToolPinStore + McpServerAllowList, DetectionEngine, SiemSink, incident evidence (`network-ai incident`), OffHostReplicator. Attack suite: `test-adversarial.ts`; OWASP evidence: `npm run owasp:evidence`
-- `adapters/` — 32 framework adapters (LangChain, AutoGen, CrewAI, MCP, Codex, Gemini, OpenAI Responses, Claude Agent SDK, MiniMax, NemoClaw, APS, Hermes, Orchestrator, etc.)
+- `adapters/` — 33 framework adapters (LangChain, AutoGen, CrewAI, MCP, Codex, Gemini, OpenAI Responses, Claude Agent SDK, MiniMax, NemoClaw, APS, Hermes, Orchestrator, etc.)
 - `bin/cli.ts` — CLI entry point (`npx -y network-ai@8.1.0`)
 - `bin/mcp-server.ts` — MCP server (SSE + stdio transport)
 - `bin/console.ts` — Interactive console with pipe mode (`npx -y -p network-ai@8.1.0 network-ai-console`)

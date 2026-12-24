@@ -169,6 +169,23 @@ or hijack another agent's goal.
 
 ---
 
+### 3.10 Hostile Documents and Legacy Systems (Legacy Software Shield, v8.2.0+)
+
+**Who**: Whoever can put text in front of an agent that operates old software: a letter, a ticket, a database row, or the output of a legacy program.
+
+**What they want**: To make the agent run another command or statement, reach a credential, or act on another record.
+
+**Mitigations** (`lib/legacy-shield/`, opt-in):
+- A model without tools reads the text, and only values that fit a strict schema leave it. The planner sees neither the text nor the content of free-text fields.
+- Commands and SQL are fixed by the operator. A value fills one argument or one bound parameter and cannot add an option, a program, or a statement.
+- Credentials exist only in the mediator, outside the sandbox. They are removed from output, and errors are not passed on.
+- Every request needs a signed lease, an approved plan, and valid values. Whatever is not declared read-only needs a person's approval, and the lease is checked again after it.
+- A decoy credential in any request gets a generic refusal, blocks the run, and can stop every run through the lease authority.
+
+**Residual risk**: a false value that fits the schema; a compromised legacy system; an over-broad template; a driver that builds SQL from values; a credential printed in a form the scrubber does not know.
+
+---
+
 ## 4. Trust Boundaries
 
 ```

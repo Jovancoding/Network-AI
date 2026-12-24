@@ -8,7 +8,7 @@ Network-AI is a TypeScript/Node.js multi-agent orchestrator — shared state, gu
 
 - **Blackboard pattern**: All coordination via `LockedBlackboard` — `propose()` → `validate()` → `commit()` with filesystem mutex. Never write to shared state directly.
 - **Permission gating**: `AuthGuardian` uses weighted scoring (justification 40%, trust 30%, risk 30%). Require permission before sensitive resource access.
-- **Adapter system**: All 32 adapters extend `BaseAdapter`. Each is dependency-free (BYOC — bring your own client). No cross-adapter imports.
+- **Adapter system**: All 33 adapters extend `BaseAdapter`. Each is dependency-free (BYOC — bring your own client). No cross-adapter imports.
 - **Audit trail**: Every write, permission grant, and state transition is logged to `data/audit_log.jsonl` via `SecureAuditLogger`.
 
 ## Code Conventions
@@ -52,7 +52,7 @@ Network-AI is a TypeScript/Node.js multi-agent orchestrator — shared state, gu
 - `lib/assurance/` — Adversarial assurance (opt-in): AssuranceGate veto chain at blackboard commit (sentry, quality validator, consensus, random reviewer), signed post-quantum receipts, separation of duties; `LockedBlackboard({ assurance })` refuses commits without a receipt and direct writes
 - `lib/perpetual/` — Perpetual Runtime (opt-in): LeaseAuthority + LeaseGuard (operator-signed leases, dead-man switch), EgressProxy, GuardedPaths, ContainerSandboxRunner, Sentry swarm (quorum), ImprovementPipeline, StateSnapshotter/SelfHealer, BudgetBalancer; CLI `network-ai perpetual`. Invariants: external stop works without agent cooperation; agents never modify their limits; spend stays inside signed ceilings
 - `lib/defence/` — Active defence (opt-in): BlastRadiusGovernor at every choke point, CapabilityStore, QuarantineManager, ToolPinStore + McpServerAllowList, DetectionEngine, SiemSink, incident evidence, OffHostReplicator; attack suite `test-adversarial.ts`
-- `adapters/` — 32 framework adapters (LangChain, AutoGen, CrewAI, MCP, Codex, Gemini, OpenAI Responses, Claude Agent SDK, MiniMax, NemoClaw, APS, Hermes, Orchestrator, etc.)
+- `adapters/` — 33 framework adapters (LangChain, AutoGen, CrewAI, MCP, Codex, Gemini, OpenAI Responses, Claude Agent SDK, MiniMax, NemoClaw, APS, Hermes, Orchestrator, etc.)
 
 ## Build & Test
 
@@ -60,7 +60,7 @@ Network-AI is a TypeScript/Node.js multi-agent orchestrator — shared state, gu
 npm run typecheck              # Type-check (zero errors expected)
 npm run test:all              # All 6,014 tests across 56 suites
 npm test                      # Core orchestrator tests
-npm run test:adapters         # All 32 adapters
+npm run test:adapters         # All 33 adapters
 ```
 
 All tests must pass before any commit. No test should be skipped or marked `.only`.

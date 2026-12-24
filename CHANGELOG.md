@@ -7,6 +7,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+- **Legacy Software Shield** (opt-in, `lib/legacy-shield/`, [docs/legacy-shield.md](docs/legacy-shield.md)): agents use old command-line programs, databases, and services without writing commands or SQL and without holding credentials. `QuarantinedExtractor` turns an untrusted document into typed values. The planner sees only those values and names an operator-written template. `LegacyMediator`, outside the sandbox, checks the lease, plan, limits, and values, asks a person before anything that changes data, and removes credentials from the output, which goes through an extractor again.
+- `LegacyShieldAdapter` (33 adapters), `HttpLegacyClient`, and `RelayLegacyClient`; `VsockRelay` option `legacyMediatorUrl`.
+- `ShellExecutor.executeArgv()` and `SandboxPolicy.isArgvAllowed()` for argument lists, `ShellExecutor` options `baseEnv` and `stdin`, and `decodeLeaseHeader()`.
+
+### Fixed
+- `ShellExecutor` really kills a program that ignores SIGTERM after a timeout, and no longer waits for a background process that keeps its output open. Characters split between two chunks of output are read correctly. New option `signal` ends a program at once.
+
+### Changed
+- `lib/legacy-shield/`, `lib/command-policy.ts`, `lib/safe-fs.ts`, and `lib/plain-data.ts` are guarded paths by default.
+
 ## [8.1.0] - 2026-12-23
 
 ### Security

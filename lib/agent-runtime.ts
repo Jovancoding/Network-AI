@@ -21,6 +21,7 @@ import { createHash } from 'crypto';
 import { close, readFile } from 'fs';
 import { readdir, stat, mkdir } from 'fs/promises';
 import { join, normalize, isAbsolute, relative, resolve, dirname } from 'path';
+import { StringDecoder } from 'string_decoder';
 import { promisify } from 'util';
 import { EventEmitter } from 'events';
 import type { ExecutionReceipt } from '../security';
@@ -95,7 +96,12 @@ export interface ShellOptions {
   agentId?: string;
   /** ASI strict mode: proof for a gated `shell_exec` call (see `AgentRuntime.shellProofArgs`) */
   proof?: FormalProof;
+  /** Kills the program at once when aborted */
+  signal?: AbortSignal;
 }
+
+/** Options for {@link ShellExecutor.executeArgv}. */
+type ArgvOptions = ShellOptions & { stdin?: string; discardStderr?: boolean; ownGroup?: boolean };
 
 /** File operation result */
 export interface FileResult {
@@ -401,7 +407,12 @@ export class SandboxPolicy {
     // `git *` must never be escapable into arbitrary execution via `;`, `|`,
     // `&&`, `$(...)`, backticks, redirection, or newlines (GHSA-qw6v-5fcf-5666).
     const argv = this.tokenizeCommand(trimmed);
-    if (argv === null) return false;
+    return argv !== null && this.isArgvAllowed(argv);
+  }
+
+  /** Like {@link isCommandAllowed}, for a command that is already an argument list. */
+  isArgvAllowed(argv: readonly string[]): boolean {
+    if (!Array.isArray(argv) || argv.length === 0 || argv[0] === '' || !argv.every((a) => typeof a === 'string' && !a.includes('\0'))) return false;
 
     // Blocklist/allowlist matching operates on the argv the executor runs.
     // Matching the raw string let quoting or extra whitespace evade both lists
@@ -611,23 +622,27 @@ function warnOpenEndedRule(pattern: string): void {
 export class ShellExecutor {
   private readonly policy: SandboxPolicy;
   private activeProcesses = 0;
-  private readonly children = new Set<ChildProcess>();
+  /** Running programs → how to signal them */
+  private readonly children = new Map<ChildProcess, (signal: NodeJS.Signals) => boolean>();
   private readonly scrubEnv: boolean;
+  private readonly baseEnv: NodeJS.ProcessEnv | undefined;
 
   /**
    * @param policy  Sandbox policy.
    * @param opts.scrubEnv  Withhold secret-like environment variables from child processes.
+   * @param opts.baseEnv  Environment child processes start from (default: this process's environment).
    */
-  constructor(policy: SandboxPolicy, opts: { scrubEnv?: boolean } = {}) {
+  constructor(policy: SandboxPolicy, opts: { scrubEnv?: boolean; baseEnv?: NodeJS.ProcessEnv } = {}) {
     this.policy = policy;
+    this.baseEnv = opts.baseEnv;
     this.scrubEnv = opts.scrubEnv ?? false;
   }
 
   /** Terminate every running child process. Returns how many were signalled. */
   killAll(): number {
     let n = 0;
-    for (const child of this.children) {
-      if (child.kill('SIGKILL')) n++;
+    for (const kill of this.children.values()) {
+      if (kill('SIGKILL')) n++;
     }
     return n;
   }
@@ -638,7 +653,30 @@ export class ShellExecutor {
     if (!this.policy.isCommandAllowed(command)) {
       throw new RuntimePolicyError(`Command blocked by policy: ${command}`);
     }
+    // The single source of truth for what runs: no string is ever handed to a
+    // shell, so metacharacters cannot be interpreted (GHSA-qw6v-5fcf-5666).
+    const argv = this.policy.tokenizeCommand(command);
+    if (!argv) throw new RuntimePolicyError(`Command rejected — shell metacharacters are not permitted: ${command}`);
+    return this.launch(argv, opts);
+  }
 
+  /**
+   * Execute an argument list as it is, under the same policy. Nothing is
+   * parsed, so an argument may contain any character except NUL.
+   *
+   * @param opts.stdin  Text written to the program's standard input.
+   * @param opts.discardStderr  Do not read standard error (it then does not count towards the output limit).
+   * @param opts.ownGroup  Start the program in its own process group, so that ending it also ends the programs it started (not on Windows).
+   */
+  async executeArgv(argv: readonly string[], opts: ArgvOptions = {}): Promise<ShellResult> {
+    const copy = Array.isArray(argv) ? [...argv] : [];
+    // The arguments are not repeated in the error: they may hold data that does not belong in a log.
+    if (!this.policy.isArgvAllowed(copy)) throw new RuntimePolicyError('Command blocked by policy');
+    return this.launch(copy, opts);
+  }
+
+  private async launch(argv: string[], opts: ArgvOptions): Promise<ShellResult> {
+    if (opts.signal?.aborted) throw new RuntimeExecutionError('Aborted before the program was started');
     // Concurrency check
     if (this.activeProcesses >= this.policy.maxConcurrentProcesses) {
       throw new RuntimePolicyError(
@@ -659,7 +697,7 @@ export class ShellExecutor {
     this.activeProcesses++;
 
     try {
-      return await this.spawnCommand(command, cwd, timeoutMs, maxBytes, opts.env);
+      return await this.spawnCommand(argv, cwd, timeoutMs, maxBytes, opts.env, opts);
     } finally {
       this.activeProcesses--;
     }
@@ -669,36 +707,42 @@ export class ShellExecutor {
   get running(): number { return this.activeProcesses; }
 
   private spawnCommand(
-    command: string,
+    argv: string[],
     cwd: string,
     timeoutMs: number,
     maxBytes: number,
     env?: Record<string, string>,
+    io: ArgvOptions = {},
   ): Promise<ShellResult> {
+    const { stdin, signal } = io;
+    const group = io.ownGroup === true && process.platform !== 'win32';
     return new Promise((resolvePromise, reject) => {
-      // Execute with `shell: false` using a parsed argv. The command was already
-      // validated by `isCommandAllowed`, but we re-tokenize here as the single
-      // source of truth for what actually runs — no string is ever handed to a
-      // shell, so metacharacters cannot be interpreted (GHSA-qw6v-5fcf-5666).
-      const argv = this.policy.tokenizeCommand(command);
-      if (!argv || argv.length === 0) {
-        reject(new RuntimePolicyError(
-          `Command rejected — shell metacharacters are not permitted: ${command}`,
-        ));
-        return;
-      }
       const file = argv[0]!;
       const args = argv.slice(1);
 
-      const baseEnv = this.scrubEnv ? scrubSecretEnv(process.env) : process.env;
+      const inherited = this.baseEnv ?? process.env;
+      const baseEnv = this.scrubEnv ? scrubSecretEnv(inherited) : inherited;
       const child = spawn(file, args, {
         cwd,
         env: env ? { ...baseEnv, ...env } : baseEnv,
-        stdio: ['ignore', 'pipe', 'pipe'],
+        stdio: [stdin === undefined ? 'ignore' : 'pipe', 'pipe', io.discardStderr ? 'ignore' : 'pipe'],
         windowsHide: true,
         shell: false,
+        detached: group,
       });
-      this.children.add(child);
+      const kill = (sig: NodeJS.Signals): boolean => {
+        if (!group || child.pid === undefined) return child.kill(sig);
+        try {
+          return process.kill(-child.pid, sig);
+        } catch {
+          return false; // nothing is left of the group
+        }
+      };
+      this.children.set(child, kill);
+      if (stdin !== undefined && child.stdin) {
+        child.stdin.on('error', () => undefined); // the program may exit without reading it
+        child.stdin.end(stdin);
+      }
 
       let stdout = '';
       let stderr = '';
@@ -706,32 +750,67 @@ export class ShellExecutor {
       let timedOut = false;
       let truncated = false;
 
+      let settled = false;
+      let exited = false;
+      let ending = false;
+      const timers: ReturnType<typeof setTimeout>[] = [];
+      // A character can be split between two chunks.
+      const outText = new StringDecoder('utf8');
+      const errText = new StringDecoder('utf8');
+
+      /** End the program: SIGTERM, SIGKILL after `graceMs`, and then stop waiting for whoever still holds its output open. */
+      const end = (graceMs: number): void => {
+        ending = true;
+        const force = (): void => {
+          if (group || !exited) kill('SIGKILL');
+          timers.push(setTimeout(() => {
+            child.stdout?.destroy();
+            child.stderr?.destroy();
+            finish(child.exitCode);
+          }, 1000));
+        };
+        // Without a grace period the signal is sent before this returns, so that the caller may exit.
+        if (graceMs <= 0) return force();
+        kill('SIGTERM');
+        timers.push(setTimeout(force, graceMs));
+      };
+
       const timer = setTimeout(() => {
         timedOut = true;
-        child.kill('SIGTERM');
-        setTimeout(() => { if (!child.killed) child.kill('SIGKILL'); }, 2000);
+        end(2000);
       }, timeoutMs);
+      const onAbort = (): void => end(0);
+      signal?.addEventListener('abort', onAbort, { once: true });
 
       child.stdout?.on('data', (chunk: Buffer) => {
         totalBytes += chunk.length;
         if (totalBytes <= maxBytes) {
-          stdout += chunk.toString();
+          stdout += outText.write(chunk);
         } else if (!truncated) {
           truncated = true;
-          stdout += '\n[OUTPUT TRUNCATED — exceeded limit]';
-          child.kill('SIGTERM');
+          stdout += OUTPUT_TRUNCATED;
+          end(2000);
         }
       });
 
       child.stderr?.on('data', (chunk: Buffer) => {
         totalBytes += chunk.length;
         if (totalBytes <= maxBytes) {
-          stderr += chunk.toString();
+          stderr += errText.write(chunk);
         }
       });
 
-      child.on('close', (code) => {
+      child.on('exit', () => { exited = true; });
+      child.on('close', (code) => finish(code));
+
+      const finish = (code: number | null): void => {
+        if (settled) return;
+        settled = true;
+        // The program is gone, but one that it started may have ignored SIGTERM.
+        if (group && ending) kill('SIGKILL');
         clearTimeout(timer);
+        timers.forEach(clearTimeout);
+        signal?.removeEventListener('abort', onAbort);
         this.children.delete(child);
         resolvePromise({
           exitCode: code ?? (timedOut ? 124 : 1),
@@ -741,10 +820,13 @@ export class ShellExecutor {
           timedOut,
           truncated,
         });
-      });
+      };
 
       child.on('error', (err) => {
+        settled = true;
         clearTimeout(timer);
+        timers.forEach(clearTimeout);
+        signal?.removeEventListener('abort', onAbort);
         this.children.delete(child);
         reject(new RuntimeExecutionError(`Failed to spawn: ${err.message}`));
       });
@@ -753,6 +835,9 @@ export class ShellExecutor {
     });
   }
 }
+
+/** Appended to output that was cut at the limit. */
+export const OUTPUT_TRUNCATED = '\n[OUTPUT TRUNCATED — exceeded limit]';
 
 const SECRET_ENV = /(?:^ASI_)|(?:SECRET|TOKEN|PASSW(?:OR)?D|API_?KEY|PRIVATE_?KEY|CREDENTIAL)|(?:_AUTH$)/i;
 

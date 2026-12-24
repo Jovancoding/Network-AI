@@ -15,6 +15,7 @@
  * @module VsockRelay
  */
 
+import { decodeLeaseHeader } from './egress-proxy';
 import * as net from 'net';
 import { randomBytes } from 'crypto';
 import type { LeaseTransport } from './lease-guard';
@@ -75,7 +76,9 @@ export type RelayRequest =
   | { t: 'lease-challenge'; id: string; runId: string }
   | { t: 'lease-renew'; id: string; heartbeat: Heartbeat }
   | { t: 'lease-status'; id: string; leaseId: string }
-  | { t: 'egress'; id: string; route: string; method: 'GET' | 'POST'; path: string; lease: string; body?: string; contentType?: string };
+  | { t: 'egress'; id: string; route: string; method: 'GET' | 'POST'; path: string; lease: string; body?: string; contentType?: string }
+  | { t: 'legacy'; id: string; lease: string; template: string; values: Record<string, string | number | boolean> }
+  | { t: 'legacy'; id: string; lease: string; ticket: string };
 
 /** Relay responses. */
 export type RelayResponse =
@@ -95,6 +98,8 @@ export interface VsockRelayOptions {
   leases: LeaseTransport;
   /** Egress proxy base URL (e.g. `http://127.0.0.1:4711`); omit to refuse egress */
   egressProxyUrl?: string;
+  /** `LegacyMediator` base URL on loopback (e.g. `http://127.0.0.1:4712`); omit to refuse legacy requests */
+  legacyMediatorUrl?: string;
   /** Run ids this relay serves (one VM ⇒ usually one run). Requests for other runs are refused. */
   runIds: readonly string[];
   /** Max frame size in bytes (4 KiB – 256 KiB, default 256 KiB — room for a hybrid lease from a 16-authority quorum) */
@@ -113,6 +118,10 @@ const ID = /^[A-Za-z0-9_-]{1,64}$/;
 const RUN_ID = /^[A-Za-z0-9_.:-]{1,128}$/;
 const LEASE_ID = /^[A-Za-z0-9_.:-]{1,128}$/;
 const ROUTE = /^[A-Za-z0-9_.:-]{1,128}$/;
+const TEMPLATE = /^[a-z][a-z0-9-]{0,63}$/;
+const TICKET = /^[0-9a-f]{32}$/;
+const SLOT = /^[A-Za-z][A-Za-z0-9_]{0,63}$/;
+const LOOPBACK_URL = /^http:\/\/(127\.0\.0\.1|\[::1\]|localhost)(:\d+)?\/?$/;
 const PATH = /^\/[A-Za-z0-9_.~!$&'()*+,;=:@%/?-]{0,2047}$/;
 
 function exactKeys(o: Record<string, unknown>, required: readonly string[], optional: readonly string[] = []): boolean {
@@ -167,6 +176,17 @@ export function parseRelayRequest(msg: unknown): RelayRequest | string {
       if (m['body'] !== undefined && (typeof m['body'] !== 'string' || !/^[A-Za-z0-9+/=]*$/.test(m['body']))) return 'invalid body';
       if (m['contentType'] !== undefined && (typeof m['contentType'] !== 'string' || !/^[A-Za-z0-9!#$&^_.+-]{1,64}\/[A-Za-z0-9!#$&^_.+-]{1,64}(;[ A-Za-z0-9=._-]{0,64})?$/.test(m['contentType']))) return 'invalid contentType';
       return m as RelayRequest;
+    case 'legacy': {
+      if (typeof m['lease'] !== 'string' || m['lease'].length === 0 || m['lease'].length > MAX_FRAME_BYTES || !/^[A-Za-z0-9_-]+$/.test(m['lease'])) return 'invalid lease';
+      if (exactKeys(m, ['t', 'id', 'lease', 'ticket'])) return typeof m['ticket'] === 'string' && TICKET.test(m['ticket']) ? (m as RelayRequest) : 'invalid ticket';
+      if (!exactKeys(m, ['t', 'id', 'lease', 'template', 'values'])) return 'unexpected fields';
+      if (typeof m['template'] !== 'string' || !TEMPLATE.test(m['template'])) return 'invalid template';
+      const values = m['values'];
+      if (!values || typeof values !== 'object' || Array.isArray(values)) return 'invalid values';
+      const entries = Object.entries(values as Record<string, unknown>);
+      if (entries.length > 64 || entries.some(([k, v]) => !SLOT.test(k) || !(typeof v === 'boolean' || (typeof v === 'number' && Number.isFinite(v)) || (typeof v === 'string' && v.length <= 16_384)))) return 'invalid values';
+      return m as RelayRequest;
+    }
     default:
       return 'unknown message type';
   }
@@ -182,8 +202,11 @@ export class VsockRelay {
     if (!Array.isArray(options.runIds) || options.runIds.length === 0 || options.runIds.some((r) => !RUN_ID.test(r))) throw new TypeError('VsockRelay: runIds must list the runs this relay serves');
     this.maxFrame = options.maxFrameBytes ?? MAX_FRAME_BYTES;
     if (!Number.isInteger(this.maxFrame) || this.maxFrame < 4_096 || this.maxFrame > MAX_FRAME_BYTES) throw new TypeError(`VsockRelay: maxFrameBytes must be between 4096 and ${MAX_FRAME_BYTES}`);
-    if (options.egressProxyUrl !== undefined && !/^http:\/\/(127\.0\.0\.1|\[::1\]|localhost)(:\d+)?\/?$/.test(options.egressProxyUrl)) {
+    if (options.egressProxyUrl !== undefined && !LOOPBACK_URL.test(options.egressProxyUrl)) {
       throw new TypeError('VsockRelay: egressProxyUrl must be a loopback http URL');
+    }
+    if (options.legacyMediatorUrl !== undefined && !LOOPBACK_URL.test(options.legacyMediatorUrl)) {
+      throw new TypeError('VsockRelay: legacyMediatorUrl must be a loopback http URL');
     }
     this.runIds = new Set(options.runIds);
   }
@@ -269,7 +292,26 @@ export class VsockRelay {
         return { active: await within(this.options.leases.isActive(req.leaseId)) };
       case 'egress':
         return within(this.egress(req));
+      case 'legacy':
+        // The mediator answers within its approvalWaitMs, or with a ticket; a program itself may run longer.
+        return this.legacy(req);
     }
+  }
+
+  private async legacy(req: Extract<RelayRequest, { t: 'legacy' }>): Promise<unknown> {
+    if (!this.options.legacyMediatorUrl) throw new Error('legacy requests not available');
+    // The mediator verifies the lease; this only keeps one VM from speaking for another run.
+    const runId = decodeLeaseHeader(req.lease)?.claims?.runId;
+    if (typeof runId !== 'string' || !this.runIds.has(runId)) throw new Error('run not served by this relay');
+    const res = await fetch(new URL('/v1/legacy', this.options.legacyMediatorUrl), {
+      method: 'POST',
+      // The answer must fit one frame, or the result of a command that already ran would be lost.
+      headers: { 'X-Network-AI-Lease': req.lease, 'Content-Type': 'application/json', 'X-Network-AI-Max-Answer': String(this.maxFrame - 512) },
+      body: JSON.stringify('ticket' in req ? { ticket: req.ticket } : { template: req.template, values: req.values }),
+      redirect: 'error',
+      signal: AbortSignal.timeout(11 * 60_000),
+    });
+    return await res.json() as unknown;
   }
 
   private async egress(req: Extract<RelayRequest, { t: 'egress' }>): Promise<RelayEgressResult> {
@@ -342,6 +384,11 @@ export class FramedLeaseTransport implements LeaseTransport {
   async egress(req: { route: string; method: 'GET' | 'POST'; path: string; lease: string; body?: Buffer; contentType?: string }): Promise<{ status: number; body: Buffer; contentType?: string }> {
     const r = (await this.call({ t: 'egress', route: req.route, method: req.method, path: req.path, lease: req.lease, ...(req.body ? { body: req.body.toString('base64') } : {}), ...(req.contentType ? { contentType: req.contentType } : {}) })) as RelayEgressResult;
     return { status: r.status, body: Buffer.from(r.body ?? '', 'base64'), contentType: r.contentType };
+  }
+
+  /** Ask the `LegacyMediator` through the relay; `lease` is the `encodeLeaseHeader` value. */
+  legacy(req: { lease: string; template: string; values: unknown } | { lease: string; ticket: string }): Promise<unknown> {
+    return this.call('ticket' in req ? { t: 'legacy', lease: req.lease, ticket: req.ticket } : { t: 'legacy', lease: req.lease, template: req.template, values: req.values });
   }
 
   private call(payload: Record<string, unknown>): Promise<unknown> {

@@ -40,7 +40,7 @@ npm run test:cli              # CLI layer tests
 - `lib/assurance/` — Adversarial assurance (opt-in): AssuranceGate veto chain at blackboard commit (sentry, quality validator, consensus, random reviewer), signed post-quantum receipts, separation of duties; `LockedBlackboard({ assurance })` refuses commits without a receipt and direct writes
 - `lib/perpetual/` — Perpetual Runtime (opt-in): operator-signed leases + dead-man switch, egress proxy, guarded paths, sandbox runner, sentry swarm, self-improvement pipeline, verified snapshots, budget balancer (`network-ai perpetual` CLI)
 - `lib/defence/` — Active defence (opt-in): blast-radius governor at every choke point, capability handles, quarantine, MCP tool pinning and server allowlist, detection, SIEM export, incident evidence (`network-ai incident` CLI), off-host recovery
-- `adapters/` — 32 framework adapters (LangChain, AutoGen, CrewAI, MCP, Gemini, OpenAI Responses, Claude Agent SDK, etc.)
+- `adapters/` — 33 framework adapters (LangChain, AutoGen, CrewAI, MCP, Gemini, OpenAI Responses, Claude Agent SDK, etc.)
 - `bin/cli.ts` — CLI entry point (`npx -y network-ai@8.1.0`)
 - `bin/mcp-server.ts` — MCP server (stdio + SSE transports)
 - `types/` — TypeScript declaration files

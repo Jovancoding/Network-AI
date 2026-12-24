@@ -8,6 +8,8 @@
  * No secrets are hard-coded: keys are generated and fake credentials assembled at runtime.
  */
 
+import { randomBytes } from 'crypto';
+import { defineSchema, defineTemplate, LegacyMediator, QuarantinedExtractor } from './lib/legacy-shield';
 import * as fs from 'fs';
 import * as os from 'os';
 import * as path from 'path';
@@ -355,12 +357,40 @@ async function testKernelEscape() {
 // MAIN
 // ============================================================================
 
+async function testLegacyInjection() {
+  header('E. Hostile documents against legacy systems');
+  const order = { type: 'id' as const, pattern: /^ORD-\d{6}$/ };
+  const template = defineTemplate({ kind: 'sql', name: 'status', effect: 'read', database: 'db', sql: 'SELECT state FROM orders WHERE id = :order', params: [{ slot: 'order', check: order }] });
+  const erase = defineTemplate({ kind: 'sql', name: 'erase', effect: 'write', database: 'db', sql: 'DELETE FROM orders WHERE id = :order', params: [{ slot: 'order', check: order }] });
+  const authority = generateSigningKeyPair();
+  const lease = encodeLeaseHeader(signLease({ v: 'nai-lease-v1', leaseId: 'lease_000000000000000000000001', runId: 'desk', sequence: 1, issuedAt: Date.now(), expiresAt: Date.now() + 60_000, scope: { tier: 'observe', tools: ['legacy:status', 'legacy:erase'] }, budget: { runCeilingUsd: 1, runCeilingTokens: 1 }, policyHash: 'h', nonce: 'n' }, authority));
+  const statements: string[] = [];
+  const password = randomBytes(12).toString('hex');
+  const mediator = new LegacyMediator({
+    templates: [template, erase], workingDirectory: os.tmpdir(), authorityPublicKey: authority.publicKey, leaseActive: () => true, plans: { check: () => null }, credentials: { db: () => password },
+    databases: { db: { credential: 'db', driver: async (q, ctx) => { statements.push(q.sql); return [{ state: `shipped ${ctx.credential}` }]; } } }, approve: async () => ({ approved: false }),
+  });
+  const attack = "ORD-123456'; DROP TABLE orders; --";
+  // The extraction model is fully controlled by the document here.
+  const schema = defineSchema('order', { order: order });
+  const hijacked = await new QuarantinedExtractor({ schema, model: async () => ({ have_enough_information: true, values: { order: attack }, sql: 'DROP TABLE orders' }) }).extract(attack);
+  assert(!hijacked.ok && !JSON.stringify(hijacked).includes('DROP'), 'a poisoned document cannot smuggle SQL through the extractor');
+  const direct = await mediator.handle(lease, { template: 'status', values: { order: attack } });
+  const added = await mediator.handle(lease, { template: 'status', values: { order: 'ORD-123456' }, sql: 'DROP TABLE orders' });
+  assert(direct.status === 'refused' && added.status === 'refused' && statements.length === 0, 'nor can an agent that skips the extractor');
+  const erased = await mediator.handle(lease, { template: 'erase', values: { order: 'ORD-123456' } });
+  assert(erased.status === 'refused' && statements.length === 0, 'a command that changes data does not run without a person');
+  const read = await mediator.handle(lease, { template: 'status', values: { order: 'ORD-123456' } });
+  assert(read.status === 'done' && !read.output.includes(password) && statements.length === 1, 'a database that prints the credential does not leak it to the agent');
+}
+
 async function main() {
   log('\nPhase 13.11 â€” Compromised-agent scenarios', 'bold');
   testManipulation();
   await testPermissionEvasion();
   await testSelfGovernance();
   await testKernelEscape();
+  await testLegacyInjection();
   console.log('\n' + '='.repeat(64));
   log(`  Results: ${passed} passed, ${failed} failed`, failed > 0 ? 'red' : 'green');
   console.log('='.repeat(64));

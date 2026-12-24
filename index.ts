@@ -1786,6 +1786,11 @@ export type {
 export { MiniMaxAdapter } from './adapters/minimax-adapter';
 export type { MiniMaxAgentConfig, MiniMaxChatClient } from './adapters/minimax-adapter';
 
+// Legacy Software Shield (opt-in): typed extraction, fixed command and SQL templates, credential mediator
+export * from './lib/legacy-shield';
+export { LegacyShieldAdapter } from './adapters/legacy-shield-adapter';
+export type { LegacyShieldRunner } from './adapters/legacy-shield-adapter';
+
 // NemoClaw adapter (NVIDIA NemoClaw — sandboxed agent execution via OpenShell)
 export { NemoClawAdapter } from './adapters/nemoclaw-adapter';
 export type {

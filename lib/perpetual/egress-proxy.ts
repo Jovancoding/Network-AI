@@ -249,14 +249,14 @@ export class EgressProxy {
     const [, routeName = '', ...rest] = url.pathname.split('/');
     const early = this.tripwireIn([req.url ?? '', headerText(req)]);
     if (early) {
-      const earlyLease = decodeLease(req.headers[LEASE_HEADER]);
+      const earlyLease = decodeLeaseHeader(req.headers[LEASE_HEADER]);
       const verified = earlyLease !== null && verifyLeaseWith(earlyLease, this.options, this.now()) === null;
       return this.tripped(res, early, { route: routeName || undefined, ...leaseContext(req.headers[LEASE_HEADER]) }, verified);
     }
     const route = this.routes.get(routeName);
     if (!route) return this.deny(res, 404, 'unknown route', {});
 
-    const lease = decodeLease(req.headers[LEASE_HEADER]);
+    const lease = decodeLeaseHeader(req.headers[LEASE_HEADER]);
     if (!lease) return this.deny(res, 401, 'lease required', { route: routeName });
     const ctx = { route: routeName, leaseId: lease.claims.leaseId, runId: lease.claims.runId };
     const invalid = verifyLeaseWith(lease, this.options, this.now());
@@ -515,14 +515,15 @@ function headerText(req: IncomingMessage): string {
 
 /** Lease/run ids from an (unverified) lease header, for alert context only. */
 function leaseContext(header: string | string[] | undefined): { leaseId?: string; runId?: string } {
-  const lease = decodeLease(header);
+  const lease = decodeLeaseHeader(header);
   const c = lease?.claims;
   if (!c || typeof c !== 'object') return {};
   const id = (v: unknown) => (typeof v === 'string' && /^[A-Za-z0-9_.:-]{1,128}$/.test(v) ? v : undefined);
   return { leaseId: id(c.leaseId), runId: id(c.runId) };
 }
 
-function decodeLease(header: string | string[] | undefined): SignedLease | null {
+/** Decode an `X-Network-AI-Lease` header value. The result is unverified: check it with `verifyLeaseWith`. */
+export function decodeLeaseHeader(header: string | string[] | undefined): SignedLease | null {
   if (typeof header !== 'string' || header.length > LEASE_HEADER_MAX_BYTES) return null;
   try {
     const parsed = parseJsonObject(Buffer.from(header, 'base64url').toString('utf8'), { maxDepth: 16 });
