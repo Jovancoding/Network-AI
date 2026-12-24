@@ -18,7 +18,7 @@
  *   await startPlayground();
  *
  * CLI:
- *   npx -y network-ai@8.0.1 playground
+ *   npx -y network-ai@8.1.0 playground
  *
  * @module Playground
  * @version 1.0.0

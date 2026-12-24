@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [8.1.0] - 2026-12-23
+
 ### Security
 - **Command rules are matched per argument** (`SandboxPolicy`). An allow rule must cover the whole command, one glob per argument, and `*` no longer crosses from one argument into the next; a final `*` still stands for the remaining arguments. Blocked and approval-required rules now apply to any command that starts with them, also when the program is written with a path or `.exe`, or has options before the subcommand (`git -C dir push`); a command such as `git --no-pager log push` may therefore ask for approval where it did not. No command is allowed that was refused before.
 - **A stop also wins over a pending approval.** `AgentRuntime` checks the halt switch and the lease again after an approval, before it runs the command or writes the file.
