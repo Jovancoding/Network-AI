@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [8.2.0] - 2026-12-24
+
 ### Added
 - **Legacy Software Shield** (opt-in, `lib/legacy-shield/`, [docs/legacy-shield.md](docs/legacy-shield.md)): agents use old command-line programs, databases, and services without writing commands or SQL and without holding credentials. `QuarantinedExtractor` turns an untrusted document into typed values. The planner sees only those values and names an operator-written template. `LegacyMediator`, outside the sandbox, checks the lease, plan, limits, and values, asks a person before anything that changes data, and removes credentials from the output, which goes through an extractor again.
 - `LegacyShieldAdapter` (33 adapters), `HttpLegacyClient`, and `RelayLegacyClient`; `VsockRelay` option `legacyMediatorUrl`.
@@ -14,7 +16,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Posture checks `resettable-pcr`, `pq-tls-runtime`, `operator-key-file`, and `bpf-btf`; `perpetual doctor` options `--state-pcr`, `--development`, `--operator-signer`, and `--bpf-cutoff`.
 - `complianceToEvent`, `stagingToEvent`, and `tripwireToEvent` send `ComplianceMonitor`, `DelayedFinality`, and decoy events to `SiemSink`; `recordSecurityEvent` sends any security event to a telemetry provider.
 - `ShellExecutor.executeArgv()` and `SandboxPolicy.isArgvAllowed()` for argument lists, `ShellExecutor` options `baseEnv` and `stdin`, and `decodeLeaseHeader()`.
-
 - **`Map`, `Set`, and `Date` on the blackboard.** They come back from disk, the write-ahead log, Redis, and snapshots as what they were; until now a `Map` or `Set` came back empty and a `Date` as text. They are stored as plain JSON (a list of pairs, a list, ISO text) with a `value_types` list beside it. Existing files load as before, and programs that do not know the list read the plain form. With assurance on they are accepted again: checks get the plain form, the receipt covers contents and types, and every read returns a new copy. `packValue()` and `unpackValue()` do the same for your own backend.
 
 ### Fixed
