@@ -664,7 +664,7 @@ function testGroups(): void {
   assert(caps.length === 1 && caps[0]!.scope === 'principal:ann' && caps[0]!.limit === 'actionsPerMinute', 'the cap is reported once, not for every refusal');
   at += 61_000;
   assert(act('a2') && act('a1'), 'nobody is halted: when the window has moved on, all of them continue');
-  assert(act('b1') && act('b1') && act('b1') && act('shared') && !act('shared') && !act('b1') && act('a1'), 'a shared agent counts for every sponsor');
+  assert([1, 2, 3].every(() => act('b1')) && act('shared') && !act('shared') && !act('b1') && act('a1'), 'a shared agent counts for every sponsor');
   assert(act('a1', { bytesOut: 900 }) && !act('a2', { bytesOut: 200 }) && act('a2', { bytesOut: 50 }), 'a group has a cap of its own, and a refused action does not use it up');
   assert(!act('plain') && !act('nobody'), 'an agent without a known principal is refused when principals have caps');
   assert(!new GroupGovernor({ membership, perGroup: { actionsPerMinute: 5 } }).check({ agentId: 'nobody', kind: 'tool' }).allowed, 'an unknown agent does not escape the caps of groups');
