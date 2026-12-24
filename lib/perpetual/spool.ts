@@ -209,8 +209,8 @@ export class SpoolPuller {
       }
       const req = parseRelayRequest(msg);
       const id = (msg as { id?: unknown })?.id;
-      if (typeof req === 'string' || req.t === 'egress') {
-        const reason = typeof req === 'string' ? req : 'egress is not available over the spool';
+      if (typeof req === 'string' || req.t === 'egress' || req.t === 'legacy') {
+        const reason = typeof req === 'string' ? req : `${req.t} is not available over the spool`;
         this.emit({ kind: 'drop', reason });
         if (typeof id === 'string' && /^[A-Za-z0-9_-]{1,64}$/.test(id)) reply({ t: 'error', id, error: reason });
         continue;
@@ -229,7 +229,7 @@ export class SpoolPuller {
     return answered;
   }
 
-  private async dispatch(req: Exclude<RelayRequest, { t: 'egress' }>): Promise<unknown> {
+  private async dispatch(req: Exclude<RelayRequest, { t: 'egress' | 'legacy' }>): Promise<unknown> {
     switch (req.t) {
       case 'lease-issue':
         return this.runIds.has(req.runId) ? this.options.leases.issue(req.runId, req.attestation) : { granted: false, reason: 'run not served by this spool' };

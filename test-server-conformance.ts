@@ -35,6 +35,7 @@ import { A2AServer } from './lib/a2a-server';
 import { ApprovalInbox } from './lib/approval-inbox';
 import { SwarmTransportServer } from './lib/swarm-transport';
 import { ControlPlane } from './lib/control-plane';
+import { LegacyMediator } from './lib/legacy-shield';
 import { DashboardServer } from './lib/dashboard-server';
 import { WorkTreeDashboard } from './lib/work-tree-dashboard';
 import { McpSseServer } from './lib/mcp-transport-sse';
@@ -275,7 +276,30 @@ const TABLE: Entry[] = [
     refused: reject401,
     big: (port, auth) => oversized(port, 'POST', '/llm/v1/chat', 2 * 1024 * 1024, auth),
   },
+  {
+    file: 'legacy-shield/mediator.ts', name: 'LegacyMediator',
+    async start() {
+      const a = authority();
+      const decision = a.issue('run-conf', 'runner');
+      if (!decision.granted || !decision.lease) throw new Error('could not issue a lease');
+      const server = legacyMediator(a).startServer(0);
+      await listening(server);
+      return { server, auth: { 'X-Network-AI-Lease': encodeLeaseHeader(decision.lease), 'Content-Type': 'application/json' }, stop: () => new Promise((r) => server.close(() => r())) };
+    },
+    openBind: async () => legacyMediator(authority()).startServer(0, { host: '0.0.0.0' }),
+    probe: (port, h) => request(port, 'POST', '/v1/legacy', { 'Content-Type': 'application/json', ...h }, '{"template":"ping","values":{"n":1}}'),
+    refused: (r) => r.status === 403 && /lease required/.test(r.text),
+    big: (port, auth) => oversized(port, 'POST', '/v1/legacy', 400_000, auth),
+  },
 ];
+
+/** A mediator with one read-only template, for the table below. */
+function legacyMediator(a: LeaseAuthority): LegacyMediator {
+  return new LegacyMediator({
+    templates: [{ kind: 'sql', name: 'ping', effect: 'read', database: 'db', sql: 'SELECT 1 WHERE 1 = :n', params: [{ slot: 'n', check: { type: 'int', min: 1, max: 1 } }] }],
+    databases: { db: { driver: async () => [] } }, workingDirectory: __dirname, authorityPublicKey: a.publicKey, leaseActive: (id) => a.isLeaseActive(id), plans: { check: () => null },
+  });
+}
 
 /** Non-HTTP servers: checked separately. */
 const NON_HTTP = new Set(['perpetual/vsock-relay.ts']);

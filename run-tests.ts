@@ -64,6 +64,7 @@ const SUITES = [
   'test-plugin-pins.ts',
   'test-server-conformance.ts',
   'test-defence.ts',
+  'test-legacy-shield.ts',
   'test-adversarial.ts',
   'test-owasp.ts',
 ];

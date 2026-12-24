@@ -807,6 +807,7 @@ const KNOWN_SINKS: Record<string, number> = {
   'bin/cli.ts': 1,
   'lib/agent-runtime.ts': 2,
   'lib/assurance/fact-check.ts': 1,
+  'lib/legacy-shield/flow.ts': 1,
   'lib/mcp-tool-consumer.ts': 4,
   'lib/perpetual/egress-proxy.ts': 2,
   'lib/perpetual/hybrid-signer.ts': 1,
@@ -819,7 +820,7 @@ const KNOWN_SINKS: Record<string, number> = {
   'lib/perpetual/signing.ts': 1,
   'lib/perpetual/tpm-anchor.ts': 1,
   'lib/perpetual/tpm-counter.ts': 1,
-  'lib/perpetual/vsock-relay.ts': 2,
+  'lib/perpetual/vsock-relay.ts': 3,
   'lib/swarm-transport.ts': 1,
 };
 

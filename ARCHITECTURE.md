@@ -1,6 +1,6 @@
 # Architecture
 
-Network-AI v8.1.0 — TypeScript/Node.js multi-agent orchestrator with 32 adapters, 6,014 tests, 80+ modules.
+Network-AI v8.1.0 — TypeScript/Node.js multi-agent orchestrator with 33 adapters, 6,014 tests, 80+ modules.
 
 > **Two governance layers.** Policy engines govern *what an agent may do* before it acts (pre-wire tool gating). Network-AI adds the layer underneath — **model-interaction lifecycle governance**: when a frontier model returns a classifier refusal, the `GovernedModelGateway` audits it, falls over to another model, reprices the retry with fallback credit, hands off thinking blocks, and accounts the cost — one governed, budgeted, audited call. The two layers are complementary.
 
@@ -57,7 +57,7 @@ flowchart TD
         QG["QualityGateAgent\n(validate blackboard writes)"]:::quality
         QA["QAOrchestratorAgent\n(scenario replay, regression tracking)"]:::quality
         BB["SharedBlackboard\n(shared agent state)\npropose → validate → commit\nfilesystem mutex"]:::blackboard
-        AD["Adapters — plug any framework in, swap freely\n32 adapters: LangChain · AutoGen · CrewAI · MCP · Gemini · Copilot · LangGraph · Hermes · …"]:::adapters
+        AD["Adapters — plug any framework in, swap freely\n33 adapters: LangChain · AutoGen · CrewAI · MCP · Gemini · Copilot · LangGraph · Hermes · …"]:::adapters
         RT["AgentRuntime\n(sandbox policy, approval gates)"]:::security
         CUI["ConsoleUI\n(TUI dashboard + pipe mode)"]:::app
         SA["StrategyAgent\n(AgentPool, WorkloadPartitioner,\nadaptive scaling)"]:::routing

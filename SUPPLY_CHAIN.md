@@ -20,7 +20,7 @@ exactly because it is security-critical; key derivation is guarded by known-answ
 `test-pq-crypto.ts`, cross-checked against an independent FIPS 204 implementation. It is ESM, loaded
 with `require()`, which is why the minimum Node.js version is 20.19.
 
-Everything else — the core library, all 32 adapters, the MCP server, and the blackboard — is
+Everything else — the core library, all 33 adapters, the MCP server, and the blackboard — is
 implemented with Node.js built-ins only.
 
 **BYOC design principle**: Adapters are "Bring Your Own Client". They declare interfaces
@@ -107,7 +107,7 @@ Nothing in `lib/perpetual/` opens a socket on import. When the operator starts t
 
 ### Adapters: outbound calls only to operator-configured endpoints
 
-The 32 adapters (`adapters/`) may make outbound HTTP calls, but only to endpoints
+The 33 adapters (`adapters/`) may make outbound HTTP calls, but only to endpoints
 explicitly provided by the operator at runtime (BYOC — Bring Your Own Client). No
 adapter hard-codes a URL that is called automatically at import or on first use.
 

@@ -111,6 +111,10 @@ export type {
   APSAdapterConfig,
 } from './aps-adapter';
 
+// Legacy Shield adapter (command-line programs, databases, and old services behind a mediator)
+export { LegacyShieldAdapter } from './legacy-shield-adapter';
+export type { LegacyShieldRunner } from './legacy-shield-adapter';
+
 // NemoClaw adapter (NVIDIA NemoClaw — sandboxed agent execution via OpenShell)
 export { NemoClawAdapter } from './nemoclaw-adapter';
 export type {

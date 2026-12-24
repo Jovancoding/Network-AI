@@ -49,7 +49,7 @@ All tests must pass before any commit. No test should be skipped or marked `.onl
 - `lib/assurance/` — Adversarial assurance (opt-in): AssuranceGate veto chain at blackboard commit (sentry, quality validator, consensus, random reviewer), signed post-quantum receipts, separation of duties; `LockedBlackboard({ assurance })` refuses commits without a receipt and direct writes
 - `lib/perpetual/` — Perpetual Runtime (opt-in): operator-signed leases + dead-man switch, egress proxy, guarded paths, sandbox runner, sentry swarm, self-improvement pipeline, verified snapshots, budget balancer
 - `lib/defence/` — Active defence (opt-in): blast-radius governor at every choke point, capability handles, quarantine, MCP tool pinning and server allowlist, detection, SIEM export, incident evidence, off-host recovery
-- `adapters/` — 32 framework adapters, including `GeminiAdapter` (Gemini Developer API)
+- `adapters/` — 33 framework adapters, including `GeminiAdapter` (Gemini Developer API)
   and `VertexAIAdapter` (Vertex AI / Gemini on GCP)
 - `bin/mcp-server.ts` — the MCP server this extension launches (stdio transport)
 
