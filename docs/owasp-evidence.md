@@ -6,7 +6,7 @@ Each OWASP Agentic AI risk is mapped to the Network-AI controls that address it
 (`lib/owasp-compliance.ts`) and to named tests that attack those controls. A test
 counts only if its suite reported it as passing in this run.
 
-Generated from commit `dbe0a54` on Node v22.22.1 (win32).
+Generated from commit `a095997` on Node v22.22.1 (win32).
 Coverage: 10/10 covered, 0 partial.
 
 **Reproduce:** `npm run owasp:evidence -- --check` runs every suite below and fails if any
