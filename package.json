@@ -64,6 +64,7 @@
     "test:phase22": "ts-node test-phase22.ts",
     "test:value-types": "ts-node test-value-types.ts",
     "test:governance": "ts-node test-governance.ts",
+    "test:influence": "ts-node test-influence.ts",
     "test:legacy-shield": "ts-node test-legacy-shield.ts",
     "test:defence": "ts-node test-defence.ts",
     "test:adversarial": "ts-node test-adversarial.ts",

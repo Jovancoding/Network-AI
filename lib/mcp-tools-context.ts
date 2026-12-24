@@ -29,6 +29,8 @@
  */
 
 import type { MCPToolDefinition, BlackboardToolResult, IBlackboard } from './mcp-blackboard-tools';
+import type { McpLineage } from './mcp-blackboard-tools';
+import type { LineageEntry } from './governance/lineage';
 import {
   ContextComposer,
   createSemanticMemoryRanker,
@@ -44,6 +46,8 @@ import {
 
 /** Options for {@link ContextMcpTools}. */
 export interface ContextMcpToolsOptions {
+  /** Records what each agent gets from these tools (`LineageTracker`) */
+  lineage?: McpLineage;
   /** The blackboard to compose/search over (required) */
   blackboard: IBlackboard;
   /**
@@ -152,12 +156,14 @@ export class ContextMcpTools {
   private readonly semantic: boolean;
   private readonly defaultBudgetTokens: number;
   private readonly maxBudgetTokens: number;
+  private readonly lineage: McpLineage | undefined;
 
   constructor(options: ContextMcpToolsOptions) {
     if (!options || !options.blackboard) {
       throw new Error('ContextMcpTools: options.blackboard is required');
     }
     this.blackboard = options.blackboard;
+    this.lineage = options.lineage;
     this.semantic = Boolean(options.memory);
     this.ranker = options.memory ? createSemanticMemoryRanker(options.memory) : undefined;
     this.composer = options.composer
@@ -208,7 +214,8 @@ export class ContextMcpTools {
       ? args['scope_tags'].split(',').map((t) => t.trim()).filter(Boolean)
       : undefined;
 
-    const sources = ContextComposer.fromSnapshot(this._snapshot(agentId));
+    const snapshot = this._snapshot(agentId);
+    const sources = ContextComposer.fromSnapshot(snapshot);
     const pack: ComposedContext = await this.composer.compose(sources, {
       task,
       budgetTokens: budget,
@@ -216,6 +223,7 @@ export class ContextMcpTools {
       ...(maxItems > 0 ? { maxItems } : {}),
     });
 
+    this._observe(agentId, snapshot, pack.included.map((i) => i.key));
     return {
       ok: true,
       tool: 'context_pack',
@@ -245,7 +253,8 @@ export class ContextMcpTools {
     const topK = this._clampNumber(args['top_k'], 5, 1, 50);
     const minScore = this._clampNumber(args['min_score'], 0, 0, 1);
 
-    const sources = ContextComposer.fromSnapshot(this._snapshot(agentId));
+    const snapshot = this._snapshot(agentId);
+    const sources = ContextComposer.fromSnapshot(snapshot);
 
     // Rank purely by relevance: reuse the composer with relevance-only
     // weights and an unbounded budget, then take the top-K.
@@ -266,6 +275,7 @@ export class ContextMcpTools {
         ...(i.sourceAgent ? { sourceAgent: i.sourceAgent } : {}),
       }));
 
+    this._observe(agentId, snapshot, results.map((r) => r.key));
     return {
       ok: true,
       tool: 'blackboard_search',
@@ -281,6 +291,14 @@ export class ContextMcpTools {
   // --------------------------------------------------------------------------
   // Helpers
   // --------------------------------------------------------------------------
+
+  /** An agent has read what it gets back. */
+  private _observe(agentId: string, snapshot: Record<string, unknown>, keys: readonly string[]): void {
+    for (const key of keys) {
+      const entry = snapshot[key];
+      if (this.lineage && entry !== null && typeof entry === 'object') this.lineage.readEntry(agentId, entry as LineageEntry);
+    }
+  }
 
   private _snapshot(agentId: string): Record<string, unknown> {
     if (this.blackboard.getScopedSnapshot) {

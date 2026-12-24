@@ -129,6 +129,32 @@ export interface LockedBlackboardOptions {
    * propose and direct write with the key as resource; a refusal throws `ActionRefusedError`.
    */
   governor?: ActionGovernor;
+  /**
+   * Records who read what (`LineageTracker`): use {@link LockedBlackboard.readAs}
+   * for agents. A commit or write based on tainted material is refused; what
+   * counts for a proposal is what its author had read when it was made. With
+   * `identity`, proposals must come through {@link LockedBlackboard.proposeAs}.
+   * `write()` takes any name, so keep it away from agents.
+   */
+  lineage?: BlackboardLineage;
+}
+
+/** Records reads and writes, and knows what may not be built upon (structurally `LineageTracker`). */
+export interface BlackboardLineage {
+  readEntry(agentId: string, entry: BlackboardEntry): unknown;
+  /** What a proposal made now is based on */
+  basisOf(agentId: string): string;
+  wroteEntry(agentId: string, entry: BlackboardEntry, basis?: string): unknown;
+  /** Why the agent may not commit something with this basis (default: what it knows now), or `null` */
+  commitProblem(agentId: string, basis?: string): string | null;
+}
+
+/** Thrown by a direct write of an agent that has read tainted material. */
+export class TaintedWriteError extends Error {
+  constructor(readonly reason: string) {
+    super(`Write refused: ${reason}`);
+    this.name = 'TaintedWriteError';
+  }
 }
 
 /** Linux `statfs` magic numbers of filesystems where `O_EXCL` lock files are not reliable across hosts. */
@@ -236,6 +262,8 @@ export interface PendingChange {
     validated_at: string;
     validated_by: string;
   };
+  /** What the author had read when it proposed this (`lineage` option) */
+  lineage_basis?: string;
   /** Set when this change was preempted by a higher-priority change. */
   preempted_by?: string;
 }
@@ -553,6 +581,7 @@ export class LockedBlackboard {
   private assurance: AssuranceCommitCheck | undefined;
   private identity: AgentAuthenticator | undefined;
   private governor: ActionGovernor | undefined;
+  private lineage: BlackboardLineage | undefined;
 
   constructor(basePath: string = '.', auditLoggerOrOptions?: SecureAuditLogger | LockedBlackboardOptions, options?: LockedBlackboardOptions) {
     // Resolve to an absolute path to prevent insecure relative/temp-dir path propagation
@@ -565,7 +594,7 @@ export class LockedBlackboard {
     let env: string | undefined;
     let asi: LockedBlackboardAsiOptions | undefined;
     let networkFilesystem: 'warn' | 'refuse' | undefined;
-    if (auditLoggerOrOptions && typeof auditLoggerOrOptions === 'object' && ('conflictResolution' in auditLoggerOrOptions || 'throttleMs' in auditLoggerOrOptions || 'env' in auditLoggerOrOptions || 'disableWal' in auditLoggerOrOptions || 'asi' in auditLoggerOrOptions || 'lease' in auditLoggerOrOptions || 'guarded' in auditLoggerOrOptions || 'assurance' in auditLoggerOrOptions || 'identity' in auditLoggerOrOptions || 'durability' in auditLoggerOrOptions || 'networkFilesystem' in auditLoggerOrOptions || 'governor' in auditLoggerOrOptions)) {
+    if (auditLoggerOrOptions && typeof auditLoggerOrOptions === 'object' && ('conflictResolution' in auditLoggerOrOptions || 'throttleMs' in auditLoggerOrOptions || 'env' in auditLoggerOrOptions || 'disableWal' in auditLoggerOrOptions || 'asi' in auditLoggerOrOptions || 'lease' in auditLoggerOrOptions || 'guarded' in auditLoggerOrOptions || 'assurance' in auditLoggerOrOptions || 'identity' in auditLoggerOrOptions || 'durability' in auditLoggerOrOptions || 'networkFilesystem' in auditLoggerOrOptions || 'governor' in auditLoggerOrOptions || 'lineage' in auditLoggerOrOptions)) {
       const opts = auditLoggerOrOptions as LockedBlackboardOptions;
       this.conflictResolution = opts.conflictResolution ?? 'first-commit-wins';
       this.throttleMs = opts.throttleMs ?? 0;
@@ -579,6 +608,7 @@ export class LockedBlackboard {
       this.assurance = opts.assurance;
       this.identity = opts.identity;
       this.governor = opts.governor;
+      this.lineage = opts.lineage;
     } else {
       this.auditLogger = auditLoggerOrOptions as SecureAuditLogger | undefined;
       this.conflictResolution = options?.conflictResolution ?? 'first-commit-wins';
@@ -593,6 +623,7 @@ export class LockedBlackboard {
       this.assurance = options?.assurance;
       this.identity = options?.identity;
       this.governor = options?.governor;
+      this.lineage = options?.lineage;
     }
     if (this.assurance !== undefined && typeof this.assurance?.check !== 'function') {
       throw new TypeError('LockedBlackboard: assurance must have a check(receipt, change) method');
@@ -747,6 +778,18 @@ Content Hash: ${this.computeHash('')}
       }
     } catch (error) {
       log.error('Failed to load from disk', { error: error instanceof Error ? error.message : String(error) });
+    }
+  }
+
+  /** After the entry is stored nothing may fail the commit any more. */
+  private recordLineage(agentId: string, entry: BlackboardEntry, basis?: string): void {
+    if (!this.lineage) return;
+    try {
+      this.lineage.wroteEntry(agentId, entry, basis);
+    } catch (err) {
+      const error = err instanceof Error ? err.message : String(err);
+      log.error('Lineage was not recorded', { key: entry.key, error });
+      this.audit('BLACKBOARD_LINEAGE', agentId, 'record', 'failure', { key: entry.key, error });
     }
   }
 
@@ -986,6 +1029,7 @@ ${cacheContent}
    */
   propose(key: string, value: unknown, sourceAgent: string, ttl?: number, priority?: AgentPriority): string {
     if (this.assurance) throw new AssuranceRequiredError('propose() with a free-text agent id');
+    if (this.lineage && this.identity) throw new Error('LockedBlackboard.propose: with lineage and identity, use proposeAs() so that the author is certain');
     return this.proposeInternal(key, value, sourceAgent, ttl, priority);
   }
 
@@ -1029,7 +1073,8 @@ ${cacheContent}
       ttl: ttl ?? null,
       status: 'pending',
       previous_hash: previousHash,
-      priority: resolvedPriority
+      priority: resolvedPriority,
+      ...(this.lineage ? { lineage_basis: this.lineage.basisOf(sourceAgent) } : {})
     };
 
     this.pendingChanges.set(changeId, change);
@@ -1230,6 +1275,14 @@ ${cacheContent}
       }
     }
 
+    // A proposal without a basis is from before tracking began: then everything its author ever read counts.
+    const basis = change.lineage_basis ?? 'unknown';
+    const tainted = this.lineage?.commitProblem(change.source_agent, basis) ?? null;
+    if (tainted) {
+      this.audit('BLACKBOARD_COMMIT', change.source_agent, 'commit', 'denied', { changeId, key: change.key, reason: 'tainted', detail: tainted });
+      return { success: false, change_id: changeId, message: `Lineage: ${tainted}` };
+    }
+
     if (this.asi) {
       const rejection = this.receiptRejection(change, receipt);
       if (rejection && asiViolation(this.asi.config, { kind: 'blackboard', agentId: change.source_agent, reason: rejection, details: { changeId, key: change.key } })) {
@@ -1342,6 +1395,8 @@ ${cacheContent}
       this.checkpointWAL(walOpId);
       this.recordWrite();
       
+      this.recordLineage(change.source_agent, entry, basis);
+
       // Archive the change
       this.archivePendingChange(change);
       this.pendingChanges.delete(changeId);
@@ -1509,6 +1564,19 @@ ${cacheContent}
   }
 
   /**
+   * Read as an agent, so that what it writes later can be traced to what it
+   * had read. With an `identity` authenticator, `reader` is the agent's
+   * credential; otherwise its id.
+   */
+  readAs(reader: unknown, key: string): BlackboardEntry | null {
+    const agentId = this.identity ? this.identity.authenticate(reader) : reader;
+    if (typeof agentId !== 'string' || agentId.length === 0) throw new Error('LockedBlackboard.readAs: credential is not valid');
+    const entry = this.read(key);
+    if (entry) this.lineage?.readEntry(agentId, entry);
+    return entry;
+  }
+
+  /**
    * Direct write with automatic locking (use propose/validate/commit for multi-agent safety).
    */
   write(key: string, value: unknown, sourceAgent: string, ttl?: number): BlackboardEntry {
@@ -1519,6 +1587,11 @@ ${cacheContent}
     this.assertKey(key);
     const packed = packValue(value);
     this.assertNotGuarded(key, packed, sourceAgent);
+    const tainted = this.lineage?.commitProblem(sourceAgent) ?? null;
+    if (tainted) {
+      this.audit('BLACKBOARD_WRITE', sourceAgent, 'write', 'denied', { key, reason: 'tainted', detail: tainted });
+      throw new TaintedWriteError(tainted);
+    }
     const holderId = `write-${randomUUID().substring(0, 8)}`;
     const lockStart = Date.now();
     
@@ -1554,6 +1627,7 @@ ${cacheContent}
         lockDurationMs: Date.now() - lockStart,
         hadPreviousValue: !!currentEntry,
       });
+      this.recordLineage(sourceAgent, entry);
       
       return unpackEntry(entry);
     } finally {

@@ -7,6 +7,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+- **Tracing influence and checking the monitors** (opt-in, `lib/governance/`, [docs/governance.md](docs/governance.md)).
+  - `LineageTracker` records what agents read before they wrote. After a quarantine, everything the agent wrote and everything derived from it is tainted, and commits based on it are refused. Only an operator-signed order clears taint. Options `lineage` of `LockedBlackboard` (with `readAs()`), `AgentChannel`, `BlackboardMCPTools`, and `QuarantineManager`.
+  - `MonitorPanel` runs monitors several times on the same transcript. Agreement decides whether you are alerted or see it in the digest. It also measures monitors with transcripts that are known to be bad.
+  - `MemoryIntegrityCheck` notices when an agent's copy of an escalation was rewritten (alert) or is gone (digest). `AgentMemory.export()`.
+  - The topology dashboard shows principals, taint, and open escalations (`governanceView()`).
+
+### Fixed
+- The topology dashboard shows its icons again instead of their codes.
+- `promptInjectionDetector` takes time in proportion to the length of the text; long runs of spaces could slow it down.
+- `PhasePipeline` stops its approval timer once there is a decision. Until now a finished program kept running until the timeout, five minutes by default.
+
 ## [8.3.0] - 2026-12-24
 
 ### Added

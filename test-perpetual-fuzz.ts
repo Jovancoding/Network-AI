@@ -50,6 +50,7 @@ import {
   verifyInclusion,
   verifyLease,
   verifySignedPolicy,
+  promptInjectionDetector,
 } from './lib/perpetual';
 import type { RenewalPolicy, SignedLease } from './lib/perpetual';
 import { InvalidJsonBodyError, WsFrameReader, WsProtocolError, parseJsonObject, parseRequestTarget } from './lib/server-guards';
@@ -691,12 +692,24 @@ function fuzzBoundaryParsers(): void {
 // Runner
 // ---------------------------------------------------------------------------
 
+/** Text of an agent that is slow for a careless expression. */
+function sentryTime(): void {
+  section('Prompt-injection detector');
+  const detector = promptInjectionDetector();
+  const look = (text: string) => detector.inspect({ kind: 'output', agentId: 'a', runId: 'r', at: 0, text });
+  assert([ '<system>', '</ assistant >', '< / system>'].every((t) => look(t) !== null) && look('the system') === null, 'role tags are found in every spelling');
+  const t0 = performance.now();
+  look(`<${' '.repeat(200_000)}x`);
+  assert(performance.now() - t0 < 2_000, 'long runs of spaces do not slow it down');
+}
+
 async function main(): Promise<void> {
   process.stdout.write(`Perpetual Runtime — fuzz (seed ${SEED}, ${N} iterations per target)\n`);
   const heap0 = process.memoryUsage().heapUsed;
   fuzzSigned();
   fuzzInputs();
   fuzzBoundaryParsers();
+  sentryTime();
   await fuzzAuthorityHttp();
   await fuzzProxyHttp();
   await fuzzPhase5Doors();

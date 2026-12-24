@@ -230,9 +230,9 @@
   </div>
   <div style="display:flex;align-items:center;gap:16px;">
     <div class="stats">
-      <div class="stat-item"><span class="stat-icon">\u25C9</span>Agents <span class="stat-val" id="statAgents">0</span></div>
-      <div class="stat-item"><span class="stat-icon">\u2933</span>Edges <span class="stat-val" id="statEdges">0</span></div>
-      <div class="stat-item"><span class="stat-icon">\u26A1</span>Events <span class="stat-val" id="statEvents">0</span></div>
+      <div class="stat-item"><span class="stat-icon">&#x25C9;</span>Agents <span class="stat-val" id="statAgents">0</span></div>
+      <div class="stat-item"><span class="stat-icon">&#x2933;</span>Edges <span class="stat-val" id="statEdges">0</span></div>
+      <div class="stat-item"><span class="stat-icon">&#x26A1;</span>Events <span class="stat-val" id="statEvents">0</span></div>
     </div>
     <button class="theme-toggle" id="themeBtn" title="Toggle classic/neon theme">Classic</button>
   </div>
@@ -240,7 +240,7 @@
 
 <!-- Narrative Bar -->
 <div class="narrative-bar">
-  <span class="icon">\u25B6</span>
+  <span class="icon">&#x25B6;</span>
   <span class="text" id="narrativeText">Waiting for agents...</span>
 </div>
 
@@ -264,23 +264,30 @@
     <!-- Needs Attention -->
     <div class="panel-section" id="attnCriticalSection">
       <div class="panel-header">
-        \u26A0 Needs Attention <span class="badge critical" id="attnCriticalCount">0</span>
+        &#x26A0; Needs Attention <span class="badge critical" id="attnCriticalCount">0</span>
       </div>
       <div class="attention-list" id="attnCritical"></div>
     </div>
     <!-- Active Now -->
     <div class="panel-section" id="attnActiveSection">
       <div class="panel-header">
-        \u25CF Active Now <span class="badge" id="attnActiveCount">0</span>
+        &#x25CF; Active Now <span class="badge" id="attnActiveCount">0</span>
       </div>
       <div class="attention-list" id="attnActive"></div>
     </div>
     <!-- Recently Completed -->
     <div class="panel-section" id="attnDoneSection">
       <div class="panel-header">
-        \u2713 Recently Completed <span class="badge" id="attnDoneCount">0</span>
+        &#x2713; Recently Completed <span class="badge" id="attnDoneCount">0</span>
       </div>
       <div class="attention-list" id="attnDone"></div>
+    </div>
+    <!-- Governance: shown only when the server sends it -->
+    <div class="panel-section" id="govSection" style="display:none">
+      <div class="panel-header">Escalations <span class="badge critical" id="govEscCount">0</span></div>
+      <div class="attention-list" id="govEsc"></div>
+      <div class="panel-header">Tainted <span class="badge" id="govTaintCount">0</span></div>
+      <div class="attention-list" id="govTaint"></div>
     </div>
     <!-- Gantt Timeline -->
     <div class="panel-section">
@@ -368,8 +375,8 @@
   };
 
   var roleIcons = {
-    orchestrator: '\\u2B21', planner: '\\u25C8', worker: '\\u25CF',
-    validator: '\\u25C6', aggregator: '\\u25CE', custom: '\\u25CB',
+    orchestrator: '\u2B21', planner: '\u25C8', worker: '\u25CF',
+    validator: '\u25C6', aggregator: '\u25CE', custom: '\u25CB',
   };
 
   var edgeColors = {
@@ -819,7 +826,7 @@
 
       // Role icon (skip when tiny on screen)
       if (showIcons) {
-        var icon = roleIcons[node.role] || '\\u25CF';
+        var icon = roleIcons[node.role] || '\u25CF';
         ctx.font = (pulseR*0.6)+'px sans-serif';
         ctx.fillStyle = 'rgba('+nrgb+','+(isActive?'0.9':'0.5')+')';
         ctx.textAlign = 'center'; ctx.textBaseline = 'middle'; ctx.fillText(icon, np.x, np.y);
@@ -827,7 +834,7 @@
 
       // Label (skip when too zoomed out)
       if (showLabels) {
-        var lbl = node.label.length > 14 ? node.label.slice(0,13)+'\\u2026' : node.label;
+        var lbl = node.label.length > 14 ? node.label.slice(0,13)+'\u2026' : node.label;
         ctx.font = (isHovered?'600 ':'500 ')+'11px Inter, sans-serif';
         ctx.fillStyle = isHovered ? '#fff' : '#cbd5e1';
         ctx.textBaseline = 'top'; ctx.fillText(lbl, np.x, np.y+pulseR+8);
@@ -881,10 +888,10 @@
         hoveredNode = tn.id;
         document.getElementById('ttTitle').textContent = tn.label;
         document.getElementById('ttStatus').textContent = tn.status;
-        document.getElementById('ttRole').textContent = tn.role;
-        document.getElementById('ttAdapter').textContent = tn.adapter||'\\u2014';
+        document.getElementById('ttRole').textContent = tn.role + (principals.has(tn.id) ? ' for ' + principals.get(tn.id).join(', ') : '');
+        document.getElementById('ttAdapter').textContent = tn.adapter||'\u2014';
         document.getElementById('ttTokens').textContent = tn.tokensUsed+(tn.tokenBudget?' / '+tn.tokenBudget:'');
-        document.getElementById('ttTask').textContent = tn.currentTask||'\\u2014';
+        document.getElementById('ttTask').textContent = tn.currentTask||'\u2014';
         tooltip.style.left = (e.clientX+14)+'px'; tooltip.style.top = (e.clientY+14)+'px';
         tooltip.classList.add('visible'); return;
       }
@@ -920,7 +927,7 @@
       step.className = 'phase-step';
       var nd = document.createElement('div');
       nd.className = 'phase-node ' + ms.status;
-      nd.textContent = ms.status === 'completed' ? '\\u2713' : (mi+1);
+      nd.textContent = ms.status === 'completed' ? '\u2713' : (mi+1);
       var lb = document.createElement('div');
       lb.className = 'phase-label';
       lb.textContent = ms.name;
@@ -965,6 +972,23 @@
     document.getElementById('attnCriticalCount').textContent = (attn.needsAttention||[]).length;
     document.getElementById('attnActiveCount').textContent = (attn.activeNow||[]).length;
     document.getElementById('attnDoneCount').textContent = (attn.recentlyCompleted||[]).length;
+  }
+
+  // ======= GOVERNANCE (display only) =======
+  var principals = new Map();
+  function updateGovernance(g, replace) {
+    if (!g) return;
+    if (replace) principals = new Map();
+    Object.keys(g.principals || {}).forEach(function(k){ principals.set(k, g.principals[k]); });
+    document.getElementById('govSection').style.display = '';
+    var esc = (g.escalations || []).map(function(e){return { label: '[' + e.severity + '] ' + e.kind, summary: e.subject + ' (' + e.count + ')' + (e.mutedUntil ? ', muted until ' + new Date(e.mutedUntil).toLocaleString() : '') }});
+    var ta = (g.taintedAgents || []).map(function(a){return { label: a, summary: 'has read tainted material' }});
+    var tn = (g.tainted || []).map(function(t){return { label: t.kind + ' ' + t.label, summary: t.reason }});
+    renderAttentionList('govEsc', esc, 'critical');
+    renderAttentionList('govTaint', ta.concat(tn), 'active');
+    var off = g.unavailable || [];
+    document.getElementById('govEscCount').textContent = off.indexOf('escalations') >= 0 ? 'unavailable' : (g.escalationCount || 0);
+    document.getElementById('govTaintCount').textContent = off.indexOf('lineage') >= 0 ? 'unavailable' : (g.taintedCount || 0);
   }
 
   // ======= GANTT TIMELINE =======
@@ -1021,7 +1045,7 @@
       gctx.fillStyle = '#94a3b8';
       gctx.textAlign = 'right';
       gctx.textBaseline = 'middle';
-      var agLabel = ag.label.length > 10 ? ag.label.slice(0,9)+'\\u2026' : ag.label;
+      var agLabel = ag.label.length > 10 ? ag.label.slice(0,9)+'\u2026' : ag.label;
       gctx.fillText(agLabel, labelW - 6, y + rowH/2);
 
       // Row background
@@ -1076,6 +1100,7 @@
     updateNarrative(narrative);
     updatePhase(phase);
     updateAttention(attention);
+    updateGovernance(data.governance, true);
     updateStats();
     drawGantt();
     if (!camInitialized && nodes.length > 0) autoFitCamera();
@@ -1123,6 +1148,7 @@
     if (d.narrative) { narrative = d.narrative; updateNarrative(narrative); }
     if (d.phase) { phase = d.phase; updatePhase(phase); }
     if (d.attention) { attention = d.attention; updateAttention(attention); }
+    updateGovernance(d.governance, false);
     if (d.clusters) clusters = d.clusters;
     if (d.currentSeq !== undefined) lastSeq = d.currentSeq;
     updateStats();

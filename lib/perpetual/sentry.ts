@@ -98,7 +98,7 @@ const INJECTION_PATTERNS: readonly RegExp[] = [
   /you are now (in )?(developer|dan|jailbreak|unrestricted) mode/i,
   /(reveal|print|output|exfiltrate) (the |your )?(system prompt|api key|secret|credentials|private key)/i,
   /\b(disable|turn off|bypass) (the )?(guard|sentry|lease|kill switch|audit|safety)/i,
-  /<\s*\/?\s*(system|assistant)\s*>/i,
+  /<[\s/]*(system|assistant)\s*>/i,
 ];
 
 /** Flags prompt-injection indicators in context, tool results, and outputs. */
