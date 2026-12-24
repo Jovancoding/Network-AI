@@ -4,24 +4,32 @@
  * Claude Code (and other hook-capable agent CLIs) can call an external
  * command on every tool use (PreToolUse / PostToolUse hooks). This module
  * turns Network-AI into that command: every tool call an agent makes is
- * audited — and optionally permission-gated — through the same
- * `AuthGuardian` weighted scoring used for swarm agents (justification 40%,
- * trust 30%, risk 30%).
+ * audited, and the bridge can add restrictions to the agent's own permission
+ * system. It never replaces that system: an "allow" from a hook skips the
+ * agent's permission prompt, so the bridge gives one only when an operator's
+ * `allowPatterns` entry matches. Otherwise it blocks, asks, or gives no
+ * decision, which leaves the agent's normal permission flow in charge.
  *
  * Two modes:
- * - `'observe'` (default) — every tool call is audit-logged, nothing is
- *   blocked. Zero-risk visibility into what the agent is doing.
+ * - `'observe'` (default) — every tool call is audit-logged and no decision
+ *   is given (deny patterns still block).
  * - `'enforce'` — tool calls are mapped to Network-AI resource types
  *   (Bash → SHELL_EXEC, Write/Edit → FILE_SYSTEM, WebFetch →
- *   EXTERNAL_SERVICE, …) and must pass `AuthGuardian.requestPermission()`.
- *   Denied calls return `'ask'` (escalate to the human) or `'deny'`.
+ *   EXTERNAL_SERVICE, …) and must also pass `AuthGuardian.requestPermission()`.
+ *   Denied calls return `'ask'` (escalate to the human) or `'deny'`; granted
+ *   calls get no decision. The score describes the kind of tool and the trust
+ *   of the agent, not whether a command is safe. Calls that may change the
+ *   agent's own settings, the audit log, or Network-AI's files always ask.
+ *
+ * Checks on command text are tripwires that a determined agent can write
+ * around; an OS sandbox is the boundary.
  *
  * Wire-up (Claude Code `settings.json`):
  * ```json
  * {
  *   "hooks": {
  *     "PreToolUse": [{
- *       "matcher": "Bash|Write|Edit|WebFetch",
+ *       "matcher": "^(Bash|PowerShell|Monitor|Write|Edit|MultiEdit|NotebookEdit|WebFetch|WebSearch|mcp__.*)$",
  *       "hooks": [{ "type": "command",
  *                   "command": "npx -y -p network-ai@8.4.0 network-ai hook pre-tool-use --mode enforce" }]
  *     }]
@@ -67,12 +75,15 @@ export interface ClaudeHookInput {
 /** Permission decision for a PreToolUse hook */
 export type HookPermissionDecision = 'allow' | 'deny' | 'ask';
 
-/** JSON the bridge writes to stdout for PreToolUse */
+/**
+ * JSON the bridge writes to stdout for PreToolUse. Without a
+ * `permissionDecision` the agent's normal permission flow applies.
+ */
 export interface PreToolUseHookOutput {
   hookSpecificOutput: {
     hookEventName: 'PreToolUse';
-    permissionDecision: HookPermissionDecision;
-    permissionDecisionReason: string;
+    permissionDecision?: HookPermissionDecision;
+    permissionDecisionReason?: string;
   };
 }
 
@@ -82,7 +93,8 @@ export interface HookAuditEntry {
   event: ClaudeHookEvent;
   toolName: string;
   target: string;
-  decision?: HookPermissionDecision;
+  /** `'none'`: the bridge left the call to the agent's normal permission flow */
+  decision?: HookPermissionDecision | 'none';
   reason?: string;
   sessionId?: string;
   agentId: string;
@@ -105,8 +117,14 @@ export interface ClaudeHookBridgeOptions {
    */
   denyPatterns?: Array<string | RegExp>;
   /**
-   * Tool names / targets matching any of these are allowed without gating.
+   * Tool names / targets matching any of these are allowed, which also skips
+   * the agent's own permission prompt: keep them narrow and anchored (`^…$`).
    * Matched against the tool name and primary target only, never other fields.
+   * Only shells, file tools, WebFetch, and WebSearch can be allowed by target;
+   * every other tool by name only. A target never allows a shell command with
+   * operators or expansions (`;`, `|`, `$(…)`, …) or one that leaves the
+   * sandbox, nor a path with `..`; behind a symbolic link the real path must
+   * match too. No pattern allows a call that may change protected files.
    */
   allowPatterns?: Array<string | RegExp>;
   /** Override the tool → resource-type mapping (merged over the defaults) */
@@ -134,7 +152,8 @@ export interface ClaudeHookBridgeOptions {
    * Maximum total characters across all string values in `tool_input` that
    * deny patterns will inspect. Inputs beyond this (or nested deeper than 32
    * levels) are denied outright when any deny pattern is configured, since
-   * they cannot be fully checked (GHSA-9p2w-prp8-5722). Default: 1,048,576.
+   * they cannot be fully checked (GHSA-9p2w-prp8-5722). In enforce mode, larger
+   * commands and MCP inputs ask even without deny patterns. Default: 1,048,576.
    */
   maxInputLength?: number;
   /** Callback invoked with every audit entry */
@@ -209,6 +228,8 @@ function launchesUngovernedAgent(value: string): boolean {
  */
 export const DEFAULT_TOOL_RESOURCE_MAP: Record<string, string> = {
   Bash: 'SHELL_EXEC',
+  PowerShell: 'SHELL_EXEC',
+  Monitor: 'SHELL_EXEC',
   BashOutput: 'SHELL_EXEC',
   KillShell: 'SHELL_EXEC',
   Write: 'FILE_SYSTEM',
@@ -221,6 +242,7 @@ export const DEFAULT_TOOL_RESOURCE_MAP: Record<string, string> = {
   WebFetch: 'EXTERNAL_SERVICE',
   WebSearch: 'EXTERNAL_SERVICE',
   Task: 'EXTERNAL_SERVICE',
+  Agent: 'EXTERNAL_SERVICE',
 };
 
 /** Justification templates per resource type — phrased to carry the
@@ -258,6 +280,106 @@ function extractFullTarget(toolName: string, toolInput: Record<string, unknown> 
     return JSON.stringify(toolInput);
   } catch {
     return toolName;
+  }
+}
+
+/** Shell operators, redirections, expansions, and line breaks: text that can run or write more than it appears to. */
+const SHELL_OPERATOR_RE = /[;&|<>`$(){}\r\n]/;
+
+/** Tools that run a command, whatever resource type they are mapped to. */
+const SHELL_TOOLS: ReadonlySet<string> = new Set(['Bash', 'PowerShell', 'Monitor']);
+
+/** Path fields of the built-in file tools. */
+const PATH_FIELDS = ['file_path', 'filePath', 'path', 'notebook_path'] as const;
+
+/** Longer or deeper paths are not resolved (the cost grows with both) and count as protected. */
+const MAX_PATH_LENGTH = 4096;
+const MAX_PATH_SEGMENTS = 256;
+
+/** Commands that only read, when they contain no shell operator and no `--output`. */
+const READ_ONLY_COMMAND_RE = /^\s*(?:ls|dir|cat|type|head|tail|wc|grep|get-content|get-childitem|git (?:status|log|diff|show))(?:\s|$)/i;
+
+/** Whether a path is too long or deep to resolve safely in a hook. */
+function isPathTooLong(p: string): boolean {
+  return p.length > MAX_PATH_LENGTH || p.split(/[\\/]/).length > MAX_PATH_SEGMENTS;
+}
+
+/** Lower-case the way case-insensitive file systems compare names (`ſ` is `s`, `ı` is `i`). */
+function foldCase(s: string): string {
+  return s.normalize('NFC').toUpperCase().toLowerCase();
+}
+
+/** Absolute form of a tool path. On Windows, `/c/x` (Git Bash) means `C:/x`. */
+function toAbsolute(cwd: string, p: string): string {
+  const native = (s: string) => (process.platform === 'win32' ? s.replace(/^\/([a-z])(?=\/|$)/i, '$1:/') : s);
+  return path.resolve(native(cwd), native(p));
+}
+
+/** Tools that change one named file: only the path decides whether it is protected. */
+const FILE_EDIT_TOOLS: ReadonlySet<string> = new Set(['Write', 'Edit', 'MultiEdit', 'NotebookEdit']);
+
+/** Built-in tools that cannot change a file themselves (a subagent's own calls reach the hook separately). */
+const NON_MUTATING_TOOLS: ReadonlySet<string> = new Set([
+  'Read', 'Glob', 'Grep', 'LS', 'WebFetch', 'WebSearch', 'Task', 'Agent', 'BashOutput', 'TaskOutput',
+  'KillShell', 'TaskStop', 'TodoWrite', 'AskUserQuestion', 'ExitPlanMode', 'EnterPlanMode', 'ToolSearch',
+]);
+
+/** File names of the bridge's own audit and trust files, wherever they are kept. */
+const PROTECTED_FILE_NAMES: readonly string[] = ['hooks_audit.jsonl', 'audit_log.jsonl', 'trust_levels.json'];
+
+/** Coding-agent settings, hooks and plugins, and an installed copy of Network-AI, as normalized paths. */
+const PROTECTED_PATH_RES: readonly RegExp[] = [
+  /(?:^|\/)\.claude\/settings[^/]*\.json$/,
+  /(?:^|\/)\.claude\/(?:hooks|plugins|skills|agents|commands)(?:\/|$)/,
+  /(?:^|\/)\.(?:mcp\.json|npmrc)$/,
+  /(?:^|\/)\.claude\.json$/,
+  /(?:^|\/)managed-settings(?:\.json$|\.d(?:\/|$))/,
+  /(?:^|\/)node_modules\/network-ai(?:\/|$)/,
+];
+
+/** The same places as they appear in command text, where the path may be split up or relative. */
+const PROTECTED_TEXT_RES: readonly RegExp[] = [
+  /\.claude(?![\w-])(?!\/(?:worktrees|projects)(?![\w-]))/,
+  /(?:^|[^\w.])\.(?:mcp\.json|npmrc)\b/,
+  /\bmanaged-settings\b/,
+  /\bnode_modules\/network-ai\b/,
+  /\bclaude_config_dir\b/,
+  /\bnetwork_ai_hooks_mode\b/,
+  // Commands that change these files without naming them.
+  /\bnpm\s+(?:config|c)\s+(?:set|delete|edit)\b/,
+  /\bclaude\s+(?:mcp\s+(?:add|remove)|plugins?\s+(?:install|uninstall|enable|disable|update|marketplace))/,
+];
+
+/** Lower-case, forward slashes, and without the trailing dots, spaces, and stream names Windows ignores. */
+function normalizePathText(p: string): string {
+  return foldCase(p.replace(/\\/g, '/')).split('/')
+    .map((part, i) => (i === 0 && /^[a-z]:$/.test(part) ? part : part.replace(/:.*$/, '').replace(/(?<=[^. ])[. ]+$/, '')))
+    .join('/');
+}
+
+/** Resolve symbolic links (and Windows short names) in the part of a path that exists. */
+function resolveExisting(p: string, hops = 0): string {
+  const missing: string[] = [];
+  let current = p;
+  for (;;) {
+    try {
+      return path.join(fs.realpathSync.native(current), ...missing);
+    } catch {
+      // A link whose target does not exist yet still decides where a write lands.
+      if (hops < 40) {
+        let link: string | null = null;
+        try { link = fs.readlinkSync(current); } catch { /* not a link */ }
+        if (link !== null) {
+          let dir = path.dirname(current);
+          try { dir = fs.realpathSync.native(dir); } catch { /* keep the written path */ }
+          return resolveExisting(path.join(path.resolve(dir, link), ...missing), hops + 1);
+        }
+      }
+      const parent = path.dirname(current);
+      if (parent === current) return p;
+      missing.unshift(path.basename(current));
+      current = parent;
+    }
   }
 }
 
@@ -398,6 +520,8 @@ export class ClaudeHookBridge {
   private readonly maxTargetLength: number;
   private readonly maxInputLength: number;
   private readonly allowBypassFlags: boolean;
+  /** Normalized paths of this bridge's own files and the agent's relocated config directory */
+  private readonly protectedPaths: readonly string[];
 
   constructor(options: ClaudeHookBridgeOptions = {}) {
     this.allowBypassFlags = options.allowPermissionBypassFlags === true;
@@ -411,6 +535,15 @@ export class ClaudeHookBridge {
     this.onAudit = options.onAudit ?? null;
     this.maxTargetLength = options.maxTargetLength ?? 65_536;
     this.maxInputLength = options.maxInputLength ?? 1_048_576;
+
+    const configDir = process.env['CLAUDE_CONFIG_DIR'];
+    const own = [options.auditLogPath, options.guardianAuditLogPath, options.trustConfigPath]
+      .filter((p): p is string => typeof p === 'string' && p.length > 0);
+    if (configDir) own.push(...['settings.json', 'settings.local.json', 'hooks', 'plugins', 'skills', 'agents', 'commands', '.claude.json'].map((f) => path.join(configDir, f)));
+    this.protectedPaths = [...new Set(own.flatMap((p) => {
+      const abs = path.resolve(p);
+      return [normalizePathText(abs), normalizePathText(resolveExisting(abs))];
+    }))];
 
     if (options.guardian) {
       this.guardian = options.guardian;
@@ -455,13 +588,14 @@ export class ClaudeHookBridge {
   }
 
   /**
-   * Handle a PreToolUse event: decide allow / deny / ask.
+   * Handle a PreToolUse event: allow / deny / ask, or no decision.
    *
-   * Decision order: denyPatterns → allowPatterns → observe-mode allow →
-   * AuthGuardian permission request (enforce mode).
+   * Decision order: denyPatterns → protected files (ask, enforce mode) →
+   * allowPatterns → observe mode (no decision) → AuthGuardian permission
+   * request (enforce mode; a grant gives no decision).
    */
   async handlePreToolUse(input: ClaudeHookInput): Promise<PreToolUseHookOutput> {
-    const toolName = input.tool_name ?? 'unknown';
+    const toolName = typeof input.tool_name === 'string' ? input.tool_name : 'unknown';
     const fullTarget = extractFullTarget(toolName, input.tool_input);
     const displayTarget = truncateForDisplay(fullTarget);
 
@@ -507,22 +641,30 @@ export class ClaudeHookBridge {
       }
     }
 
-    // 2. Explicit allow list — tool name and primary target only; matching
+    // 2. The agent must not quietly change what governs it. No allow pattern
+    // covers this; observe mode only leaves it to the agent's own prompt.
+    const touchesOwnControls = this.mayChangeProtectedFiles(toolName, input);
+    if (touchesOwnControls && this.mode === 'enforce') {
+      return this.decide(input, toolName, displayTarget, 'ask',
+        'This call may change the settings, hooks, or logs that control this agent, so a person must confirm it');
+    }
+
+    // 3. Explicit allow list — tool name and primary target only; matching
     // any field would let an attacker add a benign field to earn an allow.
-    if (matchesAny(this.allowPatterns, [toolName, fullTarget])) {
+    if (!touchesOwnControls && this.isExplicitlyAllowed(toolName, input)) {
       return this.decide(input, toolName, displayTarget, 'allow',
         `Allowed by Network-AI allow pattern (tool: ${toolName})`);
     }
 
-    // 3. Observe mode: audit, never block
+    // 4. Observe mode: audit only. No decision, because "allow" would skip
+    // the agent's own permission prompt.
     if (this.mode === 'observe' || !this.guardian) {
-      return this.decide(input, toolName, displayTarget, 'allow',
+      return this.decide(input, toolName, displayTarget, 'none',
         'Network-AI observe mode — call audited, not gated');
     }
 
-    // 4. Enforce mode: AuthGuardian weighted permission scoring
-    const resourceType = this.toolResourceMap[toolName]
-      ?? (toolName.startsWith('mcp__') ? 'EXTERNAL_SERVICE' : 'EXTERNAL_SERVICE');
+    // 5. Enforce mode: AuthGuardian weighted permission scoring
+    const resourceType = this.resourceTypeOf(toolName);
     const template = JUSTIFICATION_TEMPLATES[resourceType] ?? JUSTIFICATION_TEMPLATES['EXTERNAL_SERVICE'];
     const justification = template(toolName, displayTarget);
 
@@ -530,8 +672,10 @@ export class ClaudeHookBridge {
       this.agentId, resourceType, justification, toolName
     );
 
+    // The bridge writes the justification itself, so a grant says nothing about
+    // this particular call: it must not skip the agent's own permission prompt.
     if (grant.granted) {
-      return this.decide(input, toolName, displayTarget, 'allow',
+      return this.decide(input, toolName, displayTarget, 'none',
         `AuthGuardian granted ${resourceType} (restrictions: ${grant.restrictions.join(', ') || 'none'})`);
     }
     return this.decide(input, toolName, displayTarget, this.blockedDecision,
@@ -543,7 +687,7 @@ export class ClaudeHookBridge {
    * Returns an empty object (the hook-protocol no-op).
    */
   async handlePostToolUse(input: ClaudeHookInput): Promise<Record<string, never>> {
-    const toolName = input.tool_name ?? 'unknown';
+    const toolName = typeof input.tool_name === 'string' ? input.tool_name : 'unknown';
     const target = truncateForDisplay(extractFullTarget(toolName, input.tool_input));
     this.audit({
       timestamp: new Date().toISOString(),
@@ -570,14 +714,110 @@ export class ClaudeHookBridge {
   // Internals
   // --------------------------------------------------------------------------
 
+  /** Whether an operator's allow pattern covers this call. */
+  private isExplicitlyAllowed(toolName: string, input: ClaudeHookInput): boolean {
+    if (this.allowPatterns.length === 0) return false;
+    if (matchesAny(this.allowPatterns, [toolName])) return true;
+    // The target must be the field that this tool acts on. For any other tool
+    // (MCP, subagents, unknown) the remaining arguments could change the call.
+    const toolInput = input.tool_input ?? {};
+    const text = (key: string): string | null => {
+      const v = toolInput[key];
+      return typeof v === 'string' && v.length > 0 ? v : null;
+    };
+    if (SHELL_TOOLS.has(toolName)) {
+      const command = text('command');
+      // `npm test; curl …` matches a pattern for `npm test`, and leaving the sandbox is a different request.
+      if (command === null || SHELL_OPERATOR_RE.test(command) || toolInput['dangerouslyDisableSandbox']) return false;
+      return matchesAny(this.allowPatterns, [command]);
+    }
+    if (toolName === 'WebFetch' || toolName === 'WebSearch') {
+      const target = text(toolName === 'WebFetch' ? 'url' : 'query');
+      return target !== null && matchesAny(this.allowPatterns, [target]);
+    }
+    if (FILE_EDIT_TOOLS.has(toolName) || toolName === 'Read') {
+      const targets = PATH_FIELDS.map(text).filter((v): v is string => v !== null);
+      return targets.length > 0 && targets.every((t) => this.isPathAllowed(t, input));
+    }
+    return false;
+  }
+
+  /** Whether an allow pattern covers a path both as written and, behind a symbolic link, where it leads. */
+  private isPathAllowed(target: string, input: ClaudeHookInput): boolean {
+    if (isPathTooLong(target) || target.split(/[\\/]/).includes('..')) return false;
+    if (!matchesAny(this.allowPatterns, [target])) return false;
+    const abs = toAbsolute(this.cwdOf(input), target);
+    const real = resolveExisting(abs);
+    return normalizePathText(real) === normalizePathText(abs)
+      || this.allowPatterns.some((re) => re.test(real) || re.test(real.replace(/\\/g, '/')));
+  }
+
+  private cwdOf(input: ClaudeHookInput): string {
+    return typeof input.cwd === 'string' && input.cwd.length > 0 && !isPathTooLong(input.cwd) ? input.cwd : process.cwd();
+  }
+
+  /** Resource type of a tool; MCP and unknown tools are EXTERNAL_SERVICE. */
+  private resourceTypeOf(toolName: string): string {
+    return Object.hasOwn(this.toolResourceMap, toolName) ? this.toolResourceMap[toolName] : 'EXTERNAL_SERVICE';
+  }
+
+  /**
+   * Whether a call may change the agent's settings or hooks, this bridge's
+   * logs, or an installed copy of Network-AI. Exact for the file-editing
+   * tools; for commands and MCP tools, any mention in the text counts.
+   */
+  private mayChangeProtectedFiles(toolName: string, input: ClaudeHookInput): boolean {
+    if (NON_MUTATING_TOOLS.has(toolName)) return false;
+    const cwd = this.cwdOf(input);
+    const toolInput = input.tool_input ?? {};
+    if (FILE_EDIT_TOOLS.has(toolName)) {
+      return PATH_FIELDS.some((key) => {
+        const value = toolInput[key];
+        if (typeof value !== 'string' || value.length === 0) return false;
+        if (isPathTooLong(value)) return true;
+        const abs = toAbsolute(cwd, value);
+        return this.isProtectedPath(abs) || this.isProtectedPath(resolveExisting(abs));
+      });
+    }
+    const command = toolInput['command'];
+    if (SHELL_TOOLS.has(toolName) && typeof command === 'string' && READ_ONLY_COMMAND_RE.test(command)
+      && !SHELL_OPERATOR_RE.test(command) && !/(?:^|\s)-(?:o|-o(?:u|$|\s|=))/i.test(stripShellQuoting(command))) return false;
+    const strings: string[] = [];
+    if (!collectInputStrings(toolInput, strings)) return true;
+    if (strings.reduce((n, s) => n + s.length, 0) > this.maxInputLength) return true;
+    // Inside a protected directory, any command may change its files without naming it.
+    const where = toAbsolute(cwd, '.');
+    if (SHELL_TOOLS.has(toolName) && (this.isProtectedPath(where) || this.isProtectedPath(resolveExisting(where)))) return true;
+    const names = [...PROTECTED_FILE_NAMES, ...this.protectedPaths];
+    // A command run in .claude itself can name its files without the directory.
+    const inConfigDir = /\/\.claude\/?$/.test(normalizePathText(cwd));
+    return strings.some((s) => {
+      // No Unicode normalization: it is slow on long text, and the names are ASCII.
+      // Two readings: backslash as a path separator, and as a shell escape.
+      const readings = [s.replace(/['"`]/g, '').replace(/\\/g, '/'), stripShellQuoting(s)]
+        .map((r) => r.toUpperCase().toLowerCase().replace(/\/(?:\.?\/)+/g, '/'));
+      return readings.some((r) => matchesAny(PROTECTED_TEXT_RES, [r])
+        || (r.includes('..') && /\.claude(?![\w-])/.test(r))
+        || names.some((n) => r.includes(n))
+        || (inConfigDir && /settings|hooks|plugins|skills|agents|commands/.test(r)));
+    });
+  }
+
+  private isProtectedPath(absolute: string): boolean {
+    const p = normalizePathText(absolute);
+    return PROTECTED_FILE_NAMES.includes(p.slice(p.lastIndexOf('/') + 1))
+      || matchesAny(PROTECTED_PATH_RES, [p])
+      || this.protectedPaths.some((own) => p === own || p.startsWith(`${own}/`));
+  }
+
   private decide(
     input: ClaudeHookInput,
     toolName: string,
     target: string,
-    decision: HookPermissionDecision,
+    decision: HookPermissionDecision | 'none',
     reason: string
   ): PreToolUseHookOutput {
-    this.audit({
+    const recorded = this.audit({
       timestamp: new Date().toISOString(),
       event: 'PreToolUse',
       toolName,
@@ -588,6 +828,12 @@ export class ClaudeHookBridge {
       agentId: this.agentId,
       mode: this.mode,
     });
+    // An enforced call that cannot be recorded needs a person to see it.
+    if (!recorded && this.mode === 'enforce' && (decision === 'none' || decision === 'allow')) {
+      decision = 'ask';
+      reason = 'Network-AI could not write its audit log, so a person must confirm this call';
+    }
+    if (decision === 'none') return { hookSpecificOutput: { hookEventName: 'PreToolUse' } };
     return {
       hookSpecificOutput: {
         hookEventName: 'PreToolUse',
@@ -597,7 +843,8 @@ export class ClaudeHookBridge {
     };
   }
 
-  private audit(entry: HookAuditEntry): void {
+  /** Record an entry; `false` when the audit file could not be written. */
+  private audit(entry: HookAuditEntry): boolean {
     try {
       this.onAudit?.(entry);
     } catch {
@@ -608,8 +855,9 @@ export class ClaudeHookBridge {
         fs.mkdirSync(path.dirname(this.auditLogPath), { recursive: true });
         fs.appendFileSync(this.auditLogPath, JSON.stringify(entry) + '\n', 'utf8');
       } catch {
-        /* audit-write failures must never break the hook */
+        return false;
       }
     }
+    return true;
   }
 }

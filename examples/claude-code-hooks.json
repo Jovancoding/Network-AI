@@ -1,13 +1,13 @@
 {
-  "$comment": "Claude Code hooks config — gate/audit every tool call through Network-AI's AuthGuardian. Merge the `hooks` block into ~/.claude/settings.json (or .claude/settings.json in a project). Modes: --mode observe (audit only, never blocks — default) or --mode enforce (weighted permission scoring; denied calls escalate to the human as 'ask'). Audit entries land in ./data/hooks_audit.jsonl.",
+  "$comment": "Claude Code hooks config — audit and restrict tool calls through Network-AI. The hook adds to Claude Code's permission prompts and does not replace them. Merge the `hooks` block into ~/.claude/settings.json (or .claude/settings.json in a project). Modes: --mode observe (audit only, default) or --mode enforce (weighted permission scoring; denied calls, and calls that may change Claude Code's settings or the audit log, escalate to the human as 'ask'). --deny patterns match text and can be written around; use a sandbox for an agent you do not trust. Audit entries land in ./data/hooks_audit.jsonl.",
   "hooks": {
     "PreToolUse": [
       {
-        "matcher": "Bash|Write|Edit|MultiEdit|NotebookEdit|WebFetch|WebSearch",
+        "matcher": "^(Bash|PowerShell|Monitor|Write|Edit|MultiEdit|NotebookEdit|WebFetch|WebSearch|mcp__.*)$",
         "hooks": [
           {
             "type": "command",
-            "command": "npx -y -p network-ai@8.4.0 network-ai hook pre-tool-use --mode enforce --deny \"rm -rf\" --deny \"git push --force\""
+            "command": "npx -y -p network-ai@8.4.0 network-ai hook pre-tool-use --mode enforce --deny \"\\brm\\s([^\\n]{0,200}\\s)?-(\\w*r|-recursive)\" --deny \"git push[^\\n]{0,200} (--force|-f)\""
           }
         ]
       }

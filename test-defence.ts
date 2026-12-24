@@ -539,13 +539,13 @@ async function testBypassFlags() {
   assert(await decision('codex --dangerously-bypass-approvals-and-sandbox exec x') === 'deny', '--dangerously-bypass-approvals-and-sandbox is denied');
   assert(await decision('claude --permission-mode bypassPermissions') === 'deny', '--permission-mode bypassPermissions is denied');
   assert(await decision('gemini --yolo') === 'deny', '--yolo is denied');
-  assert(await decision('ls -la') === 'allow', 'ordinary commands are unaffected');
+  assert(await decision('ls -la') === undefined, 'ordinary commands are unaffected');
   assert(await decision('codex "--yolo" exec x') === 'deny', 'a quoted bypass flag is denied');
   assert(await decision("claude --dangerously-skip-permission's' -p go") === 'deny' && await decision('claude --dangerously-skip-permission\\s') === 'deny', 'a bypass flag split by quotes or escapes is denied');
   assert(await decision('claude --permission-mode "bypass"Permissions') === 'deny', 'a quoted permission mode is denied');
   assert(await decision('F=--yo; codex ${F}lo exec x') === 'deny' && await decision('printf -- -%syolo - | xargs codex') === 'deny', 'agent arguments built by shell expansion are denied');
   assert(await decision('codex -s danger-full-access exec x') === 'deny' && await decision('gemini --approval-mode yolo') === 'deny', 'sandbox-off and yolo approval modes are denied');
-  assert(await decision('claude -p "fix the build"') === 'allow' && await decision('grep -n $PATTERN lib/claude-hooks.ts') === 'allow', 'ordinary agent use and mentions of agent names are unaffected');
+  assert(await decision('claude -p "fix the build"') === undefined && await decision('grep -n $PATTERN lib/claude-hooks.ts') === undefined, 'ordinary agent use and mentions of agent names are unaffected');
   const started = Date.now();
   await decision(';a=x '.repeat(12_000) + ';-'.repeat(2_000));
   await decision('\n'.repeat(50_000) + '$x');
@@ -556,7 +556,7 @@ async function testBypassFlags() {
   assert(await decision(nested) === 'deny', 'input too deeply nested to inspect is denied');
   const permissive = new ClaudeHookBridge({ mode: 'observe', allowPermissionBypassFlags: true });
   const out = await permissive.handlePreToolUse({ hook_event_name: 'PreToolUse', tool_name: 'Bash', tool_input: { command: 'claude --dangerously-skip-permissions' } });
-  assert(out.hookSpecificOutput.permissionDecision === 'allow', 'allowPermissionBypassFlags opts out');
+  assert(out.hookSpecificOutput.permissionDecision === undefined, 'allowPermissionBypassFlags opts out');
 }
 
 // ============================================================================

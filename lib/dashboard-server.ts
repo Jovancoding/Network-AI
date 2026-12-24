@@ -214,6 +214,14 @@ export class DashboardServer extends EventEmitter {
     return `${this.url}/login?token=${this.auth.createLoginToken(ttlMs)}`;
   }
 
+  /**
+   * Sign out every browser: ends all sessions, closes their WebSockets, and
+   * voids unused sign-in links. Clients that send the secret are not affected.
+   */
+  signOutAll(): void {
+    this.auth.endAllSessions();
+  }
+
   // --------------------------------------------------------------------------
   // REQUEST VALIDATION (GHSA-hr6v-mfxm-4438)
   // --------------------------------------------------------------------------
@@ -355,6 +363,14 @@ export class DashboardServer extends EventEmitter {
       lastSeq: 0,
     };
 
+    const drop = (code: number) => {
+      this.clients.delete(clientId);
+      try { socket.end(encodeWsClose(code)); } catch { /* closed */ }
+      socket.destroy();
+      this.emit('client:disconnected', clientId);
+    };
+    // Signing out, or the session expiring, closes the WebSockets it opened.
+    const release = this.auth.bindConnection(req, () => drop(1008));
     this.clients.set(clientId, client);
     this.emit('client:connected', clientId);
 
@@ -366,12 +382,6 @@ export class DashboardServer extends EventEmitter {
     // Bounded reader: oversized frames, unmasked frames, and floods close the connection (GHSA-vcpg-f7j9-7hrc).
     const reader = new WsFrameReader();
     const rate = new WsMessageRate();
-    const drop = (code: number) => {
-      this.clients.delete(clientId);
-      try { socket.end(encodeWsClose(code)); } catch { /* closed */ }
-      socket.destroy();
-      this.emit('client:disconnected', clientId);
-    };
     socket.on('data', (chunk: Buffer) => {
       let frames;
       try {
@@ -415,6 +425,7 @@ export class DashboardServer extends EventEmitter {
     });
 
     socket.on('close', () => {
+      release();
       this.clients.delete(clientId);
       this.emit('client:disconnected', clientId);
     });
@@ -489,6 +500,7 @@ export class DashboardServer extends EventEmitter {
   }
 
   private pingClients(): void {
+    this.auth.endExpiredSessions();
     for (const [id, client] of this.clients.entries()) {
       if (!client.alive) {
         this.clients.delete(id);

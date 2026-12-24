@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Security
+- **The Claude Code hook no longer skips Claude Code's permission prompt.** `ClaudeHookBridge` and `network-ai hook pre-tool-use` answered "allow" in observe mode and for every AuthGuardian grant, and Claude Code then ran the call without asking. Both now give no decision, so Claude Code's own rules and prompts apply. Only an `--allow` / `allowPatterns` match approves a call. If you relied on the hook to approve calls, add narrow `--allow` patterns.
+  - In enforce mode, calls that may change Claude Code's settings, hooks, plugins, skills, agents, or commands, `.mcp.json`, `.npmrc`, the audit log, or an installed copy of Network-AI always ask, and so does a call that cannot be written to the hook's audit log.
+  - Allow patterns approve by target only for shells, file tools, `WebFetch`, and `WebSearch`; other tools by name only. They no longer approve a shell command with operators or expansions, a command that leaves the sandbox, or a path with `..` or behind a symbolic link that leads outside the pattern.
+  - `PowerShell`, `Monitor`, and `Agent` are mapped to resource types. Update the `matcher` in your settings from the README: the old one did not cover them.
+  - `permissionDecision` and `permissionDecisionReason` in `PreToolUseHookOutput` are now optional, and audit entries record `none` when no decision was given.
+- **Signing out of a dashboard ends the session on the server.** `/logout` only cleared the browser's cookie, so a copy of it worked until it expired (12 hours). It now ends the session and closes its WebSockets, as expiry does too. `/logout?all=1` and `signOutAll()` on `ControlPlane`, `DashboardServer`, and `WorkTreeDashboard` end every session. Requests that a browser marks as coming from another site or port are refused.
+
 ## [8.4.0] - 2026-12-24
 
 ### Added

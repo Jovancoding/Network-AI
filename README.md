@@ -504,14 +504,14 @@ The plugin lives in its own folder, so the directory only reads plugin files:
 
 Validate locally with `claude plugin validate ./plugins/network-ai` and `claude plugin validate .` (marketplace).
 
-**Gate Claude Code itself with AuthGuardian (hooks).** Every tool call Claude Code makes — shell commands, file edits, web fetches — can be audited and permission-gated through the same weighted scoring (justification 40%, trust 30%, risk 30%) Network-AI applies to swarm agents:
+**Audit and restrict Claude Code itself (hooks).** Every tool call Claude Code makes (shell commands, file edits, web fetches) can be audited, and blocked or sent to you for confirmation. The hook adds to Claude Code's permission prompts and does not replace them:
 
 ```jsonc
 // .claude/settings.json — see examples/claude-code-hooks.json for the full config
 {
   "hooks": {
     "PreToolUse": [{
-      "matcher": "Bash|Write|Edit|WebFetch",
+      "matcher": "^(Bash|PowerShell|Monitor|Write|Edit|MultiEdit|NotebookEdit|WebFetch|WebSearch|mcp__.*)$",
       "hooks": [{ "type": "command",
                   "command": "npx -y -p network-ai@8.4.0 network-ai hook pre-tool-use --mode enforce" }]
     }]
@@ -519,7 +519,7 @@ Validate locally with `claude plugin validate ./plugins/network-ai` and `claude 
 }
 ```
 
-`--mode observe` (default) audits every call to `data/hooks_audit.jsonl` without blocking; `--mode enforce` maps tools to resource types (Bash → `SHELL_EXEC`, Write/Edit → `FILE_SYSTEM`, WebFetch → `EXTERNAL_SERVICE`) and requires an AuthGuardian grant — denied calls escalate to you as an interactive prompt. `--deny "rm -rf"` patterns hard-block regardless of mode and are matched against the tool name and **every** string field of the tool input (e.g. `Write.content`, `Edit.new_string`, MCP tool arguments). `--allow` patterns match only the tool name and primary target. Invalid or backtracking-prone patterns make the hook exit `2`, which Claude Code treats as a block, so a bad rule fails closed rather than silently disabling the deny list.
+`--mode observe` (default) audits every call to `data/hooks_audit.jsonl` and leaves the decision to Claude Code; `--mode enforce` also maps tools to resource types (Bash → `SHELL_EXEC`, Write/Edit → `FILE_SYSTEM`, WebFetch → `EXTERNAL_SERVICE`) and requires an AuthGuardian grant. Denied calls escalate to you as an interactive prompt, and granted calls still go through Claude Code's normal permission flow. The score reflects the kind of tool and the agent's trust level, not whether a command is safe. In enforce mode, calls that may change Claude Code's settings, hooks, plugins, skills, agents, or commands, `.mcp.json`, `.npmrc`, the audit log, or an installed copy of Network-AI always ask you. For commands and MCP tools a mention of these files is enough, except in simple read-only commands such as `ls` or `git status`, and any other command run inside one of these directories asks too. `--deny "rm -rf"` patterns hard-block regardless of mode and are matched against the tool name and **every** string field of the tool input (e.g. `Write.content`, `Edit.new_string`, MCP tool arguments). Only an `--allow` pattern makes the hook approve a call and skip Claude Code's prompt, so keep these narrow and anchored (`^npm test$`). They match the tool name, or the command, path, URL, or query of the built-in tools; MCP tools and subagents are approved by name only. A command with operators or expansions, a command that leaves the sandbox, and a path with `..` are never approved by their text. Checks on command text can be written around: for an agent you do not trust, use a sandbox as well. Invalid or backtracking-prone patterns make the hook exit `2`, which Claude Code treats as a block, so a bad rule fails closed rather than silently disabling the deny list.
 
 ---
 
