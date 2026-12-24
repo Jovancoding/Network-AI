@@ -888,7 +888,7 @@
         hoveredNode = tn.id;
         document.getElementById('ttTitle').textContent = tn.label;
         document.getElementById('ttStatus').textContent = tn.status;
-        document.getElementById('ttRole').textContent = tn.role + (principals[tn.id] ? ' for ' + principals[tn.id].join(', ') : '');
+        document.getElementById('ttRole').textContent = tn.role + (principals.has(tn.id) ? ' for ' + principals.get(tn.id).join(', ') : '');
         document.getElementById('ttAdapter').textContent = tn.adapter||'\u2014';
         document.getElementById('ttTokens').textContent = tn.tokensUsed+(tn.tokenBudget?' / '+tn.tokenBudget:'');
         document.getElementById('ttTask').textContent = tn.currentTask||'\u2014';
@@ -975,11 +975,11 @@
   }
 
   // ======= GOVERNANCE (display only) =======
-  var principals = Object.create(null);
+  var principals = new Map();
   function updateGovernance(g, replace) {
     if (!g) return;
-    if (replace) principals = Object.create(null);
-    for (var pk in (g.principals || {})) principals[pk] = g.principals[pk];
+    if (replace) principals = new Map();
+    Object.keys(g.principals || {}).forEach(function(k){ principals.set(k, g.principals[k]); });
     document.getElementById('govSection').style.display = '';
     var esc = (g.escalations || []).map(function(e){return { label: '[' + e.severity + '] ' + e.kind, summary: e.subject + ' (' + e.count + ')' + (e.mutedUntil ? ', muted until ' + new Date(e.mutedUntil).toLocaleString() : '') }});
     var ta = (g.taintedAgents || []).map(function(a){return { label: a, summary: 'has read tainted material' }});

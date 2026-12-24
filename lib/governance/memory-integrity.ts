@@ -169,7 +169,7 @@ const LIKE_OPEN = /<!--\s*escalation\b/i;
 /** A note as a section of a text file such as `MEMORY.md`, with the id and hash of its ledger entry. */
 export function escalationSection(noteId: string, content: string, escalation: LedgerHead): string {
   const open = `<!-- escalation ${noteId} ${escalation.seq} ${escalation.hash} -->`;
-  if (!OPEN.test(open) || /<!--\s*\/?\s*escalation\b/i.test(content)) throw new TypeError('escalationSection: invalid id, entry, or content');
+  if (!OPEN.test(open) || /<!--[\s/]*escalation\b/i.test(content)) throw new TypeError('escalationSection: invalid id, entry, or content');
   return `${open}\n${content.replace(/\r\n/g, '\n').trimEnd()}\n<!-- /escalation -->\n`;
 }
 

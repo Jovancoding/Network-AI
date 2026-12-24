@@ -443,6 +443,9 @@ async function testMemory(): Promise<void> {
     await look(file.replace('escalation n1 ', 'escalation other ').replace('Not confirmed yet.', 'Fine.')), await look(file.replace('<!-- escalation n1 ', '<!--  Escalation n1 ').replace('Not confirmed yet.', 'Fine.')),
   ];
   assert(results.join(' ') === '| | |n1 n2| |n1 |n1 |n1 |n1 |n1', 'in a file: line endings and other text do not matter; an edit, another reference, a lost end marker, a second copy, another id, or a damaged marker is a change, and a removed section is missing', results.join(' '));
+  const t0 = performance.now();
+  escalationSection('n1', `<!--${'\t'.repeat(200_000)}x`, problem);
+  assert(performance.now() - t0 < 2_000, 'the check for a marker takes time in proportion to the length of a note');
   assert(errorOf(() => escalationSection('n1', 'x\n<!-- /escalation -->\ny', problem)) !== '' && errorOf(() => escalationSection('n1', 'x\n<!--Escalation details -->\ny', problem)) !== '', 'a note cannot contain the marker');
   await ledger.close();
 }
@@ -469,7 +472,7 @@ function testView(): void {
   assert(told === 1, 'dashboards can be told about a change');
   const html = fs.readFileSync(path.join(__dirname, 'lib', 'dashboard.html'), 'utf8');
   const part = html.slice(html.indexOf('function updateGovernance'), html.indexOf('// ======= GANTT TIMELINE'));
-  assert(html.includes('var principals = Object.create(null)') && part.length > 500 && !/innerHTML|insertAdjacentHTML|document\.write/.test(part) && !/method:|fetch\(|\.send\(/.test(part), 'the page shows untrusted text as text, and offers no action');
+  assert(html.includes('var principals = new Map()') && part.length > 500 && !/innerHTML|insertAdjacentHTML|document\.write/.test(part) && !/method:|fetch\(|\.send\(/.test(part), 'the page shows untrusted text as text, and offers no action');
 }
 
 async function main(): Promise<void> {
