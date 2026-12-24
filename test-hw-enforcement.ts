@@ -980,10 +980,11 @@ function testStrictPosture(): void {
 
   const configRoot = { root: 'a'.repeat(64), pcr: 23 };
   const opts = { run: (() => ({ status: 0, stdout: '', stderr: '' })) as never, akName: 'ab'.repeat(8), expectChains: ['b'.repeat(64)] };
-  const script = (mode: string, extra = '') => spawnSync(process.execPath, ['-e', `require('ts-node/register');const {ShirudoAttestationVerifier}=require('./lib/perpetual/shirudo');new ShirudoAttestationVerifier({run:()=>({}),akName:'${opts.akName}',expectChains:${JSON.stringify(opts.expectChains)},configRoot:${JSON.stringify(configRoot)}${extra}});console.log('accepted')`], { cwd: __dirname, encoding: 'utf8', env: { ...process.env, ASI_STRICT_MODE: mode } });
+  const program = "require('ts-node/register');const {ShirudoAttestationVerifier}=require('./lib/perpetual/shirudo');new ShirudoAttestationVerifier({run:()=>({}),...JSON.parse(process.argv[1])});console.log('accepted')";
+  const script = (mode: string, extra: Record<string, unknown> = {}) => spawnSync(process.execPath, ['-e', program, JSON.stringify({ akName: opts.akName, expectChains: opts.expectChains, configRoot, ...extra })], { cwd: __dirname, encoding: 'utf8', env: { ...process.env, ASI_STRICT_MODE: mode } });
   const relaxed = script('');
   assert(relaxed.stdout.includes('accepted') && relaxed.stderr.includes('NAI_RESETTABLE_PCR'), 'an attestation bound to a resettable PCR warns');
-  assert(!script('enforce').stdout.includes('accepted') && script('enforce', ',allowResettablePcr:true').stdout.includes('accepted'), 'and is refused in strict mode, unless allowed for development');
+  assert(!script('enforce').stdout.includes('accepted') && script('enforce', { allowResettablePcr: true }).stdout.includes('accepted'), 'and is refused in strict mode, unless allowed for development');
 }
 
 async function testBtfReport(): Promise<void> {
