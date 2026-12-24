@@ -196,7 +196,10 @@ async function testPhasePipeline() {
         return { approved: true, approvedBy: 'admin' };
       },
     });
+    const timers = () => process.getActiveResourcesInfo().filter((r) => r === 'Timeout').length;
+    const timersBefore = timers();
     const result = await pipeline.run();
+    assert(timers() <= timersBefore, 'the approval timer ends with the decision');
     assert(result.success, 'Pipeline with approved gate succeeds');
     assert(approvals.includes('review'), 'Approval callback was called for review phase');
     assert(result.phases[1].status === 'approved', 'Review phase status is approved');

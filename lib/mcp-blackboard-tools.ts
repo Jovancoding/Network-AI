@@ -15,6 +15,10 @@
  */
 
 import { packValue } from './plain-data';
+import type { LineageEntry, LineageTracker } from './governance/lineage';
+
+/** What the tools need of a `LineageTracker`. */
+export type McpLineage = Pick<LineageTracker, 'readEntry' | 'wroteEntry' | 'commitProblem'>;
 
 // ============================================================================
 // TYPES (MCP-compatible, no external dependency required)
@@ -202,7 +206,13 @@ export const BLACKBOARD_TOOL_DEFINITIONS: MCPToolDefinition[] = [
  * ```
  */
 export class BlackboardMCPTools {
-  constructor(private readonly blackboard: IBlackboard) {}
+  /**
+   * @param options.lineage  Records what each agent reads and writes through
+   *   these tools, and refuses a write by an agent that has read tainted
+   *   material (`LineageTracker`). `agent_id` must be authenticated by the
+   *   server for this to mean anything.
+   */
+  constructor(private readonly blackboard: IBlackboard, private readonly options: { lineage?: McpLineage } = {}) {}
 
   /** Returns all MCP tool definitions for this blackboard instance. */
   getDefinitions(): MCPToolDefinition[] {
@@ -237,6 +247,11 @@ export class BlackboardMCPTools {
   // Tool implementations
   // --------------------------------------------------------------------------
 
+  /** An agent has read what it gets back, with every value. */
+  private _observe(agentId: string, entries: readonly unknown[]): void {
+    if (this.options.lineage) for (const e of entries) if (e) this.options.lineage.readEntry(agentId, e as LineageEntry);
+  }
+
   private _read(args: Record<string, unknown>): BlackboardToolResult {
     const key     = this._requireString(args, 'key');
     const agentId = this._requireString(args, 'agent_id');
@@ -244,11 +259,13 @@ export class BlackboardMCPTools {
     // Use scoped snapshot if available for access control
     if (this.blackboard.getScopedSnapshot) {
       const scoped = this.blackboard.getScopedSnapshot(agentId);
-      const entry = (scoped as Record<string, unknown>)[key] ?? null;
+      const entry = Object.prototype.hasOwnProperty.call(scoped, key) ? (scoped as Record<string, unknown>)[key] ?? null : null;
+      this._observe(agentId, [entry]);
       return { ok: true, tool: 'blackboard_read', data: packValue(entry).value };
     }
 
     const entry = this.blackboard.read(key);
+    this._observe(agentId, [entry]);
     return { ok: true, tool: 'blackboard_read', data: packValue(entry).value };
   }
 
@@ -268,7 +285,10 @@ export class BlackboardMCPTools {
       value = rawValue;
     }
 
+    const tainted = this.options.lineage?.commitProblem(agentId) ?? null;
+    if (tainted) return { ok: false, tool: 'blackboard_write', error: `Refused: ${tainted}` };
     const entry = this.blackboard.write(key, value, agentId, ttl, agentToken);
+    this.options.lineage?.wroteEntry(agentId, entry);
     return { ok: true, tool: 'blackboard_write', data: entry };
   }
 
@@ -285,6 +305,7 @@ export class BlackboardMCPTools {
 
     let keys = Object.keys(snapshot);
     if (prefix) keys = keys.filter(k => k.startsWith(prefix));
+    this._observe(agentId, keys.map(k => snapshot[k]));
 
     return {
       ok: true,
@@ -355,9 +376,10 @@ export function registerBlackboardTools(
       metadata?: { description?: string; inputSchema?: Record<string, unknown> }
     ): void;
   },
-  blackboard: IBlackboard
+  blackboard: IBlackboard,
+  options: { lineage?: McpLineage } = {},
 ): BlackboardMCPTools {
-  const tools = new BlackboardMCPTools(blackboard);
+  const tools = new BlackboardMCPTools(blackboard, options);
   for (const def of tools.getDefinitions()) {
     mcpAdapter.registerTool(
       def.name,

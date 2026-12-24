@@ -23,7 +23,7 @@ export const GROUP_ID = /^[0-9a-f]{64}$/;
 const DIRECTIVE_ID = /^[0-9a-f]{32}$/;
 const DAY_MS = 24 * 60 * 60 * 1000;
 /** Longest lifetime of a directive, by kind. */
-export const MAX_DIRECTIVE_MS = Object.freeze({ instruction: 90 * DAY_MS, mute: 7 * DAY_MS, 'mute-critical': DAY_MS, revoke: 90 * DAY_MS });
+export const MAX_DIRECTIVE_MS = Object.freeze({ instruction: 90 * DAY_MS, mute: 7 * DAY_MS, 'mute-critical': DAY_MS, revoke: 90 * DAY_MS, 'clear-taint': DAY_MS });
 
 /** Whose agents an instruction covers. */
 export type DirectiveScope =
@@ -38,7 +38,9 @@ export type DirectiveBody =
   /** Send no alerts for one escalation group. Everything is still recorded and listed in the digest. */
   | { kind: 'mute'; group: string; includeCritical?: true }
   /** End another directive early */
-  | { kind: 'revoke'; target: string };
+  | { kind: 'revoke'; target: string }
+  /** Clear the taint of the named entries and messages (`LineageTracker`) */
+  | { kind: 'clear-taint'; ids: readonly string[] };
 
 /** The signed part of a directive. */
 export interface Directive {
@@ -90,6 +92,8 @@ function bodyProblem(b: DirectiveBody): string | null {
       return only('kind', 'group', 'includeCritical');
     case 'revoke':
       return typeof b.target === 'string' && DIRECTIVE_ID.test(b.target) ? only('kind', 'target') : 'target must be a directive id';
+    case 'clear-taint':
+      return Array.isArray(b.ids) && b.ids.length > 0 && b.ids.length <= 10_000 && b.ids.every((i) => typeof i === 'string' && GROUP_ID.test(i)) ? only('kind', 'ids') : 'ids must list 1-10,000 entries or messages';
     default:
       return 'unknown kind';
   }

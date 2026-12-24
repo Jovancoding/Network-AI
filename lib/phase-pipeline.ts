@@ -346,13 +346,15 @@ export class PhasePipeline {
         } else if (this.options.onApproval) {
           const timeoutMs = this.options.approvalTimeoutMs ?? 300_000;
           const timeoutError = new Error(`Approval timeout: phase "${phaseDef.name}" did not receive a decision within ${timeoutMs}ms`);
+          let timer: ReturnType<typeof setTimeout> | undefined;
           approval = await Promise.race([
             this.options.onApproval(phaseDef.name, phaseResult, pipelineCtx),
-            new Promise<never>((_, reject) => setTimeout(() => reject(timeoutError), timeoutMs)),
+            new Promise<never>((_, reject) => { timer = setTimeout(() => reject(timeoutError), timeoutMs); }),
           ]).catch((err: unknown) => ({
             approved: false as const,
             reason: err instanceof Error ? err.message : 'Approval callback failed',
           }));
+          clearTimeout(timer);
         } else {
           // No approval handler and not auto-approved → reject by default
           approval = { approved: false, reason: 'No approval callback configured' };

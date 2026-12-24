@@ -10,6 +10,7 @@
  */
 
 import { EventEmitter } from 'events';
+import type { GovernanceView } from './governance/view';
 
 // ============================================================================
 // TYPES
@@ -106,6 +107,7 @@ export type TopologyEventType =
   | 'agent:task'
   | 'agent:tokens'
   | 'edge:added'
+  | 'governance'
   | 'edge:removed'
   | 'snapshot'
   | 'clear';
@@ -130,6 +132,8 @@ export interface TopologySnapshot {
   timeline: TimelineSpan[];
   /** Agent clusters for scaled views (optional, populated by server) */
   clusters?: AgentCluster[];
+  /** Whom agents work for, what is tainted, and open escalations (with the `governance` option) */
+  governance?: GovernanceView;
 }
 
 /** Events emitted by TopologyTracker */
@@ -156,6 +160,8 @@ export interface TopologyTrackerOptions {
   edgeTtlMs?: number;
   /** Maximum timeline spans to retain (default: 50000) */
   maxTimelineSpans?: number;
+  /** Adds governance state to snapshots; see `governanceView()` */
+  governance?: (agentIds: readonly string[]) => GovernanceView;
 }
 
 // ============================================================================
@@ -258,6 +264,8 @@ export interface TopologyDelta {
   attention: AttentionPanel;
   /** Only new timeline spans since sinceSeq */
   timelineAdded: TimelineSpan[];
+  /** As in a snapshot, with `principals` only of the changed agents */
+  governance?: GovernanceView;
   /** Aggregated clusters (sent with every delta for up-to-date cluster view) */
   clusters?: AgentCluster[];
 }
@@ -295,6 +303,7 @@ export class TopologyTracker extends EventEmitter {
   private readonly maxEdges: number;
   private readonly edgeTtlMs: number;
   private readonly maxTimelineSpans: number;
+  private readonly governance: TopologyTrackerOptions['governance'];
   private timelineSpans: TimelineSpan[] = [];
   private deltaNodesChanged: Set<string> = new Set();
   private deltaNodesRemoved: Set<string> = new Set();
@@ -308,6 +317,7 @@ export class TopologyTracker extends EventEmitter {
     this.maxEdges = options?.maxEdges ?? 5000;
     this.edgeTtlMs = options?.edgeTtlMs ?? 0;
     this.maxTimelineSpans = options?.maxTimelineSpans ?? 50000;
+    this.governance = options?.governance;
   }
 
   // --------------------------------------------------------------------------
@@ -764,6 +774,8 @@ export class TopologyTracker extends EventEmitter {
       phase: this.computePhase(),
       attention: this.computeAttention(),
       timelineAdded: timelineAdded.map(s => ({ ...s })),
+      // `principals` only of the changed agents
+      ...this.governanceState(nodesChanged.map((n) => n.id)),
     };
   }
 
@@ -803,6 +815,7 @@ export class TopologyTracker extends EventEmitter {
       phase: this.computePhase(),
       attention: this.computeAttention(),
       timeline: this.getTimelineSpans(),
+      ...this.governanceState(),
     };
     this.pushEvent('snapshot', {});
     this.emit('snapshot', snap);
@@ -825,7 +838,21 @@ export class TopologyTracker extends EventEmitter {
       phase: this.computePhase(),
       attention: this.computeAttention(),
       timeline: this.getTimelineSpans(),
+      ...this.governanceState(),
     };
+  }
+
+  /** Tell the dashboards that taint or escalations changed. Call it from `onEvent` of a `LineageTracker`, or on a timer. */
+  governanceChanged(): void {
+    this.pushEvent('governance', {});
+  }
+
+  private governanceState(agentIds: readonly string[] = [...this.nodes.keys()]): { governance?: GovernanceView } {
+    try {
+      return this.governance ? { governance: this.governance(agentIds) } : {};
+    } catch {
+      return {};
+    }
   }
 
   /**

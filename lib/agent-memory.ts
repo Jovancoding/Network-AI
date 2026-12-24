@@ -127,6 +127,11 @@ export class EpisodicMemory {
     return this.entries.delete(id);
   }
 
+  /** Copies of all entries, without counting as access (for `MemoryIntegrityCheck`). */
+  list(): { id: string; content: string }[] {
+    return [...this.entries.values()].map((e) => ({ id: e.id, content: e.content }));
+  }
+
   /** Clear all entries */
   clear(): void {
     this.entries.clear();
@@ -256,6 +261,11 @@ export class ProceduralMemory {
     return this.entries.size;
   }
 
+  /** Copies of all entries, without counting as access (for `MemoryIntegrityCheck`). */
+  list(): { id: string; content: string }[] {
+    return [...this.entries.values()].map((e) => ({ id: e.id, content: e.content }));
+  }
+
   /** Clear all patterns */
   clear(): void {
     this.entries.clear();
@@ -355,6 +365,11 @@ export class SharedLongTermMemory {
     return this.entries.size;
   }
 
+  /** Copies of all entries, without counting as access (for `MemoryIntegrityCheck`). */
+  list(): { id: string; content: string }[] {
+    return [...this.entries.values()].map((e) => ({ id: e.id, content: e.content }));
+  }
+
   /** Clear all entries */
   clear(): void {
     this.entries.clear();
@@ -406,6 +421,11 @@ export class AgentMemory {
     this.episodic = options.episodic ?? new EpisodicMemory();
     this.procedural = options.procedural ?? new ProceduralMemory();
     this.shared = options.shared ?? new SharedLongTermMemory();
+  }
+
+  /** Id and content of every entry in all layers. Unlike a recall this changes no score. */
+  export(): { id: string; content: string }[] {
+    return [...this.episodic.list(), ...this.procedural.list(), ...this.shared.list()];
   }
 
   /** Recall across all layers, merged and ranked by score */

@@ -36,7 +36,7 @@ export interface QuarantineTarget {
 
 /** Outcome of one containment step. */
 export interface QuarantineStep {
-  step: 'governor' | 'lease' | 'directory' | 'egress' | 'credentials' | 'freeze';
+  step: 'governor' | 'lease' | 'directory' | 'egress' | 'credentials' | 'freeze' | 'lineage';
   ok: boolean;
   error?: string;
 }
@@ -77,6 +77,8 @@ export interface QuarantineOptions {
   /** Freeze the agent's host process (cgroup v2 `cgroup.freeze`, `docker pause`); `thaw` runs on release */
   freeze?: (target: QuarantineTarget) => void | Promise<void>;
   thaw?: (record: QuarantineRecord) => void | Promise<void>;
+  /** `LineageTracker`: everything the agent wrote, and everything derived from it, is tainted. A release does not clear it. */
+  lineage?: { taintAgent(agentId: string, reason?: string): unknown; releaseAgent(agentId: string): void };
   /** Operator public key that signs releases (hybrid PQ) */
   operatorPublicKey: PublicKeyLike;
   onEvent?: (event: QuarantineEvent) => void;
@@ -192,6 +194,8 @@ export class QuarantineManager {
     const o = this.options;
     // Cheapest, most local step first: the governor stops new actions in this process immediately.
     if (o.governor) await run('governor', () => o.governor!.halt(t.agentId, `quarantined: ${reason}`));
+    // Before anybody can commit something based on what the agent wrote.
+    if (o.lineage) await run('lineage', () => { o.lineage!.taintAgent(t.agentId, reason); });
     if (o.egress && t.runId) await run('egress', () => o.egress!.blockRun(t.runId!, `quarantined: ${reason}`));
     if (o.leases && t.runId) {
       await run('lease', () => {
@@ -248,6 +252,7 @@ export class QuarantineManager {
     this.active.delete(rec.agentId);
     const o = this.options;
     try { o.governor?.release(rec.agentId); } catch { /* recorded by the caller's audit through the event below */ }
+    try { o.lineage?.releaseAgent(rec.agentId); } catch { /* idem */ }
     if (rec.runId) {
       try { o.egress?.unblockRun(rec.runId); } catch { /* idem */ }
     }

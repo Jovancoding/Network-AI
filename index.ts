@@ -1226,9 +1226,9 @@ export type {
 export type { OpenClawSkill, SkillContext, SkillResult } from './lib/orchestrator-types';
 
 // Phase 3: Priority & Preemption types
-export type { ConflictResolutionStrategy, AgentPriority, LockedBlackboardOptions, LockedBlackboardAsiOptions, BlackboardEntryMetadata, AssuranceCommitCheck, AssuranceReviewer } from './lib/locked-blackboard';
+export type { ConflictResolutionStrategy, AgentPriority, LockedBlackboardOptions, LockedBlackboardAsiOptions, BlackboardEntryMetadata, AssuranceCommitCheck, AssuranceReviewer, BlackboardLineage } from './lib/locked-blackboard';
 // LockedBlackboard WAL / sweep public API
-export { LockedBlackboard, AssuranceRequiredError, detectNetworkFilesystem } from './lib/locked-blackboard';
+export { LockedBlackboard, AssuranceRequiredError, TaintedWriteError, detectNetworkFilesystem } from './lib/locked-blackboard';
 export { packValue, unpackValue } from './lib/plain-data';
 export type { PackedValue, ValueTypes } from './lib/plain-data';
 

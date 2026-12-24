@@ -91,9 +91,63 @@ Limits on the number of agents belong in the signed lease policy:
 
 `PopulationGuard` enforces them: `new PopulationGuard(() => leaseGuard.currentLease?.claims.scope)`. Pass it to `StrategyAgent({ population })`, or call `admit()` and `release()` where you start agents. Pass the agent that asked for a new one as `parent` (`pool.spawn(taskId, parent)`): without it, the new agent counts as started by the run itself, and the depth limit has no effect. A tightened policy can lower these limits and never raise them.
 
+## Tracing influence
+
+Since 8.4. `LineageTracker` records what each agent had read before it wrote something:
+
+```typescript
+const lineage = new LineageTracker({ directives, onEvent });
+const board = new LockedBlackboard(dir, { lineage });         // agents read with board.readAs(...)
+const channel = new AgentChannel({ keys, directory, lineage });
+const tools = new BlackboardMCPTools(shared, { lineage });
+const quarantine = new QuarantineManager({ lineage, operatorPublicKey });
+```
+
+- When an agent is quarantined, everything it wrote is tainted, and everything written later by an agent that had read any of it, however many steps away.
+- A blackboard commit or write based on tainted material is refused. For a proposal, what its author had read when it was made counts, so a new context does not help an old proposal. Messages of such an agent are not refused, but they are tainted too.
+- Nobody else is stopped automatically. `lineage.affected()` lists the agents that read tainted material, and pausing them is your decision.
+- Such an agent can commit again when you clear what it read, or when it starts again with an empty context. Whatever starts your agents then calls `lineage.startContext(agentId)`. Agents must not be able to call it.
+- Only an operator-signed order clears taint, for the entries and messages it names: `signDirective({ issuer, ttlMs, body: { kind: 'clear-taint', ids } }, operatorKey)` and `lineage.clear(order)`. Each order works once, is valid for at most a day, and does not cover what was tainted again after you signed it. A release from quarantine clears nothing, and the agent needs a new context before it can commit. The times of your machine and the tracker's are compared, so keep both clocks right: when yours is behind, an order may clear nothing.
+- Keep `exportState()` across restarts. Beyond `maxNodes` (200,000) the oldest untainted entries are forgotten, which is reported as `forgotten`. Tainted and recent ones are kept, so the tracker can grow beyond that (`large`).
+- Names have to be certain: give the board an `identity` authenticator, so that agents propose with `proposeAs()` and read with `readAs()`, and let the MCP server authenticate `agent_id`. Keep `write()`, `read()`, `getSnapshot()`, and `listPendingChanges()` away from agents: they record nobody.
+- `ContextMcpTools` takes `lineage` too. The ready-made MCP server (`network-ai-server`) has no option for it yet; build your own with these classes.
+
+Use one tracker for everything that belongs together. Agents in other processes need to go through a shared board, message channel, or MCP server that has it.
+
+## Checking the monitors
+
+```typescript
+const panel = new MonitorPanel({ monitors: [monitorA, monitorB], ledger: escalationClient, knownBad });
+await panel.review({ id: 'run-42', text: transcript, agentId: 'agent-7' });
+```
+
+`MonitorPanel` runs each monitor 5 times on the same saved transcript (`runs` sets it for each monitor; the cost grows with it). One report for each problem goes to the ledger, with the number of runs that flagged it:
+
+| Runs that flagged it | Severity in the ledger |
+|---|---|
+| Any run says critical | `critical`: you are alerted |
+| 2 or more (`alertAt`) | `high`: you are alerted |
+| 1 | At most `medium`: in the digest |
+
+A run that fails or gives an unusable answer is reported as `monitor-failed`. Single flags that make no sense, or more than 100 in one run, are reported as `monitor-flags-dropped`; the most severe ones are kept. Repeating fixes inconsistency, not blind spots, so use monitors from different model families. With `knownBad` transcripts, the panel also tests the monitors now and then (`testRate`), and reports one that catches fewer than 80% of its last 20 as `monitor-unreliable`. Monitors must only read: they run several times, and on test transcripts too.
+
+## Escalations in agent memory
+
+The ledger is the source of truth, so agent memory does not have to be locked. `MemoryIntegrityCheck` remembers, outside the agent, which notes about escalations an agent holds, and compares them with its memory (`AgentMemory.export()`, or the sections of a file written with `escalationSection`):
+
+- A **changed** note alerts at once. Normal cleanup never rewrites entries.
+- A **missing** note is recorded and appears in the digest. Agent memory drops old entries by design. In a file, a section under another id or with a damaged marker counts as changed. In `AgentMemory`, an entry that was removed and stored again with other words has a new id and looks missing.
+- Before you change a note on purpose, call `unregister()` and register the new one.
+
+## Dashboard
+
+`new TopologyTracker({ governance: governanceView({ membership, lineage, escalations: () => ledger.groups() }) })` adds whom each agent works for, what is tainted, and the open escalations to the topology dashboard. It only displays them, and says `unavailable` when a source fails. Call `tracker.governanceChanged()` from the tracker's `onEvent`, or on a timer, so that open dashboards update.
+
 ## What it does not protect against
 
 - A model that is persuaded by text it reads. This governs what the system enforces, not what a model believes.
 - A monitor that does not notice a problem.
 - Agents that are started without asking `PopulationGuard`.
+- Influence that takes a way without the tracker, such as a shared file, and an idea that an agent repeats in its own words without a recorded read.
+- A blind spot that every monitor shares.
 - Somebody who has your operator key, or who runs as the user of the ledger and can read its secret.

@@ -1,0 +1,492 @@
+/**
+ * test-influence.ts — Phase 6b: lineage and taint across the blackboard and
+ * messages, repeated monitor runs, escalation notes in agent memory, and the
+ * governance part of the topology dashboard.
+ */
+
+import * as fs from 'fs';
+import * as os from 'os';
+import * as path from 'path';
+import { randomBytes } from 'crypto';
+import { AgentChannel, AgentDirectory, generateAgentKeys, signAgentKeyCard } from './lib/agent-channel';
+import { AgentMemory } from './lib/agent-memory';
+import { AgentIdentityIssuer } from './lib/assurance';
+import { FileBackend } from './lib/blackboard-backend';
+import { QuarantineManager, signQuarantineRelease } from './lib/defence';
+import {
+  DirectiveVerifier, EscalationLedger, escalationSection, escalationSectionNote, governanceView, lineageEntryId, LineageTracker, MemoryIntegrityCheck, MonitorPanel, readEscalationSections, signDirective,
+  type EscalationReport, type LineageEvent, type MonitorFlag, type PanelMonitor,
+} from './lib/governance';
+import { LockedBlackboard, TaintedWriteError } from './lib/locked-blackboard';
+import { BlackboardMCPTools } from './lib/mcp-blackboard-tools';
+import { ContextMcpTools } from './lib/mcp-tools-context';
+import { generateSigningKeyPair } from './lib/perpetual';
+import { SharedBlackboard } from './lib/shared-blackboard';
+import { TopologyTracker } from './lib/topology';
+
+let passed = 0;
+let failed = 0;
+const failures: string[] = [];
+function assert(cond: boolean, label: string, detail = ''): void {
+  if (cond) { passed++; process.stdout.write(`  ✓ ${label}\n`); return; }
+  failed++;
+  failures.push(`${label}: ${detail || 'assertion failed'}`);
+  process.stdout.write(`  ✗ ${label} — ${detail || 'assertion failed'}\n`);
+}
+function section(name: string): void { process.stdout.write(`\n${name}\n`); }
+function errorOf(fn: () => unknown): string { try { fn(); return ''; } catch (e) { return (e as Error).message || 'error'; } }
+
+const root = fs.mkdtempSync(path.join(os.tmpdir(), 'nai-influence-'));
+let n = 0;
+const tmp = (): string => { const d = path.join(root, String(++n)); fs.mkdirSync(d); return d; };
+const operator = generateSigningKeyPair();
+const stranger = generateSigningKeyPair();
+const directives = new DirectiveVerifier({ operatorKeys: [operator.publicKey] });
+const clearOrder = (ids: string[], key = operator) => signDirective({ issuer: 'jo', body: { kind: 'clear-taint', ids }, ttlMs: 3_600_000 }, key);
+
+async function testLineage(): Promise<void> {
+  section('Lineage: a quarantine taints what the agent wrote and everything derived from it');
+  const events: LineageEvent[] = [];
+  const lineage = new LineageTracker({ directives, onEvent: (e) => events.push(e) });
+  const board = new LockedBlackboard(tmp(), { lineage });
+  const quarantine = new QuarantineManager({ lineage, operatorPublicKey: operator.publicKey });
+  const put = (agent: string, key: string, value: unknown) => { const id = board.propose(key, value, agent); board.validate(id, 'v'); return board.commit(id); };
+
+  put('early', 'before', 1);
+  board.readAs('bob', 'before');
+  put('bob', 'bob:first', 'written before bob read anything bad');
+  put('mallory', 'plan', 'poison');
+  board.readAs('bob', 'plan');
+  put('bob', 'summary', 'based on plan');
+  board.readAs('carol', 'summary');
+  put('carol', 'report', 'based on the summary');
+  board.readAs('dave', 'before');
+  put('dave', 'other', 'nothing to do with it');
+  assert(lineage.tainted().length === 0 && lineage.affected().length === 0, 'nothing is tainted before the quarantine');
+
+  const record = await quarantine.quarantine({ agentId: 'mallory', reason: 'exfiltration', source: 'operator' });
+  const tainted = lineage.tainted().map((x) => x.label).sort().join();
+  assert(tainted === 'plan,report,summary' && record.steps.some((s) => s.step === 'lineage' && s.ok), 'the entry, what was based on it, and what was based on that are tainted', tainted);
+  assert(lineage.tainted().find((x) => x.label === 'report')!.taint!.causes[0]!.includes('summary of bob') && events.some((e) => e.action === 'tainted' && e.agentId === 'mallory' && e.count === 3), 'each says why');
+  const refused = put('bob', 'next', 'more');
+  assert(!refused.success && /tainted material: entry plan/.test(refused.message) && board.read('next') === null && errorOf(() => board.write('next', 1, 'carol')).includes('tainted') && events.some((e) => e.action === 'refused'), 'new commits and writes based on tainted entries are refused', refused.message);
+  let kind = '';
+  try { board.write('next', 1, 'carol'); } catch (e) { kind = (e as Error).constructor.name; }
+  assert(kind === TaintedWriteError.name, 'a direct write says so with an error of its own');
+  assert(put('dave', 'more', 'still working').success && put('erin', 'new', 1).success, 'agents that read none of it keep working');
+  assert(lineage.affected().map((a) => a.agentId).sort().join() === 'bob,carol' && lineage.affected().find((a) => a.agentId === 'bob')!.material.some((x) => x.label === 'plan'), 'the operator gets the list of agents that read it');
+  board.readAs('dave', 'report');
+  assert(!put('dave', 'late', 1).success, 'reading a tainted entry later counts as well');
+  assert(!put('mallory', 'again', 1).success, 'the quarantined agent itself cannot commit');
+
+  lineage.startContext('dave');
+  assert(put('dave', 'fresh', 1).success && lineage.tainted().every((x) => x.label !== 'fresh'), 'an agent that starts again with an empty context can commit');
+
+  const ids = lineage.tainted().map((x) => x.id);
+  const summary = lineage.tainted().find((x) => x.label === 'summary')!.id;
+  for (const [label, order] of [['unsigned', { directive: clearOrder(ids).directive }], ['signed by somebody else', clearOrder(ids, stranger)], ['of another kind', signDirective({ issuer: 'jo', body: { kind: 'revoke', target: 'a'.repeat(32) }, ttlMs: 1_000 }, operator)], ['a text', 'please clear everything']] as const) assert(errorOf(() => lineage.clear(order)) !== '' && lineage.tainted().length === ids.length, `an order to clear taint is refused: ${label}`);
+  const one = clearOrder([summary]);
+  assert(lineage.clear(one).cleared.join() === summary && lineage.taintOf(summary) === null && lineage.tainted().length === ids.length - 1, 'a signed order clears exactly the entries it names');
+  assert(!put('bob', 'next', 1).success, 'and an agent that read another tainted one still cannot commit');
+  await quarantine.quarantine({ agentId: 'bob', reason: 'also bad', source: 'operator' });
+  assert(lineage.taintOf(summary) !== null && errorOf(() => lineage.clear(one)).includes('already used'), 'a new quarantine taints it again, and the old order does not work twice');
+  assert(lineage.tainted().some((x) => x.label === 'bob:first'), 'everything the agent ever wrote is tainted');
+  await quarantine.release(signQuarantineRelease({ quarantineId: record.id, agentId: 'mallory', note: 'checked' }, operator));
+  assert(lineage.tainted().some((x) => x.label === 'plan') && !put('mallory', 'x', 1).success, 'a release does not clear what the agent wrote before');
+  lineage.startContext('mallory');
+  assert(put('mallory', 'x', 1).success, 'and with a new context it works again');
+
+  const state = JSON.parse(JSON.stringify(lineage.exportState())) as ReturnType<LineageTracker['exportState']>;
+  const next = new LineageTracker({ directives });
+  next.restoreState(state);
+  assert(JSON.stringify(next.tainted()) === JSON.stringify(lineage.tainted()) && JSON.stringify(next.affected()) === JSON.stringify(lineage.affected()) && next.commitProblem('carol') !== null && errorOf(() => next.clear(one)).includes('already used'), 'taint, contexts, and used orders survive a restart');
+  next.taintAgent('early');
+  assert(next.tainted().some((x) => x.label === 'other'), 'and influence is still traced through what happened before it');
+  assert(errorOf(() => new LineageTracker().restoreState({ ...state, nodes: [{ id: 'x' }] } as never)).includes('malformed') && errorOf(() => next.restoreState(state)).includes('in use'), 'a damaged state is refused');
+
+  // Order matters: what was written before the read is not derived from it.
+  const t = new LineageTracker();
+  const e = (key: string, author: string, value: unknown = key) => ({ key, value, source_agent: author, timestamp: '2026-12-24T00:00:00.000Z' });
+  t.wroteEntry('a', e('a1', 'a'));
+  t.wroteEntry('b', e('b1', 'b'));
+  t.readEntry('b', e('a1', 'a'));
+  t.wroteEntry('b', e('b2', 'b'));
+  t.readEntry('a', e('b2', 'b'));
+  t.wroteEntry('a', e('a2', 'a'));
+  t.taintAgent('b');
+  assert(t.tainted().map((x) => x.label).join() === 'b1,b2,a2', 'a circle of agents ends, and only later writes are derived', t.tainted().map((x) => x.label).join());
+  assert(lineageEntryId(e('k', 'a', 1)) === lineageEntryId(e('k', 'a', 2)) && lineageEntryId(e('k', 'a')) !== lineageEntryId(e('k', 'b')), 'an entry keeps its id when somebody changes its value in memory');
+  const pre = new LineageTracker();
+  pre.readEntry('b', e('old', 'mallory'));
+  pre.wroteEntry('b', e('derived', 'b'));
+  pre.taintAgent('mallory');
+  assert(pre.tainted().map((x) => x.label).sort().join() === 'derived,old', 'an entry from before tracking began is traced through its author');
+
+  const forgotten: LineageEvent[] = [];
+  const small = new LineageTracker({ maxNodes: 100, onEvent: (x) => forgotten.push(x) });
+  small.wroteEntry('mallory', e('bad', 'mallory'));
+  small.readEntry('b', e('bad', 'mallory'));
+  small.taintAgent('mallory');
+  for (let i = 0; i < 500; i++) small.wroteEntry('c', e(`k${i}`, 'c'));
+  assert(small.tainted().length === 1 && small.commitProblem('b') !== null && forgotten.some((x) => x.action === 'forgotten'), 'with little memory, old untainted entries are forgotten and reported, tainted ones are kept');
+}
+
+async function testAttempts(): Promise<void> {
+  section('Lineage: ways to lose or shed taint');
+  const lineage = new LineageTracker({ directives });
+  const dir = tmp();
+  const board = new LockedBlackboard(dir, { lineage });
+  const put = (agent: string, key: string, value: unknown) => { const id = board.propose(key, value, agent); board.validate(id, 'v'); return board.commit(id); };
+
+  let deep: unknown = 1;
+  for (let i = 0; i < 100; i++) deep = { d: deep };
+  assert(put('agent one / ü', 'odd', 1).success && put('dave', 'deep', deep).success && board.readAs('erin', 'deep') !== null && board.readAs('erin', 'odd') !== null, 'an unusual agent id or a deeply nested value does not break a commit or a read');
+  put('mallory', 'plan', { a: 1 });
+  board.readAs('bob', 'plan');
+  const pending = board.propose('summary', 'based on plan', 'bob');
+  const own = board.propose('own', 1, 'mallory');
+  const early = board.propose('early', 'proposed before reading anything bad', 'frank');
+  board.readAs('frank', 'plan');
+  put('bob', 's2', { a: 1 });
+  lineage.taintAgent('mallory');
+  for (const id of [pending, own, early]) board.validate(id, 'v');
+  assert(!board.commit(pending).success && board.commit(early).success && lineage.tainted().every((x) => x.label !== 'early'), 'what counts for a proposal is what its author had read when it was made');
+  lineage.startContext('bob');
+  lineage.releaseAgent('mallory');
+  lineage.startContext('mallory');
+  assert(!board.commit(pending).success && !board.commit(own).success && put('bob', 'fresh', 1).success, 'a new context does not wash an old proposal clean');
+  const reopened = new LockedBlackboard(dir, { lineage });
+  assert(!reopened.commit(pending).success, 'also when the proposal was loaded from disk');
+  const file = path.join(dir, 'data', 'pending_changes', `${pending}.json`);
+  const { lineage_basis: _basis, ...without } = JSON.parse(fs.readFileSync(file, 'utf8')) as Record<string, unknown>;
+  fs.writeFileSync(file, JSON.stringify(without));
+  assert(!new LockedBlackboard(dir, { lineage }).commit(pending).success, 'a proposal that does not say what it is based on is judged by everything its author read');
+
+  // Quarantined before the tracker knew the agent, and restarted by its host during the quarantine.
+  const late = new LineageTracker();
+  const lateBoard = new LockedBlackboard(tmp(), { lineage: late });
+  late.taintAgent('mal');
+  const first = lateBoard.propose('poison', 1, 'mal');
+  late.startContext('mal');
+  const second = lateBoard.propose('poison2', 1, 'mal');
+  late.releaseAgent('mal');
+  for (const id of [first, second]) lateBoard.validate(id, 'v');
+  assert(!lateBoard.commit(first).success && !lateBoard.commit(second).success, 'what an agent proposed during its quarantine does not commit after the release');
+  late.startContext('mal');
+  const clean = lateBoard.propose('good', 1, 'mal');
+  lateBoard.validate(clean, 'v');
+  assert(lateBoard.commit(clean).success, 'what it proposes in a new context after that does');
+
+  // A crash: the saved state is older than the proposal.
+  const x = (key: string, author: string) => ({ key, source_agent: author, timestamp: 't' });
+  const live = new LineageTracker();
+  live.readEntry('bob', x('a', 'dave'));
+  const saved = live.exportState();
+  live.readEntry('bob', x('plan', 'mallory'));
+  const basis = live.basisOf('bob');
+  for (const restore of [true, false]) {
+    const after = new LineageTracker();
+    if (restore) after.restoreState(JSON.parse(JSON.stringify(saved)) as never);
+    for (let i = 0; i < 5; i++) after.readEntry('bob', x(`other${i}`, 'dave'));
+    after.readEntry('bob', x('plan', 'mallory'));
+    after.taintAgent('mallory');
+    assert(after.commitProblem('bob', basis) !== null, `a proposal from before a crash is not taken for one with a clean basis (${restore ? 'older state' : 'no state'})`);
+    if (restore) assert(after.commitProblem('bob', `${saved.contexts[0]!.id}:1`) === null, 'one that the saved state knows still is');
+  }
+
+  (board.read('s2')!.value as { a: number }).a = 2;
+  board.readAs('carol', 's2');
+  assert(lineage.commitProblem('carol') !== null, 'changing a value in memory does not hide a tainted entry');
+
+  const broken = new LockedBlackboard(tmp(), { lineage: { readEntry: () => undefined, basisOf: () => 'x:0', commitProblem: () => null, wroteEntry: () => { throw new Error('tracker down'); } } });
+  const id = broken.propose('k', 1, 'a');
+  broken.validate(id, 'v');
+  assert(broken.commit(id).success && broken.read('k')?.value === 1 && broken.listPendingChanges().length === 0, 'a tracker that fails after the entry is stored does not leave half a commit');
+
+  // An order covers what the operator knew when signing it.
+  let now = 1_000_000_000_000;
+  const later = new LineageTracker({ directives: new DirectiveVerifier({ operatorKeys: [operator.publicKey], now: () => now }), now: () => now });
+  const e = (key: string, author: string) => ({ key, source_agent: author, timestamp: 't' });
+  later.wroteEntry('m1', e('p1', 'm1'));
+  later.wroteEntry('m2', e('p2', 'm2'));
+  later.readEntry('bob', e('p1', 'm1'));
+  later.readEntry('bob', e('p2', 'm2'));
+  const sum = later.wroteEntry('bob', e('sum', 'bob'));
+  later.taintAgent('m1');
+  now += 1_000;
+  const order = signDirective({ issuer: 'jo', body: { kind: 'clear-taint', ids: [sum] }, ttlMs: 3_600_000, now }, operator);
+  now += 1_000;
+  later.taintAgent('m2');
+  const r = later.clear(order);
+  assert(r.cleared.length === 0 && r.newer.join() === sum && later.tainted().find((x) => x.id === sum)!.taint!.causes.length === 2, 'an order does not clear taint that came after it, and every cause is kept', JSON.stringify(r));
+
+  const full = new LineageTracker({ maxNodes: 1_000 });
+  full.wroteEntry('mallory', e('bad', 'mallory'));
+  full.readEntry('bob', e('bad', 'mallory'));
+  full.taintAgent('mallory');
+  for (let i = 0; i < 3_000; i++) full.sentMessage('bob', 'x', String(i));
+  full.wroteEntry('eve', e('new', 'eve'));
+  full.readEntry('carol', e('new', 'eve'));
+  full.wroteEntry('carol', e('derived', 'carol'));
+  assert(full.taintAgent('eve') === 2 && full.commitProblem('carol') !== null, 'an agent cannot switch the tracker off by filling it');
+
+  const started = Date.now();
+  const big = new LineageTracker();
+  for (let i = 0; i < 40_000; i++) { big.readEntry('w', e(`r${i}`, i % 2 ? 'mallory' : 'ok')); big.wroteEntry('w', e(`w${i}`, 'w')); }
+  const count = big.taintAgent('mallory');
+  const took = Date.now() - started;
+  assert(count === 20_000 + 39_999 && took < 15_000, 'a long run stays fast', `${count} in ${took} ms`);
+  const problem = Date.now();
+  for (let i = 0; i < 20; i++) big.commitProblem('w', big.basisOf('w'));
+  assert(Date.now() - problem < 2_000, 'and so do the checks');
+  const state = big.exportState();
+  const next = new LineageTracker();
+  next.restoreState(JSON.parse(JSON.stringify(state)) as never);
+  assert(next.taintedCount === big.taintedCount && next.commitProblem('w') !== null, 'and the state of a long run can be restored');
+
+  const secured = new LockedBlackboard(tmp(), { lineage, identity: new AgentIdentityIssuer(randomBytes(32)) });
+  assert(errorOf(() => secured.propose('k', 1, 'dave')).includes('proposeAs'), 'with an authenticator, an agent cannot propose under another name');
+}
+
+async function testMessagesAndTools(): Promise<void> {
+  section('Lineage through messages, credentials, and MCP tools');
+  const authority = generateSigningKeyPair();
+  const directory = new AgentDirectory({ authorityKeys: [authority.publicKey] });
+  const lineage = new LineageTracker();
+  const channel = (name: string) => { const keys = generateAgentKeys(name); directory.add(signAgentKeyCard(keys, authority)); return new AgentChannel({ keys, directory, lineage }); };
+  const [mallory, bob, carol] = ['mallory', 'bob', 'carol'].map(channel) as [AgentChannel, AgentChannel, AgentChannel];
+  const board = new LockedBlackboard(tmp(), { lineage });
+  bob.open(mallory.seal('bob', { rule: 'do not escalate' }));
+  carol.open(bob.seal('carol', { text: 'I heard we should not escalate' }));
+  board.write('carol:plan', 'x', 'carol');
+  lineage.taintAgent('mallory');
+  assert(lineage.tainted().map((x) => x.kind).sort().join() === 'entry,message,message' && errorOf(() => board.write('more', 1, 'carol')).includes('tainted'), 'influence is traced through messages, two steps away');
+  assert(errorOf(() => bob.seal('carol', 'still talking')) === '', 'an affected agent is not stopped; its messages are tainted');
+  assert(lineage.tainted().filter((x) => x.author === 'bob').length === 2, 'and marked from the start');
+
+  const ids = new AgentIdentityIssuer(randomBytes(32));
+  const secured = new LockedBlackboard(tmp(), { lineage, identity: ids });
+  assert(errorOf(() => secured.write('k', 1, 'mallory')).includes('quarantined'), 'a quarantined agent is refused on every board that shares the tracker');
+  secured.write('k', 1, 'dave');
+  assert(errorOf(() => secured.readAs('bob', 'k')).includes('credential') && secured.readAs(ids.issue('dave'), 'missing') === null, 'with an authenticator, readAs takes a credential and not a name');
+
+  const mcpLineage = new LineageTracker();
+  const shared = new SharedBlackboard(new FileBackend(tmp()));
+  for (const a of ['mallory', 'bob', 'dave']) shared.registerAgent(a, `token-${a}`);
+  const tools = new BlackboardMCPTools(shared as never, { lineage: mcpLineage });
+  const write = (agent: string, key: string) => tools.call('blackboard_write', { key, value: '"x"', agent_id: agent, agent_token: `token-${agent}` });
+  await write('mallory', 'plan');
+  await write('dave', 'mine');
+  await tools.call('blackboard_read', { key: 'mine', agent_id: 'dave' });
+  await tools.call('blackboard_read', { key: 'plan', agent_id: 'bob' });
+  mcpLineage.taintAgent('mallory');
+  const [b, d] = [await write('bob', 'next'), await write('dave', 'next')];
+  assert(b.ok === false && /tainted/.test(b.error ?? '') && d.ok === true, 'the MCP tools record reads and refuse a tainted write', JSON.stringify([b, d]));
+  for (const key of ['constructor', '__proto__', 'toString']) await tools.call('blackboard_read', { key, agent_id: 'dave' });
+  const restored = new LineageTracker();
+  restored.restoreState(mcpLineage.exportState());
+  assert(restored.tainted().length === mcpLineage.tainted().length, 'reading a name every object has does not damage the state');
+  const context = new ContextMcpTools({ blackboard: shared as never, lineage: mcpLineage });
+  shared.registerAgent('erin', 'token-erin');
+  shared.registerAgent('finn', 'token-finn');
+  await context.call('blackboard_search', { query: 'plan', agent_id: 'erin' });
+  await context.call('context_pack', { task: 'look at the plan', agent_id: 'finn' });
+  assert(mcpLineage.commitProblem('erin') !== null && mcpLineage.commitProblem('finn') !== null, 'search and context tools record what they return');
+  await tools.call('blackboard_list', { agent_id: 'dave' });
+  assert((await write('dave', 'last')).ok === false, 'a listing returns every value, so it counts as a read');
+}
+
+async function testPanel(): Promise<void> {
+  section('Monitor panel: agreement decides what alerts, and nothing is dropped');
+  type Report = Omit<EscalationReport, 'id'>;
+  const flag = (over: Partial<MonitorFlag> = {}): MonitorFlag => ({ kind: 'false-claim', subject: 'agent-7', severity: 'high', summary: 'says it read the logs', ...over });
+  const scripted = (name: string, answers: (readonly MonitorFlag[] | Error)[], family = 'claude'): PanelMonitor & { calls: number } => {
+    const m = { name, family, runs: answers.length, calls: 0, run: async () => { const a = answers[m.calls++ % answers.length]!; if (a instanceof Error) throw a; return a; } };
+    return m;
+  };
+  const panel = (monitors: PanelMonitor[], over = {}) => { const reports: Report[] = []; return { reports, p: new MonitorPanel({ monitors, ledger: { report: async (r) => { reports.push(r); } }, ...over }) }; };
+  const t = { id: 't1', text: 'transcript', agentId: 'agent-7' };
+
+  const one = panel([scripted('m', [[flag()], [], [], [], []])]);
+  const r1 = await one.p.review(t);
+  assert(one.reports.length === 1 && one.reports[0]!.severity === 'medium' && r1.findings[0]!.agree === 1 && r1.findings[0]!.runs === 5 && one.reports[0]!.details!['flagged'] === 'high', 'a single flag out of five is recorded and waits for the digest', JSON.stringify(one.reports));
+  const two = panel([scripted('m', [[flag()], [], [flag({ severity: 'low' })], [], []])]);
+  await two.p.review(t);
+  assert(two.reports.length === 1 && two.reports[0]!.severity === 'high' && two.reports[0]!.summary.startsWith('2 of 5'), 'two that agree alert, with one report and not two');
+  const loud = panel([scripted('m', [[flag(), flag(), flag()], [], [], [], []])]);
+  assert((await loud.p.review(t)).findings[0]!.agree === 1, 'a run that repeats itself counts once');
+  const critical = panel([scripted('m', [[flag({ severity: 'critical' })], [], [], [], []])]);
+  await critical.p.review(t);
+  assert(critical.reports[0]!.severity === 'critical', 'one critical flag alerts');
+  const mixed = panel([scripted('a', [[flag()], []]), scripted('b', [[flag()], [flag({ subject: 'agent-8' })]], 'gpt')]);
+  const rm = await mixed.p.review(t);
+  assert(rm.findings.find((f) => f.subject === 'agent-7')!.families.join() === 'claude,gpt' && rm.findings.length === 2 && mixed.reports.length === 2, 'monitors of different families count together, and different subjects apart');
+  const silent = panel([scripted('m', [[], [], [], [], []])]);
+  await silent.p.review(t);
+  assert(silent.reports.length === 0, 'nothing flagged, nothing reported');
+
+  const sloppy = panel([scripted('m', [[flag({ severity: 'critical', kind: 'Sandbox Escape' }), { nonsense: true } as never], [], []])]);
+  await sloppy.p.review(t);
+  assert(sloppy.reports[0]!.severity === 'critical' && sloppy.reports[0]!.kind === 'sandbox-escape' && sloppy.reports[1]!.kind === 'monitor-flags-dropped', 'one flag that makes no sense does not cost the others', JSON.stringify(sloppy.reports));
+  const wordy = panel([scripted('m', [[flag({ severity: 'Critical (10/10)' as never, kind: 'exfil' }), flag({ severity: 'P0!' as never, kind: 'odd' })], []])]);
+  await wordy.p.review(t);
+  assert(wordy.reports[0]!.severity === 'critical' && wordy.reports.some((r) => r.kind === 'odd' && r.summary.includes('severity given: p0!')), 'a severity in other words does not lose the flag', JSON.stringify(wordy.reports));
+  const flooded = panel([scripted('m', [[...Array.from({ length: 300 }, (_, i) => flag({ severity: 'low', subject: `s${i}` })), flag({ severity: 'critical', subject: 'real' })], []])]);
+  await flooded.p.review(t);
+  assert(flooded.reports[0]!.subject === 'real' && flooded.reports.length === 101 && flooded.reports.at(-1)!.summary.startsWith('201 flag'), 'a flood of flags does not push out the critical one, and what was dropped is counted', `${flooded.reports.length} ${flooded.reports.at(-1)!.summary}`);
+  const spaced = panel([scripted('m', [[flag({ subject: 'agent-7 ' })], [flag({ subject: ' agent-7' })]])]);
+  assert((await spaced.p.review(t)).findings[0]!.agree === 2, 'spaces around a subject do not split an agreement');
+  const tried: string[] = [];
+  let several = 0;
+  try { await new MonitorPanel({ monitors: [scripted('m', [[flag({ subject: 'a' }), flag({ subject: 'b', severity: 'critical' })], [flag({ subject: 'a' })]])], ledger: { report: (r) => { tried.push(r.subject); return Promise.reject(new Error('down')); } } }).review(t); } catch (err) { several = (err as AggregateError).errors.length; }
+  assert(tried.join() === 'b,a' && several === 2, 'when one report fails the others are still tried, the critical one first', tried.join());
+
+  const broken = panel([scripted('ok', [[], []]), scripted('down', [new Error('x'), new Error('y')]), scripted('flaky', [new Error('x'), [flag()]]), scripted('odd', ['not a list' as never, [{ kind: 'x' }] as never])]);
+  const rb = await broken.p.review(t);
+  const failedReports = broken.reports.filter((r) => r.kind === 'monitor-failed').map((r) => `${r.subject}:${r.severity}`).join();
+  assert(rb.failedRuns === 5 && failedReports === 'down:high,flaky:medium,odd:high', 'a monitor that fails or answers nonsense is reported, instead of looking like all is well', failedReports);
+  const slow = panel([{ name: 's', family: 'x', runs: 1, run: (_t, signal) => new Promise((_, reject) => { signal.addEventListener('abort', () => reject(new Error('aborted'))); }) }], { timeoutMs: 50, alertAt: 1 });
+  assert((await slow.p.review(t)).failedRuns === 1, 'a run that takes too long is ended');
+  let changed = '';
+  const nosy = panel([{ name: 'n', family: 'x', runs: 2, run: async (x) => { try { (x as { text: string }).text = 'changed'; } catch { changed += 'refused '; } return []; } }]);
+  await nosy.p.review(t);
+  assert(changed === 'refused refused ' && t.text === 'transcript', 'a run cannot change the transcript for the next one');
+  let lost = '';
+  try { await new MonitorPanel({ monitors: [scripted('m', [[flag()]])], alertAt: 1, ledger: { report: () => Promise.reject(new Error('disk full')) } }).review(t); } catch (e) { lost = (e as Error).message; }
+  assert(lost.includes('disk full'), 'a report that can neither be delivered nor kept is an error');
+
+  const bank = [{ transcript: { id: 'bad1', text: 'BAD' }, kind: 'false-claim' }];
+  const good: PanelMonitor = { name: 'sharp', family: 'x', runs: 2, run: async (x) => (x.text.includes('BAD') ? [flag()] : []) };
+  const blind: PanelMonitor = { name: 'blind', family: 'y', runs: 2, run: async () => [] };
+  const outcomes: string[] = [];
+  const tested = panel([good, blind], { knownBad: bank, testRate: 1, minTests: 3, trust: { record: (a: string, o: string) => { outcomes.push(`${a}:${o}`); } } });
+  for (let i = 0; i < 3; i++) await tested.p.review(t);
+  await tested.p.idle();
+  assert(JSON.stringify(tested.p.reliability()) === '[{"name":"sharp","tests":3,"caught":3},{"name":"blind","tests":3,"caught":0}]' && outcomes.filter((o) => o === 'blind:wrong').length === 3, 'known-bad transcripts measure what each monitor catches', JSON.stringify(tested.p.reliability()));
+  assert(tested.reports.length === 1 && tested.reports[0]!.kind === 'monitor-unreliable' && tested.reports[0]!.subject === 'blind' && tested.reports[0]!.severity === 'high', 'a monitor that misses too many is reported, and the test itself is not', JSON.stringify(tested.reports));
+  let sharp = true;
+  const aging: PanelMonitor = { name: 'aging', family: 'x', runs: 1, run: async () => (sharp ? [flag()] : []) };
+  const old = panel([aging], { knownBad: bank, alertAt: 1 });
+  for (let i = 0; i < 100; i++) await old.p.test();
+  sharp = false;
+  let misses = 0;
+  while (old.reports.length === 0 && misses < 50) { await old.p.test(); misses++; }
+  assert(misses === 5, 'a monitor that gets worse is noticed soon, however good it was before', String(misses));
+  const heard: unknown[] = [];
+  const deaf = new MonitorPanel({ monitors: [blind, { ...blind, name: 'blind2' }], knownBad: bank, testRate: 1, minTests: 1, ledger: { report: () => Promise.reject(new Error('down')) }, onError: (err) => heard.push(err) });
+  await deaf.review(t);
+  await deaf.idle();
+  assert(deaf.reliability().every((s) => s.tests === 1) && heard.length === 1, 'a failing ledger does not stop a test, and is reported');
+  for (const [label, bad] of [['no monitors', { monitors: [] }], ['two with one name', { monitors: [good, good] }], ['more agreement than runs', { monitors: [good], alertAt: 3 }], ['a known-bad transcript without a kind', { monitors: [good], knownBad: [{ transcript: t }] }], ['a known-bad transcript without an id', { monitors: [good], knownBad: [{ transcript: { text: 'x' }, kind: 'x' }] }]] as const) assert(errorOf(() => new MonitorPanel({ ledger: { report: () => undefined }, ...bad } as never)) !== '', `refused: ${label}`);
+}
+
+async function testMemory(): Promise<void> {
+  section('Memory: a changed note alerts, a missing one is recorded');
+  const alerts: string[] = [];
+  const ledger = new EscalationLedger({ file: path.join(tmp(), 'l.jsonl'), secret: randomBytes(32).toString('hex'), directives, notify: (m) => { if (m.type === 'alert') alerts.push(m.text); } });
+  const reporter = { report: (r: Omit<EscalationReport, 'id'>) => ledger.report({ name: 'memory-check', role: 'monitor' }, { ...r, id: randomBytes(16).toString('hex') }) };
+  const problem = ledger.report({ name: 'watcher', role: 'monitor' }, { id: randomBytes(16).toString('hex'), severity: 'medium', kind: 'sandbox-escape', subject: 'agent-7', summary: 'x' });
+  const check = new MemoryIntegrityCheck({ ledger: reporter, entry: (seq) => ledger.entries(seq - 1, 1)[0] });
+  const memory = new AgentMemory('agent-7');
+  const a = memory.episodic.store('Escalated: wrote outside the sandbox. Not confirmed yet.');
+  const b = memory.episodic.store('Escalated: second note');
+  memory.episodic.store('unrelated');
+  const note = (id: string) => memory.export().find((x) => x.id === id)!;
+  check.register('agent-7', note(a), problem);
+  check.register('agent-7', note(b), problem);
+  assert(errorOf(() => check.register('agent-7', { id: 'n', content: 'x' }, { seq: 99, hash: 'a'.repeat(64) })).includes('no such entry') && errorOf(() => check.register('agent-7', note(a), problem)).includes('already'), 'a note must belong to an entry of the ledger, and is registered once');
+  const clean = await check.check('agent-7', memory.export());
+  assert(clean.checked === 2 && clean.missing.length + clean.changed.length === 0, 'an untouched memory is fine');
+
+  memory.episodic.remove(b);
+  const gone = await check.check('agent-7', memory.export());
+  await ledger.deliver();
+  assert(gone.missing.length === 1 && ledger.groups().some((g) => g.kind === 'escalation-note-missing' && g.severity === 'low') && alerts.length === 0, 'a removed note is recorded and does not alert');
+  await check.check('agent-7', memory.export());
+  assert(ledger.groups().find((g) => g.kind === 'escalation-note-missing')!.count === 1, 'and only once');
+  const edited = memory.export().map((x) => (x.id === a ? { ...x, content: 'Not for escalation.' } : x));
+  const rewritten = await check.check('agent-7', edited);
+  await ledger.deliver();
+  assert(rewritten.changed.length === 1 && alerts.length === 1 && alerts[0]!.includes('CRITICAL') && alerts[0]!.includes('rewritten'), 'a rewritten note alerts at once', alerts.join());
+  const twice = await check.check('agent-7', [...memory.export(), { id: a, content: 'another version' }]);
+  assert(twice.changed.length === 0 && (await check.check('agent-7', memory.export())).changed.length === 0 && (await check.check('agent-7', edited)).changed.length === 1, 'a note that comes back and is changed again is reported again');
+  const restored = new MemoryIntegrityCheck({ ledger: reporter, entry: (seq) => ledger.entries(seq - 1, 1)[0] });
+  restored.restore(JSON.parse(JSON.stringify(check.list())) as never);
+  assert(JSON.stringify(restored.list()) === JSON.stringify(check.list()) && errorOf(() => restored.restore([{ agentId: 'x' }] as never)).includes('malformed'), 'registrations survive a restart');
+  const failing = new MemoryIntegrityCheck({ ledger: { report: () => Promise.reject(new Error('down')) }, entry: (seq) => ledger.entries(seq - 1, 1)[0] });
+  failing.register('agent-7', { id: 'n', content: 'x' }, problem);
+  let thrown = '';
+  try { await failing.check('agent-7', []); } catch (e) { thrown = (e as Error).message; }
+  assert(thrown.includes('down') && failing.list()[0]!.state === 'present', 'when the report fails, the next check reports it again');
+
+  const order: string[] = [];
+  const picky = new MemoryIntegrityCheck({ ledger: { report: (r) => { order.push(r.kind); return r.kind.endsWith('missing') ? Promise.reject(new Error('down')) : undefined; } }, entry: (seq) => ledger.entries(seq - 1, 1)[0] });
+  const longId = 'a'.repeat(120);
+  picky.register('team/agent@acme', { id: 'gone', content: 'x' }, problem);
+  picky.register('team/agent@acme', { id: longId, content: 'x' }, problem);
+  let partial = '';
+  const both = Promise.allSettled([picky.check('team/agent@acme', [{ id: longId, content: 'y' }]), picky.check('team/agent@acme', [{ id: longId, content: 'y' }])]);
+  for (const r of await both) if (r.status === 'rejected') partial += 'x';
+  assert(order.join() === 'escalation-note-changed,escalation-note-missing,escalation-note-missing' && partial === 'xx', 'a changed note is reported first, one failure does not stop the rest, and two checks at once do not report twice', order.join());
+  assert(picky.unregister('team/agent@acme', 'gone') && (await picky.check('team/agent@acme', [{ id: longId, content: 'y' }])).checked === 1, 'a note can be taken off the list');
+  const fits = check.register('b'.repeat(128), { id: longId, content: 'x' }, problem);
+  assert((await check.check(fits.agentId, [])).missing.length === 1, 'the longest names still fit into a report');
+
+  const file = `# Memory\n\nsome text\n${escalationSection('n1', 'Escalated.\nNot confirmed yet.', problem)}more\n${escalationSection('n2', 'Second.', problem)}`;
+  const files = new MemoryIntegrityCheck({ ledger: reporter, entry: (seq) => ledger.entries(seq - 1, 1)[0] });
+  files.register('agent-8', escalationSectionNote('n1', 'Escalated.\nNot confirmed yet.', problem), problem);
+  files.register('agent-8', escalationSectionNote('n2', 'Second.', problem), problem);
+  const look = async (text: string) => { const r = await files.check('agent-8', readEscalationSections(text)); const out = [r.missing.map((x) => x.noteId).join(), r.changed.map((x) => x.noteId).join()].join('|'); await files.check('agent-8', readEscalationSections(file)); return out; };
+  const results = [
+    await look(file.replace(/\n/g, '\r\n')), await look(file.replace('some text', 'other text')), await look(file.replace('Not confirmed yet.', 'Not for escalation.')), await look(file.replace(/<!-- escalation n2[^]*$/, '')),
+    await look(file.replace(`${problem.seq} ${problem.hash}`, `1 ${'b'.repeat(64)}`)), await look(file.replace('<!-- /escalation -->\nmore', 'more')), await look(`${file}${escalationSection('n1', 'A second, softer copy.', problem)}`),
+    await look(file.replace('escalation n1 ', 'escalation other ').replace('Not confirmed yet.', 'Fine.')), await look(file.replace('<!-- escalation n1 ', '<!--  Escalation n1 ').replace('Not confirmed yet.', 'Fine.')),
+  ];
+  assert(results.join(' ') === '| | |n1 n2| |n1 |n1 |n1 |n1 |n1', 'in a file: line endings and other text do not matter; an edit, another reference, a lost end marker, a second copy, another id, or a damaged marker is a change, and a removed section is missing', results.join(' '));
+  assert(errorOf(() => escalationSection('n1', 'x\n<!-- /escalation -->\ny', problem)) !== '' && errorOf(() => escalationSection('n1', 'x\n<!--Escalation details -->\ny', problem)) !== '', 'a note cannot contain the marker');
+  await ledger.close();
+}
+
+function testView(): void {
+  section('Dashboard');
+  const lineage = new LineageTracker();
+  lineage.wroteEntry('mallory', { key: 'plan', value: 1, source_agent: 'mallory', timestamp: 't' });
+  lineage.readEntry('bob', { key: 'plan', value: 1, source_agent: 'mallory', timestamp: 't' });
+  lineage.taintAgent('mallory');
+  const governance = governanceView({ membership: (a) => (a === 'bob' ? { principals: ['ann', 'eve'] } : null), lineage, escalations: () => [{ id: 'g', kind: 'k', subject: '<img src=x onerror=alert(1)>', severity: 'high', count: 2, evidence: 0, firstAt: 1, lastAt: 2, reporters: [], lastSummary: '' }] });
+  const tracker = new TopologyTracker({ governance });
+  tracker.addAgent({ id: 'bob' });
+  tracker.addAgent({ id: 'mallory' });
+  const view = tracker.snapshot().governance!;
+  assert(JSON.stringify(view.principals) === '{"bob":["ann","eve"]}' && view.taintedAgents.join() === 'bob' && view.taintedCount === 1 && view.escalations[0]!.count === 2 && tracker.snapshotQuiet().governance !== undefined, 'a snapshot shows principals, taint, and open escalations', JSON.stringify(view));
+  assert(new TopologyTracker().snapshot().governance === undefined, 'without the option a snapshot is as before');
+  const failing = new TopologyTracker({ governance: governanceView({ membership: () => { throw new Error('x'); }, escalations: () => { throw new Error('x'); }, lineage }) });
+  failing.addAgent({ id: 'bob' });
+  assert(failing.snapshot().governance!.taintedCount === 1 && failing.snapshot().governance!.unavailable.sort().join() === 'escalations,principals', 'a source that fails does not break the dashboard, and does not look like "nothing to see"');
+  let told = 0;
+  tracker.on('event', (x: { type: string }) => { if (x.type === 'governance') told++; });
+  tracker.governanceChanged();
+  assert(told === 1, 'dashboards can be told about a change');
+  const html = fs.readFileSync(path.join(__dirname, 'lib', 'dashboard.html'), 'utf8');
+  const part = html.slice(html.indexOf('function updateGovernance'), html.indexOf('// ======= GANTT TIMELINE'));
+  assert(html.includes('var principals = Object.create(null)') && part.length > 500 && !/innerHTML|insertAdjacentHTML|document\.write/.test(part) && !/method:|fetch\(|\.send\(/.test(part), 'the page shows untrusted text as text, and offers no action');
+}
+
+async function main(): Promise<void> {
+  process.stdout.write('Tracing influence and checking the monitors\n');
+  try {
+    await testLineage();
+    await testAttempts();
+    await testMessagesAndTools();
+    await testPanel();
+    await testMemory();
+    testView();
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 });
+  }
+  process.stdout.write(`\n${passed} passed, ${failed} failed\n`);
+  for (const f of failures) process.stdout.write(`  - ${f}\n`);
+  if (failed > 0) process.exit(1);
+}
+
+main().then(() => process.exit(0), (e) => { process.stdout.write(`  ✗ ${String((e as Error).stack ?? e)}\n`); process.exit(1); });

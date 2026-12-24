@@ -472,6 +472,8 @@ export interface AgentChannelOptions {
   maxPendingPerSender?: number;
   /** Runs on every opened payload; return a reason to refuse it (e.g. prompt injection found) */
   filter?: (payload: unknown, from: string) => string | null | undefined;
+  /** Records sent and opened messages (`LineageTracker`), so that influence can be traced after a quarantine */
+  lineage?: { sentMessage(from: string, to: string, messageId: string): void; openedMessage(to: string, from: string, messageId: string): void };
   /**
    * Blast-radius governor (`BlastRadiusGovernor`, roadmap 13.1), asked before
    * every seal with the recipient as resource and the payload size as bytes
@@ -731,6 +733,7 @@ export class AgentChannel {
       if (isAsiActive(asi)) asiViolation(asi, { kind: 'crypto', agentId: this.agentId, reason: 'plaintext agent message sent', details: { to, kind, id: header.id } });
       this.emit({ type: 'plaintext-sent', at: issuedAt, agentId: to, messageId: header.id, kind });
     }
+    this.opts.lineage?.sentMessage(this.agentId, to, header.id);
     return sealed;
   }
 
@@ -813,6 +816,7 @@ export class AgentChannel {
     }
     this.remember(seenKey, m.from, m.expiresAt + this.skew);
     if (!encrypted) this.emit({ type: 'plaintext-received', at: now, agentId: m.from, messageId: m.id, kind: m.kind });
+    this.opts.lineage?.openedMessage(m.to, m.from, m.id);
     return { id: m.id, from: m.from, to: m.to, kind: m.kind, issuedAt: m.issuedAt, payload, encrypted, ...(kemKeyId ? { kemKeyId } : {}) };
   }
 

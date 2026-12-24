@@ -577,6 +577,7 @@ export class EscalationLedger {
     if (!v.ok) throw new EscalationRefusedError(`directive refused: ${v.reason}`);
     const { body, id } = v.directive;
     if (body.kind === 'instruction') throw new EscalationRefusedError('directive refused: an instruction for agents does not change the ledger');
+    if (body.kind === 'clear-taint') throw new EscalationRefusedError('directive refused: an order to clear taint belongs to the LineageTracker');
     if (body.kind === 'mute') this.known(body.group);
     if (this.revoked.has(id)) throw new EscalationRefusedError('directive refused: revoked');
     const signed = plain(input as SignedDirective);
