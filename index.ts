@@ -1144,6 +1144,9 @@ export * from './lib/perpetual';
 export * from './lib/assurance';
 // Runtime defence — blast-radius caps, quarantine, tool pinning, detection, SIEM, recovery (opt-in)
 export * from './lib/defence';
+
+// Governance for large groups of agents (Phase 6a)
+export * from './lib/governance';
 export { createAdapterTestSuite } from './lib/adapter-test-harness';
 export type { AdapterTestSuiteConfig, AdapterTestResult, AssertFn, SectionFn } from './lib/adapter-test-harness';
 export { SwarmTransportServer, SwarmTransportClient } from './lib/swarm-transport';

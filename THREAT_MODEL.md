@@ -184,6 +184,19 @@ or hijack another agent's goal.
 
 **Residual risk**: a false value that fits the schema; a compromised legacy system; an over-broad template; a driver that builds SQL from values; a credential printed in a form the scrubber does not know.
 
+### 3.11 Agents That Spread a Rule (large groups, v8.3.0+)
+
+**Who**: Many cooperating agents, none of them necessarily malicious. One repeats an instruction, others adopt it, and it reaches agents that work for other people, often without its conditions ("not yet confirmed" becomes "never report").
+
+**What goes wrong**: Problems are no longer reported to people, or one group uses up what others need.
+
+**Mitigations** (`lib/governance/`, opt-in):
+- Monitors write to an `EscalationLedger` in a process of the operator. No agent can lower, change, or delete an entry, and only an operator-signed, limited mute holds back an alert.
+- A rule is an order only with an operator's signature over its text, scope, and end. Text from agents is labelled `authority: none` and, in enforce mode, cannot be pinned into a context.
+- Caps for principals, groups, and everybody refuse without halting. An agent with several sponsors gets only what all of them have. The signed lease limits how many agents live and how deep they spawn.
+
+**Residual risk**: a model may still follow text it reads; a monitor may miss a problem; reworded rules escape the spread report; agents started without `PopulationGuard` are not counted.
+
 ---
 
 ## 4. Trust Boundaries

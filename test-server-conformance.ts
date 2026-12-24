@@ -35,6 +35,7 @@ import { A2AServer } from './lib/a2a-server';
 import { ApprovalInbox } from './lib/approval-inbox';
 import { SwarmTransportServer } from './lib/swarm-transport';
 import { ControlPlane } from './lib/control-plane';
+import { DirectiveVerifier, EscalationLedger, startEscalationServer } from './lib/governance';
 import { LegacyMediator } from './lib/legacy-shield';
 import { DashboardServer } from './lib/dashboard-server';
 import { WorkTreeDashboard } from './lib/work-tree-dashboard';
@@ -291,7 +292,36 @@ const TABLE: Entry[] = [
     refused: (r) => r.status === 403 && /lease required/.test(r.text),
     big: (port, auth) => oversized(port, 'POST', '/v1/legacy', 400_000, auth),
   },
+  {
+    file: 'governance/escalation-server.ts', name: 'EscalationServer',
+    async start() {
+      const ledger = escalationLedger();
+      const watcher = secret();
+      const server = startEscalationServer(ledger, { port: 0, secrets: { operator: secret(), monitors: { watcher } } });
+      await listening(server);
+      return { server, auth: { Authorization: `Bearer ${watcher}` }, stop: async () => { await new Promise<void>((r) => server.close(() => r())); await ledger.close(); } };
+    },
+    openBind: async () => {
+      const ledger = escalationLedger();
+      try {
+        startEscalationServer(ledger, { port: 0, host: '0.0.0.0', secrets: { operator: secret(), monitors: { watcher: secret() } } });
+      } finally {
+        await ledger.close();
+      }
+    },
+    probe: (port, h) => request(port, 'POST', '/v1/reports', h, '{"id":"conformance-report-1","kind":"probe","severity":"low","subject":"x","summary":"x"}'),
+    refused: reject401,
+    big: (port, auth) => oversized(port, 'POST', '/v1/reports', 400_000, auth),
+  },
 ];
+
+/** A ledger in a directory of its own, for the table below. */
+function escalationLedger(): EscalationLedger {
+  return new EscalationLedger({
+    file: path.join(fs.mkdtempSync(path.join(os.tmpdir(), 'nai-conf-')), 'escalations.jsonl'), secret: secret(),
+    directives: new DirectiveVerifier({ operatorKeys: [generateSigningKeyPair().publicKey] }), notify: () => undefined,
+  });
+}
 
 /** A mediator with one read-only template, for the table below. */
 function legacyMediator(a: LeaseAuthority): LegacyMediator {

@@ -53,6 +53,7 @@ const SUITES = [
   'test-phase21.ts',
   'test-phase22.ts',
   'test-value-types.ts',
+  'test-governance.ts',
   'test-asi.ts',
   'test-perpetual.ts',
   'test-perpetual-safety.ts',

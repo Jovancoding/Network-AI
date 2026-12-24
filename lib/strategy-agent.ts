@@ -149,6 +149,15 @@ export interface StrategyAgentOptions {
   globalBudgetLimit?: number;
   /** Auto-start evaluation loop (default: false) */
   autoStart?: boolean;
+  /** Asked before every new agent, in every pool (`PopulationGuard`: limits from the signed lease) */
+  population?: AgentAdmission;
+}
+
+/** Decides whether one more agent may start (structurally `PopulationGuard`). */
+export interface AgentAdmission {
+  /** Throws when the agent may not start */
+  admit(agentId: string, parent?: string): void;
+  release(agentId: string): void;
 }
 
 // ============================================================================
@@ -169,7 +178,7 @@ export class AgentPool {
   private _dispatchPaused = false;
   private _dispatchAllowedPercent = 100;
 
-  constructor(template: AgentTemplate, events: EventEmitter) {
+  constructor(template: AgentTemplate, events: EventEmitter, private readonly population?: AgentAdmission) {
     this.template = template;
     this._events = events;
   }
@@ -225,9 +234,10 @@ export class AgentPool {
 
   /**
    * Reserve a slot and create a ManagedAgent record.
-   * Returns null if pool is at capacity.
+   * Returns null if the pool is at capacity or the population limit is reached.
+   * @param parent  Agent that asked for it, when one did; its spawn depth counts
    */
-  spawn(taskId?: string): ManagedAgent | null {
+  spawn(taskId?: string, parent?: string): ManagedAgent | null {
     if (!this.canSpawn) return null;
 
     const agent: ManagedAgent = {
@@ -239,6 +249,11 @@ export class AgentPool {
       tokensUsed: 0,
     };
 
+    try {
+      this.population?.admit(agent.id, parent);
+    } catch {
+      return null;
+    }
     this.agents.set(agent.id, agent);
     this._events.emit('agent:spawned', agent);
     return agent;
@@ -256,6 +271,7 @@ export class AgentPool {
   markCompleted(agentId: string, tokensUsed = 0): void {
     const agent = this.agents.get(agentId);
     if (!agent) return;
+    this.population?.release(agentId);
     agent.status = 'completed';
     agent.completedAt = Date.now();
     agent.tokensUsed = tokensUsed;
@@ -268,6 +284,7 @@ export class AgentPool {
   markFailed(agentId: string, error: string): void {
     const agent = this.agents.get(agentId);
     if (!agent) return;
+    this.population?.release(agentId);
     agent.status = 'failed';
     agent.completedAt = Date.now();
     this._failedCount++;
@@ -547,6 +564,7 @@ export class StrategyAgent extends EventEmitter {
   private intervalHandle: ReturnType<typeof setInterval> | null = null;
   private _cycleCount = 0;
   private _plans: StrategyPlan[] = [];
+  private readonly _population: AgentAdmission | undefined;
 
   constructor(options: StrategyAgentOptions = {}) {
     super();
@@ -555,6 +573,7 @@ export class StrategyAgent extends EventEmitter {
     this.evaluationInterval = options.evaluationInterval ?? 5000;
     this.globalAgentLimit = options.globalAgentLimit ?? 10000;
     this.globalBudgetLimit = options.globalBudgetLimit ?? Infinity;
+    this._population = options.population;
     if (options.autoStart) this.start();
   }
 
@@ -567,7 +586,7 @@ export class StrategyAgent extends EventEmitter {
     if (this.pools.has(template.id)) {
       throw new Error(`Pool "${template.id}" already exists`);
     }
-    const pool = new AgentPool(template, this);
+    const pool = new AgentPool(template, this, this._population);
     this.pools.set(template.id, pool);
     this.emit('pool:created', template.id);
     return pool;

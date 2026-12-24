@@ -13,6 +13,7 @@ import { Command, Option } from 'commander';
 import * as fs from 'fs';
 import * as path from 'path';
 import * as readline from 'readline';
+import { spawn } from 'child_process';
 
 import { LockedBlackboard } from '../lib/locked-blackboard';
 import { AuthGuardian } from '../index';
@@ -87,6 +88,8 @@ import type { BudgetPolicy, CapabilityEval, PostureInput, RenewalPolicy, Rotatio
 import { newIncidentId, signEvidence, snapshotEvidence, verifyEvidence } from '../lib/defence/evidence';
 import { createPrivateKey } from 'crypto';
 import { packValue } from '../lib/plain-data';
+import { DirectiveVerifier, EscalationLedger, LedgerInUseError, MAX_DIRECTIVE_MS, signDirective, startEscalationServer, verifyLedgerFile, type EscalationLedgerOptions, type EscalationMessage } from '../lib/governance';
+import type { SecurityEvent } from '../lib/defence/siem';
 
 // eslint-disable-next-line @typescript-eslint/no-var-requires
 const pkg = (() => {
@@ -542,6 +545,188 @@ envBackup.command('prune')
     const deleted = mgr.pruneBackups(g.env, opts.keep);
     print(g.json ? { deleted } : `✓ pruned ${deleted} backup(s), keeping ${opts.keep}`, g.json);
   });
+
+// ── escalations ─────────────────────────────────────────────────────────────
+
+const LEDGER_SECRET_ENV = 'NETWORK_AI_LEDGER_SECRET';
+const LEDGER_OPERATOR_ENV = 'NETWORK_AI_LEDGER_OPERATOR_SECRET';
+const LEDGER_MONITOR_PREFIX = 'NETWORK_AI_LEDGER_MONITOR_SECRET_';
+const LEDGER_AGENT_PREFIX = 'NETWORK_AI_LEDGER_AGENT_SECRET_';
+
+function ledgerSecret(): string {
+  const secret = process.env[LEDGER_SECRET_ENV];
+  if (!secret || secret.length < 32) die(`set ${LEDGER_SECRET_ENV} (at least 32 characters)`);
+  return secret;
+}
+
+function namedSecrets(prefix: string): Record<string, string> {
+  return Object.fromEntries(Object.entries(process.env).filter((e): e is [string, string] => e[0].startsWith(prefix) && !!e[1]).map(([k, v]) => [k.slice(prefix.length).toLowerCase(), v]));
+}
+
+/** Run the operator's delivery program with the message on its standard input. No shell is involved. */
+function notifyWith(program: string, args: readonly string[]): (m: EscalationMessage) => Promise<void> {
+  return (m) => new Promise((done, failed) => {
+    // Without the ledger's own secrets.
+    const env = Object.fromEntries(Object.entries(process.env).filter(([k]) => !k.startsWith('NETWORK_AI_LEDGER_')));
+    const child = spawn(program, [...args], { stdio: ['pipe', 'ignore', 'inherit'], windowsHide: true, timeout: 25_000, env });
+    child.on('error', failed);
+    child.on('close', (code) => (code === 0 ? done() : failed(new Error(`${path.basename(program)} exited with ${code}`))));
+    child.stdin.on('error', () => undefined);
+    child.stdin.end(JSON.stringify(m));
+  });
+}
+
+const escalationsCmd = program.command('escalations').description('Escalation ledger: monitors report to you, and agents cannot silence them');
+
+escalationsCmd.command('serve')
+  .description(`Run the ledger and write every entry as a JSON line to standard output, for your SIEM (secrets from ${LEDGER_SECRET_ENV}, ${LEDGER_OPERATOR_ENV}, ${LEDGER_MONITOR_PREFIX}<NAME>, ${LEDGER_AGENT_PREFIX}<NAME>)`)
+  .requiredOption('--operator-pub <file>', 'operator public key; only its mutes count')
+  .requiredOption('--notify-cmd <program>', 'program that delivers a message to you; gets it as JSON on standard input and must exit with 0')
+  .option('--notify-arg <args...>', 'arguments for --notify-cmd')
+  .requiredOption('--file <file>', 'ledger file, in a directory that agents can neither read nor write')
+  .option('--expect-head <seq:hash>', 'newest entry your SIEM received (details.ledgerSeq and details.ledgerHash); refuse to start when it is missing')
+  .option('--port <n>', 'port', (v) => parseInt(v, 10), 4714)
+  .option('--host <host>', 'bind address (default: loopback)')
+  .option('--allow-remote', 'allow another address than loopback; put TLS in front of it')
+  .action(async (opts: { operatorPub: string; notifyCmd: string; notifyArg?: string[]; file: string; expectHead?: string; port: number; host?: string; allowRemote?: boolean }) => {
+    try {
+      const file = path.resolve(opts.file);
+      const operatorSecret = process.env[LEDGER_OPERATOR_ENV];
+      if (!operatorSecret) die(`set ${LEDGER_OPERATOR_ENV}`);
+      const notify = notifyWith(opts.notifyCmd, opts.notifyArg ?? []);
+      // The forwarder behind the pipe can end or hang. The ledger goes on without it, and you hear about it.
+      let forwarding = true;
+      const lost = (why: string): void => {
+        if (!forwarding) return;
+        forwarding = false;
+        const text = `[CRITICAL] The escalation ledger cannot write to standard output (${why}). Entries no longer reach your SIEM; they are still recorded. Restart the ledger and its forwarder.`;
+        process.stderr.write(`${text}\n`);
+        running?.notice(text);
+      };
+      let running: EscalationLedger | undefined;
+      process.stdout.on('error', (err) => lost(err.message));
+      // With 2>&1 this is the same broken pipe.
+      process.stderr.on('error', () => undefined);
+      const options: EscalationLedgerOptions = {
+        file, secret: ledgerSecret(), directives: new DirectiveVerifier({ operatorKeys: [readPublicKey(opts.operatorPub)] }), notify,
+        ...(opts.expectHead ? { expectHead: parseHead(opts.expectHead) } : {}),
+        siem: { record: (e: SecurityEvent) => {
+          if (process.stdout.writableLength > 16 * 1024 * 1024) lost('nobody reads it');
+          if (forwarding) process.stdout.write(`${JSON.stringify(e)}\n`);
+        } },
+      };
+      let ledger: EscalationLedger | undefined;
+      for (let tries = 0; !ledger; tries++) {
+        try {
+          ledger = new EscalationLedger(options);
+        } catch (err) {
+          // After a crash the lock of the last run needs up to a minute to expire.
+          if (!(err instanceof LedgerInUseError) || tries >= 14) throw err;
+          if (tries === 0) process.stderr.write(`${err.message}; waiting\n`);
+          await new Promise((r) => setTimeout(r, 5_000));
+        }
+      }
+      const open = ledger;
+      running = open;
+      const server = startEscalationServer(ledger, { port: opts.port, host: opts.host, allowRemote: opts.allowRemote === true, secrets: { operator: operatorSecret, monitors: namedSecrets(LEDGER_MONITOR_PREFIX), agents: namedSecrets(LEDGER_AGENT_PREFIX) } });
+      server.on('error', (err) => die(err.message));
+      ledger.start();
+      const { seq, hash } = ledger.head();
+      process.stderr.write(`✓ escalation ledger on ${opts.host ?? '127.0.0.1'}:${opts.port} → ${file} (entry ${seq}, ${hash.slice(0, 16)}…)\n`);
+      const stop = (): void => { server.close(); void open.close().then(() => process.exit(0)); };
+      process.once('SIGINT', stop);
+      process.once('SIGTERM', stop);
+    } catch (err) {
+      die(err instanceof Error ? err.message : String(err));
+    }
+  });
+
+function parseHead(v: string): { seq: number; hash: string } {
+  const m = /^(\d{1,15}):([0-9a-f]{64})$/.exec(v);
+  if (!m) die('--expect-head must be <seq>:<64 hex characters>');
+  return { seq: Number(m[1]), hash: m[2]! };
+}
+
+escalationsCmd.command('verify')
+  .description(`Check a ledger file for changed, missing, or added entries (chain key from ${LEDGER_SECRET_ENV}). Exits 1 on a problem.`)
+  .requiredOption('--file <file>', 'ledger file')
+  .option('--expect-head <seq:hash>', 'newest entry your SIEM received; without it, entries cut off at the end cannot be noticed')
+  .action((opts: { file: string; expectHead?: string }, cmd: Command) => {
+    const g = cmd.optsWithGlobals<{ data: string; env?: string; json: boolean }>();
+    try {
+      const r = verifyLedgerFile(opts.file, ledgerSecret(), opts.expectHead ? parseHead(opts.expectHead) : undefined);
+      print(g.json ? r : r.problem ? `✗ ${r.problem}` : `✓ ${r.entries} entries intact, newest ${r.head.seq}:${r.head.hash}`, g.json);
+      if (r.problem) process.exit(1);
+    } catch (err) {
+      die(err instanceof Error ? err.message : String(err));
+    }
+  });
+
+escalationsCmd.command('sign-mute <group>')
+  .description('Sign a mute for one escalation group with the operator key; everything stays recorded and in the digest')
+  .requiredOption('--hours <n>', 'how long (at most 168, or 24 with --include-critical)', (v) => Number(v))
+  .requiredOption('--issuer <name>', 'your name')
+  .option('--include-critical', 'also hold back critical reports')
+  .option('--key <file>', 'operator private key (.key)')
+  .option('--signer-cmd <program>', 'sign with an external program (HSM/KMS/YubiKey bridge) instead of --key')
+  .option('--signer-arg <args...>', 'arguments for --signer-cmd')
+  .option('--signer-pub <file>', 'public key the --signer-cmd signs for (.pub)')
+  .option('--out <file>', 'write the directive to a new file instead of printing it')
+  .action((group: string, opts: { hours: number; issuer: string; includeCritical?: boolean; key?: string; signerCmd?: string; signerArg?: string[]; signerPub?: string; out?: string }) => {
+    try {
+      const signed = signDirective({ issuer: opts.issuer, ttlMs: Math.round(opts.hours * 3_600_000), body: { kind: 'mute', group, ...(opts.includeCritical ? { includeCritical: true as const } : {}) } }, operatorKeyFrom(opts));
+      if (opts.out) fs.writeFileSync(path.resolve(opts.out), `${JSON.stringify(signed, null, 2)}\n`, { encoding: 'utf8', flag: 'wx' });
+      else print(signed, true);
+    } catch (err) {
+      die(err instanceof Error ? err.message : String(err));
+    }
+  });
+
+escalationsCmd.command('sign-revoke <directiveId>')
+  .description('Sign the early end of a mute or another directive with the operator key')
+  .requiredOption('--issuer <name>', 'your name')
+  .option('--key <file>', 'operator private key (.key)')
+  .option('--signer-cmd <program>', 'sign with an external program (HSM/KMS/YubiKey bridge) instead of --key')
+  .option('--signer-arg <args...>', 'arguments for --signer-cmd')
+  .option('--signer-pub <file>', 'public key the --signer-cmd signs for (.pub)')
+  .option('--out <file>', 'write the directive to a new file instead of printing it')
+  .action((target: string, opts: { issuer: string; key?: string; signerCmd?: string; signerArg?: string[]; signerPub?: string; out?: string }) => {
+    try {
+      const signed = signDirective({ issuer: opts.issuer, ttlMs: MAX_DIRECTIVE_MS.revoke, body: { kind: 'revoke', target } }, operatorKeyFrom(opts));
+      if (opts.out) fs.writeFileSync(path.resolve(opts.out), `${JSON.stringify(signed, null, 2)}\n`, { encoding: 'utf8', flag: 'wx' });
+      else print(signed, true);
+    } catch (err) {
+      die(err instanceof Error ? err.message : String(err));
+    }
+  });
+
+escalationsCmd.command('mute <directiveFile>')
+  .description(`Send a signed mute or revocation to the ledger (secret: ${LEDGER_OPERATOR_ENV})`)
+  .option('--url <url>', 'ledger address', 'http://127.0.0.1:4714')
+  .action(async (file: string, opts: { url: string }) => {
+    await ledgerCall(opts.url, 'POST', '/v1/directives', readJsonFile(file));
+    print('✓ applied', false);
+  });
+
+escalationsCmd.command('list')
+  .description(`Show every group (secret: ${LEDGER_OPERATOR_ENV})`)
+  .option('--url <url>', 'ledger address', 'http://127.0.0.1:4714')
+  .action(async (opts: { url: string }) => { print(await ledgerCall(opts.url, 'GET', '/v1/groups'), true); });
+
+async function ledgerCall(base: string, method: string, route: string, body?: unknown): Promise<unknown> {
+  const secret = process.env[LEDGER_OPERATOR_ENV];
+  if (!secret) die(`set ${LEDGER_OPERATOR_ENV}`);
+  const url = new URL(route, base);
+  if (url.protocol !== 'https:' && !isLoopbackHost(url.hostname)) die('use https, or http on loopback');
+  try {
+    const res = await fetch(url, { method, redirect: 'error', headers: { Authorization: `Bearer ${secret}`, 'Content-Type': 'application/json' }, ...(body !== undefined ? { body: JSON.stringify(body) } : {}) });
+    const answer = await res.json() as { error?: string };
+    if (!res.ok) die(answer.error ?? `status ${res.status}`);
+    return answer;
+  } catch (err) {
+    return die(err instanceof Error ? err.message : String(err));
+  }
+}
 
 // ── doctor ────────────────────────────────────────────────────────────────────
 

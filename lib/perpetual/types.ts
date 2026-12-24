@@ -20,6 +20,14 @@ import type { SignatureAlg } from '../pq-crypto';
 /** Risk tier a lease authorizes; higher tiers are never implied by lower ones. */
 export type LeaseTier = 'observe' | 'standard' | 'elevated';
 
+/** How many agents a run may have (enforced by `PopulationGuard`). */
+export interface PopulationLimits {
+  /** Agents alive at the same time */
+  maxLiveAgents: number;
+  /** How deep agents may start others: 0 = only the run itself starts agents */
+  maxSpawnDepth: number;
+}
+
 /** What a lease permits. Empty or missing lists mean "nothing" (fail closed). */
 export interface LeaseScope {
   tier: LeaseTier;
@@ -29,6 +37,8 @@ export interface LeaseScope {
   paths?: readonly string[];
   /** Egress route names the run may call through `EgressProxy` */
   destinations?: readonly string[];
+  /** Limits on the number of agents; absent means the policy sets none */
+  population?: PopulationLimits;
 }
 
 /** Spend ceilings for one lease period and for the run as a whole. */

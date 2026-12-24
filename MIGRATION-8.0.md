@@ -152,6 +152,10 @@ cryptographic review ([docs/audit-scope.md](docs/audit-scope.md) §A4).
 - A blackboard key must not contain a line break. Such an entry damaged the file. Keys with spaces now survive a restart.
 - `lib/legacy-shield/`, `lib/command-policy.ts`, `lib/safe-fs.ts`, and `lib/plain-data.ts` are guarded: agents need a signed approval to change them.
 
+**8.3**
+- **`ContextComposer` output:** the header of an item from an agent now reads `### (from <agent>; authority: none) <key>`, and lines in its text that start with `#` are quoted with `> `. Adjust code that parses it.
+- **`enforce` mode:** an item with a `sourceAgent` is pinned only with a valid operator directive.
+
 ## Checklist
 
 - [ ] All senders on ≥ 7.4; no `plaintext-received` events for a week
