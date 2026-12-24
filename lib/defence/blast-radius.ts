@@ -46,6 +46,8 @@ export interface GovernorVerdict {
 /** Anything a choke point can ask before acting. Must be synchronous. */
 export interface ActionGovernor {
   check(action: GovernedAction): GovernorVerdict;
+  /** The verdict without counting the action, for a governor that counts */
+  peek?(action: GovernedAction): GovernorVerdict;
 }
 
 /** Caps per agent; an omitted cap is not enforced. */
@@ -147,12 +149,25 @@ export function assertActionAllowed(governor: ActionGovernor | undefined, action
 /**
  * Combine several governors into one: every governor sees the action, in
  * order, until one refuses (the first refusal is returned). A governor that
- * throws counts as a refusal.
+ * throws counts as a refusal. Governors that can (`peek`) are asked before
+ * anything is counted, so an action that one of them refuses does not use up
+ * the caps of another.
  */
 export function composeGovernors(...governors: ActionGovernor[]): ActionGovernor {
   const list = governors.filter((g): g is ActionGovernor => g !== undefined && g !== null);
+  const peek = (action: GovernedAction): GovernorVerdict => {
+    for (const g of list) {
+      if (!g.peek) continue;
+      const verdict = governorVerdict({ check: (a) => g.peek!(a) }, action);
+      if (!verdict.allowed) return verdict;
+    }
+    return { allowed: true };
+  };
   return {
+    peek,
     check(action: GovernedAction): GovernorVerdict {
+      const before = peek(action);
+      if (!before.allowed) return before;
       for (const g of list) {
         const verdict = governorVerdict(g, action);
         if (!verdict.allowed) return verdict;
@@ -177,6 +192,12 @@ export class BlastRadiusGovernor implements ActionGovernor {
     this.maxAgents = options.maxAgents ?? 100_000;
     if (!Number.isInteger(this.maxAgents) || this.maxAgents < 1) throw new TypeError('BlastRadiusGovernor: maxAgents must be a positive integer');
     this.now = options.now ?? Date.now;
+  }
+
+  /** Refused when the agent is halted already. Whether the action crosses a cap is decided by {@link check}. */
+  peek(action: GovernedAction): GovernorVerdict {
+    const halted = this.agents.get(action?.agentId)?.halted ?? null;
+    return halted !== null ? { allowed: false, reason: `agent halted: ${halted}` } : { allowed: true };
   }
 
   /** Record `action` and decide whether it may happen. */

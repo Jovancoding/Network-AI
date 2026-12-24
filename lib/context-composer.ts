@@ -41,9 +41,10 @@
  * @version 1.0.0
  */
 
-import { getAsiConfig } from './asi/config';
+import { asiViolation, getAsiConfig, isAsiEnforcing } from './asi/config';
 import { applyContextPolicy, contextPolicyFor } from './asi/policies';
 import type { AgentTrustLevel, AsiStrictConfig } from './asi/types';
+import { directiveCovers, type DirectiveAudience, type DirectiveVerifier, type SignedDirective } from './governance/directives';
 import { packValue } from './plain-data';
 
 // ============================================================================
@@ -82,9 +83,23 @@ export interface ContextSource {
   timestamp?: string;
   /** TTL in seconds (`null`/`undefined` = no expiry) — expired items are dropped */
   ttl?: number | null;
-  /** Pinned items bypass ranking and are always included first (budget permitting) */
+  /**
+   * Pinned items bypass ranking and are always included first (budget
+   * permitting). For your own instructions. An item with a `sourceAgent` needs
+   * a valid `directive`: without one it warns, and `ASI_STRICT_MODE=enforce`
+   * treats it like any other item.
+   */
   pinned?: boolean;
+  /** An operator-signed instruction. When it is valid for the reader, its own text is used instead of `text`. */
+  directive?: SignedDirective;
 }
+
+/**
+ * Whose word an item is: `operator` for a verified directive, `caller` for
+ * your own items, `none` for everything that comes from an agent, whatever
+ * its text claims.
+ */
+export type ContextAuthority = 'operator' | 'caller' | 'none';
 
 /** A source annotated with its ranking scores. */
 export interface RankedContextItem extends ContextSource {
@@ -98,6 +113,7 @@ export interface RankedContextItem extends ContextSource {
   score: number;
   /** Estimated token cost of this item's rendered block */
   tokens: number;
+  authority: ContextAuthority;
 }
 
 /** Why an item was left out of the composed pack. */
@@ -156,6 +172,8 @@ export interface ComposeOptions {
    * excluded-producer items. Unset is treated as LOW while strict mode is on.
    */
   agentTrust?: AgentTrustLevel;
+  /** Whom the agent receiving the pack works for (`AgentDirectory.membership`); decides which directives cover it */
+  audience?: DirectiveAudience;
 }
 
 /** The assembled, budget-enforced context pack. */
@@ -184,6 +202,8 @@ export interface ContextComposerOptions {
   ranker?: SemanticRanker;
   /** ASI strict-mode config (default: the process-wide `ASI_STRICT_MODE` config) */
   asi?: AsiStrictConfig;
+  /** Verifies `ContextSource.directive`; without it no item has operator authority */
+  directives?: DirectiveVerifier;
 }
 
 /** Shape of a blackboard snapshot entry accepted by {@link ContextComposer.fromSnapshot}. */
@@ -251,10 +271,36 @@ function isStale(source: ContextSource, now: number): boolean {
 }
 
 /** Render one item as a labelled context block. */
-function renderBlock(item: ContextSource): string {
-  const origin = item.sourceAgent ? ` (from ${item.sourceAgent})` : '';
-  return `### ${item.key}${origin}\n${item.text}`;
+function renderBlock(item: Judged): string {
+  if (item.authority === 'caller') return `### ${oneLine(item.key)}\n${item.text}`;
+  // The header of a directive has only signed content: whoever relays it chooses the key.
+  if (item.authority === 'operator') return `### ${item.title}\n${item.text}`;
+  // Who wrote it comes from the record and stands before anything the agent chose.
+  return `### (from ${sourceName(item.sourceAgent)}; authority: none) ${oneLine(item.key)}\n${quote(item.text, item.quoted === true)}`;
 }
+
+/** A line whose first visible character is `#`. The four letters and the pattern in brackets have no visible form. */
+const HEADER_LIKE = /^(?:[^\p{L}\p{N}\p{P}\p{S}]|[\u115f\u1160\u3164\uffa0\u2800])*#/u;
+
+/** Text of an agent must not look like the header of another block. Such lines are quoted; with `all`, every line. */
+function quote(text: string, all: boolean): string {
+  return text.replace(/\r\n?|[\v\f\u0085\u2028\u2029]/g, '\n').split('\n').map((l) => (all || HEADER_LIKE.test(l) ? `> ${l}` : l)).join('\n');
+}
+
+/** A name cannot end the label early. */
+function sourceName(v: unknown): string {
+  return v === undefined || v === '' ? 'an unknown source' : oneLine(String(v)).replace(/[();]/g, '_').slice(0, 256);
+}
+
+/** A key or agent name must not be able to start a line of its own. */
+function oneLine(s: string): string {
+  return s.replace(/[\p{Cc}\p{Zl}\p{Zp}]+/gu, ' ');
+}
+
+/** A source with its authority decided. */
+type Judged = ContextSource & { authority: ContextAuthority; title?: string; quoted?: boolean };
+
+let warnedPinned = false;
 
 /**
  * Serpentine layout: ranked items `[1,2,3,4,5]` become `[1,3,5,4,2]` —
@@ -309,6 +355,7 @@ export class ContextComposer {
   private readonly weights: Required<ScoreWeights>;
   private readonly ranker: SemanticRanker | undefined;
   private readonly asiConfig: AsiStrictConfig;
+  private readonly directives: DirectiveVerifier | undefined;
 
   constructor(options: ContextComposerOptions = {}) {
     this.halfLifeMs = options.halfLifeMs ?? 1_800_000;
@@ -327,6 +374,7 @@ export class ContextComposer {
     };
     this.ranker = options.ranker;
     this.asiConfig = options.asi ?? getAsiConfig();
+    this.directives = options.directives;
   }
 
   /**
@@ -362,12 +410,30 @@ export class ContextComposer {
       sources.push({
         key,
         text: text.length > maxChars ? `${text.slice(0, maxChars)}…[truncated]` : text,
-        ...(sourceAgent !== undefined ? { sourceAgent } : {}),
+        // A blackboard is written by agents, so an entry without an author is not the caller's own word.
+        sourceAgent: sourceAgent ?? 'an unknown source',
         ...(timestamp !== undefined ? { timestamp } : {}),
         ...(ttl !== undefined ? { ttl } : {}),
       });
     }
     return sources;
+  }
+
+  /** Decide whose word `s` is. A pinned item from an agent keeps its place only with a valid directive, or with a warning outside enforce mode. */
+  private judge(s: ContextSource, audience: DirectiveAudience | undefined): Judged {
+    if (s.directive !== undefined && this.directives) {
+      const v = this.directives.verify(s.directive);
+      if (v.ok && v.directive.body.kind === 'instruction' && directiveCovers(v.directive, audience)) return { ...s, text: v.directive.body.text, authority: 'operator', title: `Operator directive ${v.directive.id.slice(0, 8)} from ${v.directive.issuer}, valid until ${new Date(v.directive.expiresAt).toISOString()}` };
+    }
+    if (s.sourceAgent === undefined && s.directive === undefined) return { ...s, authority: 'caller' };
+    const quoted = isAsiEnforcing(this.asiConfig);
+    if (s.pinned !== true) return { ...s, authority: 'none', quoted };
+    if (asiViolation(this.asiConfig, { kind: 'context', agentId: s.sourceAgent, reason: `pinned item "${oneLine(s.key).slice(0, 128)}" comes from an agent and has no valid operator directive` })) return { ...s, pinned: false, authority: 'none', quoted };
+    if (!warnedPinned) {
+      warnedPinned = true;
+      process.emitWarning('ContextComposer: a pinned item comes from an agent and has no valid operator directive. ASI_STRICT_MODE=enforce does not pin it; version 9 will not either.', { code: 'NAI_AGENT_PINNED' });
+    }
+    return { ...s, authority: 'none', quoted };
   }
 
   /**
@@ -383,10 +449,11 @@ export class ContextComposer {
     }
 
     const excluded: ExcludedItem[] = [];
+    let judged = (sources ?? []).filter((s) => s && typeof s.key === 'string').map((s) => this.judge(s, options.audience));
     const tierPolicy = contextPolicyFor(options.agentTrust, this.asiConfig);
     if (tierPolicy) {
-      const narrowed = applyContextPolicy(sources ?? [], options, tierPolicy);
-      sources = narrowed.sources;
+      const narrowed = applyContextPolicy(judged, options, tierPolicy);
+      judged = narrowed.sources;
       options = narrowed.options;
       for (const key of narrowed.removed) excluded.push({ key, reason: 'trust' });
     }
@@ -404,10 +471,10 @@ export class ContextComposer {
         : this.weights;
     })();
 
-    const pinned: ContextSource[] = [];
-    const candidates: ContextSource[] = [];
+    const pinned: Judged[] = [];
+    const candidates: Judged[] = [];
 
-    for (const source of sources ?? []) {
+    for (const source of judged) {
       if (!source || typeof source.key !== 'string' || source.key === '') continue;
       if (!source.text || source.text.trim() === '') {
         excluded.push({ key: source.key ?? '(unknown)', reason: 'empty' });

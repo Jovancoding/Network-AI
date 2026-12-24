@@ -28,6 +28,7 @@ import {
 } from '../pq-crypto';
 import { SELF_IMPROVE_TOOL } from './types';
 import type { AcceptedRisk, AttestationKind, AttestationRequirement, KeyReleaseRequirement, LeaseClaims, LeaseScope, LeaseTier, RenewalPolicy, RootOfTrust, SignedLease, SignedPolicy } from './types';
+import { populationWithin } from './core';
 
 export type { PublicKeyLike, PrivateKeyLike, SignatureAlg, PqScheme } from '../pq-crypto';
 
@@ -235,6 +236,10 @@ function validateScope(scope: LeaseScope, label: string): void {
         : typeof item === 'string' && NAME.test(item);
       if (!ok) throw new TypeError(`${label}.${field} contains an invalid entry`);
     }
+  }
+  if (scope.population !== undefined) {
+    const { maxLiveAgents: live, maxSpawnDepth: depth } = scope.population ?? {};
+    if (!Number.isInteger(live) || live < 0 || live > 1_000_000 || !Number.isInteger(depth) || depth < 0 || depth > 1_000) throw new TypeError(`${label}.population needs maxLiveAgents (0-1,000,000) and maxSpawnDepth (0-1,000)`);
   }
 }
 
@@ -503,5 +508,5 @@ export function scopeWithin(inner: LeaseScope, outer: LeaseScope): boolean {
   if (TIERS.indexOf(inner.tier) > TIERS.indexOf(outer.tier)) return false;
   const subset = (a: readonly string[] | undefined, b: readonly string[] | undefined): boolean =>
     (a ?? []).every((x) => (b ?? []).includes(x));
-  return subset(inner.tools, outer.tools) && subset(inner.paths, outer.paths) && subset(inner.destinations, outer.destinations);
+  return subset(inner.tools, outer.tools) && subset(inner.paths, outer.paths) && subset(inner.destinations, outer.destinations) && populationWithin(inner.population, outer.population);
 }

@@ -850,6 +850,7 @@ npm run owasp:evidence                # Regenerate docs/owasp-evidence.md
 | [THREAT_MODEL.md](THREAT_MODEL.md) | Adversary profiles (incl. self-modifying long-running agents, quantum-capable attackers, attackers between agents), trust boundaries, explicit non-goals, security controls summary |
 | [docs/owasp-evidence.md](docs/owasp-evidence.md) | Generated OWASP Agentic Top 10 evidence: the tests behind each risk and their last result |
 | [docs/audit-scope.md](docs/audit-scope.md) | Scope pack for the external cryptographic review and penetration test: constructions, signed formats, invariants, open questions |
+| [docs/governance.md](docs/governance.md) | Escalation ledger, signed directives, and caps for large groups of agents |
 | [MIGRATION-8.0.md](MIGRATION-8.0.md) | Upgrading to 8.0 and later 8.x: receivers refuse plaintext by default, upgrade order, temporary opt-out |
 | [docs/hardened-deployment.md](docs/hardened-deployment.md) | Production deployment of the Perpetual Runtime: keys and signers, posture gate, durable authority state, tripwires, checkpoints, attestation, audit, compromise runbook, drills |
 | [DATA_LOCATIONS.md](DATA_LOCATIONS.md) | Every file Network-AI creates — path, purpose, data classification, operator responsibilities (incl. Perpetual Runtime keys, audits, snapshots) |

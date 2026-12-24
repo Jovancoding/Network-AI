@@ -136,6 +136,12 @@ export interface AgentKeyCard {
   signingKeyPem: string;
   /** X25519 + ML-KEM-768 public key (base64url); without it the agent cannot receive encrypted messages */
   kemPublicKey?: string;
+  /** The person this agent works for */
+  principal?: string;
+  /** Instead of `principal`, for a shared agent: everybody it works for. It gets only the access they have in common (`SponsorGovernor`). */
+  sponsors?: readonly string[];
+  /** The organization it belongs to */
+  org?: string;
   issuedAt: number;
   expiresAt: number;
 }
@@ -148,11 +154,20 @@ export interface SignedAgentKeyCard {
   signature: string;
 }
 
+function membershipProblem(c: Pick<AgentKeyCard, 'principal' | 'sponsors' | 'org'>): string | null {
+  const name = (v: unknown): boolean => typeof v === 'string' && AGENT.test(v);
+  if (c.principal !== undefined && c.sponsors !== undefined) return 'give either principal or sponsors';
+  if (c.principal !== undefined && !name(c.principal)) return 'invalid principal';
+  if (c.org !== undefined && !name(c.org)) return 'invalid org';
+  if (c.sponsors !== undefined && !(Array.isArray(c.sponsors) && c.sponsors.length > 0 && c.sponsors.length <= 32 && c.sponsors.every(name) && new Set(c.sponsors).size === c.sponsors.length)) return 'sponsors must list 1-32 different names';
+  return null;
+}
+
 /** Sign a key card for `keys` with a directory authority key (default lifetime 30 days, at most 1 year). */
 export function signAgentKeyCard(
   keys: Pick<AgentKeys, 'agentId' | 'kemPublicKey'> & { signing: { publicKey: PublicKeyLike } },
   authorityKey: SigningKeyPair | Signer,
-  opts: { ttlMs?: number; now?: number } = {},
+  opts: { ttlMs?: number; now?: number; principal?: string; sponsors?: readonly string[]; org?: string } = {},
 ): SignedAgentKeyCard {
   if (typeof keys?.agentId !== 'string' || !AGENT.test(keys.agentId)) throw new TypeError('signAgentKeyCard: invalid agentId');
   if (!isPostQuantumAlg(algOf(keys.signing.publicKey))) throw new TypeError('signAgentKeyCard: agent signing keys must be hybrid post-quantum keys');
@@ -165,9 +180,14 @@ export function signAgentKeyCard(
     agentId: keys.agentId,
     signingKeyPem: exportPublicKeyPem(keys.signing.publicKey),
     ...(keys.kemPublicKey ? { kemPublicKey: b64(keys.kemPublicKey) } : {}),
+    ...(opts.principal !== undefined ? { principal: opts.principal } : {}),
+    ...(opts.sponsors !== undefined ? { sponsors: [...opts.sponsors] } : {}),
+    ...(opts.org !== undefined ? { org: opts.org } : {}),
     issuedAt,
     expiresAt: issuedAt + ttl,
   };
+  const problem = membershipProblem(card);
+  if (problem) throw new TypeError(`signAgentKeyCard: ${problem}`);
   const { alg, keyId, signature } = signWith(card, authorityKey, 'directory authority key');
   return { card, alg, keyId, signature };
 }
@@ -246,6 +266,8 @@ export class AgentDirectory {
     if (!c || c.v !== 'nai-agent-card-v1' || typeof c.agentId !== 'string' || !AGENT.test(c.agentId) || typeof c.signingKeyPem !== 'string' || c.signingKeyPem.length > 16_384 || !Number.isFinite(c.issuedAt) || !Number.isFinite(c.expiresAt)) {
       throw new TypeError('AgentDirectory.add: malformed card');
     }
+    const problem = membershipProblem(c);
+    if (problem) throw new TypeError(`AgentDirectory.add: ${problem}`);
     const authority = this.authorities.get(signed.keyId);
     if (!authority || !verifyCanonical(c, signed.signature, authority, signed.alg)) throw new Error('AgentDirectory.add: card is not signed by a directory authority');
     const now = this.now();
@@ -328,6 +350,17 @@ export class AgentDirectory {
     const p = this.prekeys.get(agentId);
     if (p && p.expiresAt > now) return { signingKey: e.signingKey, keyId: e.keyId, kemPublicKey: p.kemPublicKey, kemKeyId: p.kemKeyId };
     return { signingKey: e.signingKey, keyId: e.keyId, ...(e.kemPublicKey ? { kemPublicKey: e.kemPublicKey } : {}) };
+  }
+
+  /**
+   * Whom `agentId` works for, from its signed card; `null` when the agent is
+   * unknown, revoked, or expired. `principals` is empty on a card without any.
+   */
+  membership(agentId: string): { principals: readonly string[]; org?: string } | null {
+    const e = this.entries.get(agentId);
+    if (!e || e.card.expiresAt <= this.now()) return null;
+    const { principal, sponsors, org } = e.card;
+    return { principals: sponsors ? [...sponsors] : principal !== undefined ? [principal] : [], ...(org !== undefined ? { org } : {}) };
   }
 
   /** Plain-data revocations to persist across restarts. */

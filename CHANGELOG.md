@@ -7,6 +7,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+- **Governance for large groups of agents** (opt-in, `lib/governance/`, [docs/governance.md](docs/governance.md)).
+  - `EscalationLedger`: monitors report to an append-only, hash-chained ledger in a process of the operator. Agents can add evidence and raise the severity, and nobody can lower, change, or delete an entry. Repeats are grouped, critical ones are sent at once, the rest in a daily digest. Mutes need an operator signature, end after at most 7 days (24 hours for critical), and hide nothing from the record. `EscalationClient` keeps reports locally while the ledger cannot be reached. CLI: `network-ai escalations serve | verify | sign-mute | sign-revoke | mute | list`.
+  - `signDirective` / `DirectiveVerifier`: standing rules with issuer, scope, and end, signed by an operator.
+  - `SpreadDetector` reports instructions that spread between agents.
+  - `GroupGovernor` caps actions per principal, per group, and overall, without halting anybody. `SponsorGovernor` gives a shared agent only what all its sponsors have.
+  - `scope.population` in the lease policy limits live agents and spawn depth (`PopulationGuard`, `StrategyAgent({ population })`).
+- Agent cards can name a `principal` or `sponsors`, and an `org`; `AgentDirectory.membership()`.
+
+### Changed
+- `ContextComposer` starts the header of an item from an agent with `(from <agent>; authority: none)`, and quotes lines in its text that look like a header (`>`). Entries without an author count as written by an agent. Under `enforce`, the whole text is quoted. Under `ASI_STRICT_MODE=enforce`, an item from an agent is pinned only with a valid operator directive; otherwise it warns once (`NAI_AGENT_PINNED`).
+- `lib/governance/` is a guarded path by default.
+- `composeGovernors` asks every governor that can answer without counting (`peek`) before any of them counts, so an action that one refuses does not use up the caps of another.
+
 ## [8.2.0] - 2026-12-24
 
 ### Added

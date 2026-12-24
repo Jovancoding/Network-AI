@@ -47,12 +47,22 @@ export function recordSpend(prev: { usd: number; tokens: number }, reported: { u
 
 const TIERS = ['observe', 'standard', 'elevated'] as const;
 
+/** Whether `inner` allows no more agents than `outer`. */
+export function populationWithin(inner: LeaseScope['population'], outer: LeaseScope['population']): boolean {
+  const valid = (n: unknown): boolean => typeof n === 'number' && Number.isInteger(n) && n >= 0;
+  // Incomplete limits limit nothing, so they are not accepted either.
+  if (inner !== undefined && !(inner !== null && typeof inner === 'object' && valid(inner.maxLiveAgents) && valid(inner.maxSpawnDepth))) return false;
+  if (outer === undefined) return true;
+  const within = (a: unknown, b: number): boolean => typeof a === 'number' && Number.isInteger(a) && a >= 0 && a <= b;
+  return within(inner?.maxLiveAgents, outer.maxLiveAgents) && within(inner?.maxSpawnDepth, outer.maxSpawnDepth);
+}
+
 /** Whether `inner` grants nothing beyond `outer`. */
 export function scopeWithinCore(inner: LeaseScope, outer: LeaseScope): boolean {
   if (!inner || !outer || !TIERS.includes(inner.tier) || TIERS.indexOf(inner.tier) > TIERS.indexOf(outer.tier)) return false;
   const subset = (a: unknown, b: readonly string[] | undefined): boolean =>
     a === undefined || (Array.isArray(a) && a.every((x) => typeof x === 'string' && (b ?? []).includes(x)));
-  return Array.isArray(inner.tools) && subset(inner.tools, outer.tools) && subset(inner.paths, outer.paths) && subset(inner.destinations, outer.destinations);
+  return Array.isArray(inner.tools) && subset(inner.tools, outer.tools) && subset(inner.paths, outer.paths) && subset(inner.destinations, outer.destinations) && populationWithin(inner.population, outer.population);
 }
 
 /** The policy parts tightening may change. */
