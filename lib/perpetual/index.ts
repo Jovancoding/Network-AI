@@ -103,7 +103,7 @@ export { signCapabilityEval, verifyCapabilityEval } from './capability-eval';
 export type { CapabilityEval, SignedCapabilityEval } from './capability-eval';
 export { MerkleAuditLog, FileWitness, leafHashOf, verifyInclusion, verifyConsistency, verifyTreeHead, classifyClaim } from './merkle-audit';
 export type { TreeHead, SignedTreeHead, ClaimProof, ClaimStatus } from './merkle-audit';
-export { AnchoredAuditLog, SoftwareAnchor, Tpm2ToolsAnchor, pcrExtend, anchorDigest, verifyAnchorJournal } from './tpm-anchor';
+export { AnchoredAuditLog, SoftwareAnchor, Tpm2ToolsAnchor, anchorPcrProblem, isResettablePcr, pcrExtend, anchorDigest, verifyAnchorJournal } from './tpm-anchor';
 export { AUTHORITY_STATE_MAX_BYTES } from './authority-state';
 export type { AuthorityStateOptions } from './authority-state';
 export type { MeasurementAnchor, AnchorJournalEntry, RootedLog, CommandRunner } from './tpm-anchor';
@@ -152,7 +152,7 @@ export { LeaseSupervisor, loadSupervisedRuns, validateSupervisedRun, leaseFileWr
 export type { SupervisedRun, LeaseStatusSource, SupervisorEvent, LeaseSupervisorOptions, SupervisorHeartbeat } from './supervisor';
 export {
   BPF_PROGRAM_KINDS, BPF_OBJECT_MAX_BYTES, validateBpfManifest, signBpfManifest, verifyBpfManifest, bpfObjectDigest, loadVerifiedBpfObjects,
-  checkNetworkAllowRules, BpfNetworkCutoff,
+  checkNetworkAllowRules, checkBtf, KERNEL_BTF_FILE, BpfNetworkCutoff,
 } from './ebpf';
 export type {
   BpfProgramKind, BpfManifestEntry, BpfManifest, SignedBpfManifest, VerifiedBpfObject, NetworkAllowRule, BpfLoader, BpfNetworkCutoffOptions, BpfCutoffResult,

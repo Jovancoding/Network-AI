@@ -20,6 +20,10 @@ import { readBounded, readKeyPair } from './files';
 import { checkHardenedNode } from './sandbox';
 import { loadSeccompProfile, seccompBlocksIoUring, seccompBlocksReuseportBpf } from './seccomp';
 import { checkSupervisorHeartbeat } from './supervisor';
+import { checkBtf } from './ebpf';
+import { PQ_TLS_GROUP, postQuantumTlsSupported } from './pq-tls';
+import { anchorPcrProblem } from './tpm-anchor';
+import { isAsiEnforcing } from '../asi/config';
 import { algOf, ED25519_ALG, legacyEd25519Allowed, pemHasPostQuantumSeed, type PublicKeyLike } from '../pq-crypto';
 
 /** Identifier of a posture check (stable; used with `--accept-risk`). */
@@ -40,13 +44,18 @@ export type PostureCheckId =
   | 'reuseport-bpf-blocked'
   | 'agent-user-in-tss'
   | 'supervisor-heartbeat'
-  | 'gpu-sharing';
+  | 'gpu-sharing'
+  | 'resettable-pcr'
+  | 'pq-tls-runtime'
+  | 'operator-key-file'
+  | 'bpf-btf';
 
 /** Every check id, for validating `--accept-risk`. */
 export const POSTURE_CHECK_IDS: readonly PostureCheckId[] = [
   'operator-key-present', 'key-file-mode', 'post-quantum-keys', 'runs-as-agent-user', 'runs-as-root', 'weak-secret', 'duplicate-secret',
   'remote-bind-no-tls', 'weak-sandbox-runtime', 'hardened-node', 'single-authority', 'agent-user-unset',
   'io-uring-blocked', 'reuseport-bpf-blocked', 'agent-user-in-tss', 'supervisor-heartbeat', 'gpu-sharing',
+  'resettable-pcr', 'pq-tls-runtime', 'operator-key-file', 'bpf-btf',
 ];
 
 /** One check result. `severity: 'fail'` blocks startup unless accepted; `'warn'` never blocks. */
@@ -91,6 +100,18 @@ export interface PostureInput {
   supervisorHeartbeat?: { file: string; maxAgeMs?: number; now?: number };
   /** GPU devices per agent, e.g. `{ a1: ['GPU-0'], a2: ['GPU-0'] }`, for `gpu-sharing` */
   gpu?: { assignments: Readonly<Record<string, readonly string[]>>; mpsActive?: boolean; mpsPipeDir?: string };
+  /** TPM PCR that anchors the authority state or audit log (`resettable-pcr`): only 0–15 are safe from a reset without a reboot */
+  anchorPcr?: { pcr: number; allowResettablePcr?: boolean };
+  /** This is a development machine: a resettable PCR is only a warning */
+  development?: boolean;
+  /** Check that this process can offer post-quantum TLS (`pq-tls-runtime`). Pass values to check another runtime. */
+  tlsRuntime?: true | { node: string; openssl: string; offersPq: boolean };
+  /** How the operator key signs (`operator-key-file`): a key file, or an external signer (`--signer-cmd`) */
+  operatorSigner?: 'file' | 'external';
+  /** Check that the kernel exposes BTF, which the BPF network cut-off needs (`bpf-btf`) */
+  bpfCutoff?: true | { btfFile: string };
+  /** Apply `ASI_STRICT_MODE=enforce` severities (default: whether that mode is on) */
+  strict?: boolean;
   /** Override the platform (tests) */
   platform?: NodeJS.Platform;
 }
@@ -122,6 +143,7 @@ export function runPostureChecks(input: PostureInput): PostureReport {
   const platform = input.platform ?? process.platform;
   const controlPlane = input.role === 'authority' || input.role === 'proxy' || input.role === 'sentry' || input.role === 'supervisor';
   const user = input.currentUser ?? safeUser();
+  const strict = input.strict ?? isAsiEnforcing();
 
   // Operator key must never be on a control-plane host that runs unattended.
   if (controlPlane) {
@@ -222,7 +244,8 @@ export function runPostureChecks(input: PostureInput): PostureReport {
 
   if (input.role === 'authority' || input.authorityThreshold !== undefined) {
     const k = input.authorityThreshold ?? 1;
-    add('single-authority', k >= 2, 'warn', k >= 2 ? `${k}-of-n authorities` : 'single lease authority; high-risk policies need k >= 2 or an audited acceptRisk');
+    // The supervisor is the stop itself: refusing to start it would leave agents without one.
+    add('single-authority', k >= 2, strict && input.role !== 'supervisor' ? 'fail' : 'warn', k >= 2 ? `${k}-of-n authorities` : 'single lease authority; high-risk policies need k >= 2 or an audited acceptRisk');
   }
 
   if (input.sandboxRuntime !== undefined || input.seccompProfile !== undefined) {
@@ -240,6 +263,31 @@ export function runPostureChecks(input: PostureInput): PostureReport {
   if (input.supervisorHeartbeat) {
     const r = checkSupervisorHeartbeat(input.supervisorHeartbeat.file, { maxAgeMs: input.supervisorHeartbeat.maxAgeMs, now: input.supervisorHeartbeat.now });
     add('supervisor-heartbeat', r.ok, 'fail', r.detail);
+  }
+
+  if (input.anchorPcr) {
+    const { pcr, allowResettablePcr } = input.anchorPcr;
+    const problem = anchorPcrProblem(pcr) ?? (allowResettablePcr === true ? 'allowResettablePcr is set' : null);
+    add('resettable-pcr', problem === null, input.development === true ? 'warn' : 'fail', problem !== null
+      ? `${problem}: a forged log or state could be anchored again; use a dedicated PCR in 0–15`
+      : `PCR ${pcr} is reset only by a reboot`);
+  }
+
+  if (input.tlsRuntime) {
+    const rt = input.tlsRuntime === true ? { node: process.versions.node, openssl: process.versions.openssl, offersPq: postQuantumTlsSupported() } : input.tlsRuntime;
+    add('pq-tls-runtime', rt.offersPq, strict ? 'fail' : 'warn', rt.offersPq
+      ? `Node.js ${rt.node} (OpenSSL ${rt.openssl}) offers ${PQ_TLS_GROUP}`
+      : `Node.js ${rt.node} (OpenSSL ${rt.openssl}) cannot offer ${PQ_TLS_GROUP}; use Node.js 22.20+ or 24.5+ with OpenSSL 3.5+`);
+  }
+
+  if (input.operatorSigner !== undefined) {
+    const external = input.operatorSigner === 'external';
+    add('operator-key-file', external, 'warn', external ? 'the operator key signs through an external signer' : 'the operator key is a file; keep it in an HSM, KMS, or hardware key and sign with --signer-cmd');
+  }
+
+  if (input.bpfCutoff) {
+    const r = checkBtf({ platform, ...(input.bpfCutoff === true ? {} : { file: input.bpfCutoff.btfFile }) });
+    add('bpf-btf', r.ok, 'fail', r.detail);
   }
 
   if (input.gpu) {

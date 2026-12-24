@@ -26,6 +26,8 @@
  * @module PerpetualShirudo
  */
 
+import { isAsiEnforcing } from '../asi/config';
+import { anchorPcrProblem } from './tpm-anchor';
 import { spawnSync } from 'child_process';
 import { createHash, randomBytes } from 'crypto';
 import * as fs from 'fs';
@@ -139,6 +141,12 @@ export interface ShirudoAttestationOptions {
   expectChains: readonly string[];
   /** Approved config root and its PCR (`--expect-config-root`, `--expect-config-pcr`) */
   configRoot?: { root: string; pcr: number };
+  /**
+   * Accept a `configRoot.pcr` above 15, which can be reset without a reboot.
+   * For development; without it such a PCR warns, and is refused under
+   * `ASI_STRICT_MODE=enforce`.
+   */
+  allowResettablePcr?: boolean;
 }
 
 /**
@@ -157,6 +165,12 @@ export class ShirudoAttestationVerifier implements AttestationVerifier {
       throw new TypeError('ShirudoAttestationVerifier: expectChains must list 1–64 register values (64 hex)');
     }
     if (opts.configRoot && (!HEX64.test(opts.configRoot.root) || !Number.isInteger(opts.configRoot.pcr) || opts.configRoot.pcr < 0 || opts.configRoot.pcr > 23)) throw new TypeError('ShirudoAttestationVerifier: invalid configRoot');
+    const pcrProblem = opts.configRoot ? anchorPcrProblem(opts.configRoot.pcr) : null;
+    if (pcrProblem !== null && opts.allowResettablePcr !== true) {
+      const problem = `ShirudoAttestationVerifier: ${pcrProblem}, so a changed configuration could be measured again as the approved one; use a PCR in 0–15`;
+      if (isAsiEnforcing()) throw new TypeError(`${problem} (or allowResettablePcr for development)`);
+      process.emitWarning(problem, { code: 'NAI_RESETTABLE_PCR' });
+    }
   }
 
   verify(evidence: string, nonce: string): AttestationResult {

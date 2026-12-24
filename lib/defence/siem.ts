@@ -21,6 +21,9 @@ import { canonicalHash } from '../asi/canonical';
 import { PACKAGE_VERSION } from '../package-version';
 import type { BlastRadiusBreach } from './blast-radius';
 import type { QuarantineEvent } from './quarantine';
+import type { StagingEvent } from '../assurance/staging';
+import type { ComplianceViolation } from '../compliance-monitor';
+import type { ITelemetryProvider } from '../telemetry-provider';
 
 /** Severity of a security event. */
 export type SecuritySeverity = 'info' | 'low' | 'medium' | 'high' | 'critical';
@@ -230,6 +233,69 @@ export function quarantineToEvent(event: QuarantineEvent): SecurityEvent {
     outcome: event.action === 'release-refused' ? 'denied' : 'success',
     details: { id: event.id, ...(event.steps ? { steps: event.steps } : {}) },
   };
+}
+
+/** Map a `ComplianceMonitor` violation to a security event (pass it to `onViolation`). */
+export function complianceToEvent(violation: ComplianceViolation): SecurityEvent {
+  const time = Date.parse(violation.timestamp);
+  return {
+    time: Number.isFinite(time) ? time : Date.now(),
+    source: 'compliance-monitor',
+    type: `compliance.${violation.type.toLowerCase()}`,
+    severity: violation.severity,
+    message: violation.message,
+    agentId: violation.agentId,
+    outcome: 'failure',
+    details: { id: violation.id, ...(violation.metadata ?? {}) },
+  };
+}
+
+/** Map a `DelayedFinality` event to a security event (pass it to `onEvent`). */
+export function stagingToEvent(event: StagingEvent): SecurityEvent {
+  // `held` means the change was refused for now; a retry of a vetoed change is reported that way too.
+  const vetoed = event.action === 'vetoed' || (event.action === 'held' && /^vetoed by /.test(event.reason ?? ''));
+  const stopped = vetoed || event.action === 'held';
+  return {
+    time: event.at,
+    source: 'delayed-finality',
+    type: `staging.${event.action}`,
+    severity: vetoed ? 'high' : stopped ? 'low' : 'info',
+    message: `${event.action} ${event.key}${event.reason ? `: ${event.reason}` : ''}`,
+    agentId: event.proposer,
+    outcome: stopped ? 'blocked' : 'success',
+    details: { changeHash: event.changeHash, key: event.key, ...(event.by ? { by: event.by } : {}) },
+  };
+}
+
+/** Map a decoy hit (`onTripwire` of `EgressProxy` or `LegacyMediator`) to a security event. The decoy value itself is never included. */
+export function tripwireToEvent(hit: { label: string; route?: string; runId?: string; leaseId?: string }, at: number = Date.now()): SecurityEvent {
+  return {
+    time: at,
+    source: 'tripwire',
+    type: 'tripwire.hit',
+    severity: 'critical',
+    message: `decoy credential used: ${hit.label}`,
+    ...(hit.runId ? { runId: hit.runId } : {}),
+    outcome: 'blocked',
+    details: { label: hit.label, ...(hit.route ? { route: hit.route } : {}), ...(hit.leaseId ? { leaseId: hit.leaseId } : {}) },
+  };
+}
+
+/**
+ * Record a security event as a span of your telemetry provider (OpenTelemetry
+ * through `ITelemetryProvider`). A provider that fails never disturbs the
+ * component that reported the event.
+ */
+export function recordSecurityEvent(provider: ITelemetryProvider, event: SecurityEvent): void {
+  try {
+    const id = provider.startSpan(`security.${event.type}`, {
+      'security.source': event.source, 'security.severity': event.severity, 'security.message': event.message,
+      ...(event.agentId ? { 'agent.id': event.agentId } : {}), ...(event.runId ? { 'run.id': event.runId } : {}), ...(event.outcome ? { 'security.outcome': event.outcome } : {}),
+    });
+    provider.endSpan(id, event.outcome === 'success' ? 'ok' : 'error');
+  } catch {
+    // Telemetry must not break the monitor or decide anything.
+  }
 }
 
 // ============================================================================

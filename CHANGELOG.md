@@ -10,6 +10,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Added
 - **Legacy Software Shield** (opt-in, `lib/legacy-shield/`, [docs/legacy-shield.md](docs/legacy-shield.md)): agents use old command-line programs, databases, and services without writing commands or SQL and without holding credentials. `QuarantinedExtractor` turns an untrusted document into typed values. The planner sees only those values and names an operator-written template. `LegacyMediator`, outside the sandbox, checks the lease, plan, limits, and values, asks a person before anything that changes data, and removes credentials from the output, which goes through an extractor again.
 - `LegacyShieldAdapter` (33 adapters), `HttpLegacyClient`, and `RelayLegacyClient`; `VsockRelay` option `legacyMediatorUrl`.
+- Posture checks `resettable-pcr`, `pq-tls-runtime`, `operator-key-file`, and `bpf-btf`; `perpetual doctor` options `--state-pcr`, `--development`, `--operator-signer`, and `--bpf-cutoff`.
+- `complianceToEvent`, `stagingToEvent`, and `tripwireToEvent` send `ComplianceMonitor`, `DelayedFinality`, and decoy events to `SiemSink`; `recordSecurityEvent` sends any security event to a telemetry provider.
 - `ShellExecutor.executeArgv()` and `SandboxPolicy.isArgvAllowed()` for argument lists, `ShellExecutor` options `baseEnv` and `stdin`, and `decodeLeaseHeader()`.
 
 ### Fixed
@@ -17,6 +19,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 - `lib/legacy-shield/`, `lib/command-policy.ts`, `lib/safe-fs.ts`, and `lib/plain-data.ts` are guarded paths by default.
+- Under `ASI_STRICT_MODE=enforce`, `perpetual authority` and `perpetual proxy` refuse to start with fewer than two lease authorities; pass `--accept-risk single-authority` to accept and audit that. The supervisor still only warns, because it is the stop itself. In `perpetual doctor`, `pq-tls-runtime` fails instead of warning, and operator commands warn when the operator key is a file.
+- `ShirudoAttestationVerifier` warns about a configuration PCR above 15, which can be reset without a reboot, and refuses it under `ASI_STRICT_MODE=enforce`.
+- `BpfNetworkCutoff` names a missing `/sys/kernel/btf/vmlinux` when a cut-off fails.
 
 ## [8.1.0] - 2026-12-23
 

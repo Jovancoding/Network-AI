@@ -81,6 +81,22 @@ const defaultRunner: CommandRunner = (command, args) => {
 const RESETTABLE_PCRS = new Set([16, 23]);
 
 /**
+ * Why `pcr` cannot anchor anything, or `null` for 0–15, which only a reboot
+ * resets: 16 and 23 can be reset by any process that reaches the TPM, and
+ * 17–22 by a dynamic launch.
+ */
+export function anchorPcrProblem(pcr: number): string | null {
+  if (!Number.isInteger(pcr) || pcr < 0 || pcr > 23) return 'not a PCR (0–23)';
+  if (RESETTABLE_PCRS.has(pcr)) return `PCR ${pcr} can be reset without a reboot`;
+  return pcr >= 17 ? `PCR ${pcr} belongs to dynamic launch (DRTM), which resets it without a reboot` : null;
+}
+
+/** Whether any process that reaches the TPM can reset this PCR without a reboot (16 and 23). */
+export function isResettablePcr(pcr: number): boolean {
+  return RESETTABLE_PCRS.has(pcr);
+}
+
+/**
  * TPM 2.0 PCR (SHA-256 bank) through tpm2-tools (`tpm2_pcrextend`, `tpm2_pcrread`).
  *
  * The PCR must be given explicitly. PCRs 16 and 23 are refused: any process
