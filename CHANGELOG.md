@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [8.4.0] - 2026-12-24
+
 ### Added
 - **Tracing influence and checking the monitors** (opt-in, `lib/governance/`, [docs/governance.md](docs/governance.md)).
   - `LineageTracker` records what agents read before they wrote. After a quarantine, everything the agent wrote and everything derived from it is tainted, and commits based on it are refused. Only an operator-signed order clears taint. Options `lineage` of `LockedBlackboard` (with `readAs()`), `AgentChannel`, `BlackboardMCPTools`, and `QuarantineManager`.
