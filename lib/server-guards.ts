@@ -560,9 +560,13 @@ export class DashboardAuth {
         res.writeHead(405, { ...SECURITY_HEADERS, Allow: 'GET, POST' }).end();
         return true;
       }
-      const key = this.liveSessionKey(req);
-      if (query.get('all') === '1' && this.isAuthorized(req)) this.endAllSessions();
-      else if (key !== null) this.endSession(key);
+      // Who is asking is decided first and only from the cookie or the secret;
+      // the query then chooses how much an authorized caller ends.
+      if (this.isAuthorized(req)) {
+        const own = this.liveSessionKey(req);
+        if (query.get('all') === '1') this.endAllSessions();
+        else if (own !== null) this.endSession(own);
+      }
       res.writeHead(303, { ...SECURITY_HEADERS, Location: '/login', 'Set-Cookie': `${this.cookieName}=; HttpOnly; SameSite=Strict; Path=/; Max-Age=0${this.opts.secureCookie ? '; Secure' : ''}` }).end();
       return true;
     }

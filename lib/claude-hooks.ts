@@ -353,7 +353,7 @@ const PROTECTED_TEXT_RES: readonly RegExp[] = [
 /** Lower-case, forward slashes, and without the trailing dots, spaces, and stream names Windows ignores. */
 function normalizePathText(p: string): string {
   return foldCase(p.replace(/\\/g, '/')).split('/')
-    .map((part, i) => (i === 0 && /^[a-z]:$/.test(part) ? part : part.replace(/:.*$/, '').replace(/(?<=[^. ])[. ]+$/, '')))
+    .map((part, i) => (i === 0 && /^[a-z]:$/.test(part) ? part : part.split(':', 1)[0].replace(/(?<=[^. ])[. ]+$/, '')))
     .join('/');
 }
 

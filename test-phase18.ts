@@ -196,6 +196,7 @@ async function testHookNeverSkipsThePrompt() {
     ['Edit', { file_path: '.claude/settings.local.json', old_string: 'a', new_string: 'b' }],
     ['Write', { file_path: '/repo/src/../.CLAUDE/Settings.json', content: '{}' }],
     ['Write', { file_path: '/repo/.claude/settings.json.', content: '{}' }],
+    ['Write', { file_path: '/repo/.claude/settings.json::$DATA', content: '{}' }],
     ['Write', { file_path: '/repo/.claude/hooks/check.sh', content: '' }],
     ['Write', { file_path: path.join(link, 'settings.json'), content: '{}' }],
     ['Write', { file_path: path.join(dir, 'custom-hooks.jsonl'), content: '' }],
@@ -286,6 +287,7 @@ async function testHookNeverSkipsThePrompt() {
   await decide(open, 'mcp__x__y', { text: '.claude '.repeat(100_000) });
   assert(await decide(open, 'Write', { file_path: '/' + 'a/'.repeat(30_000) }) === 'ask'
     && await decide(open, 'Write', { file_path: '/a', notebook_path: '/' + 'a/'.repeat(200_000) }) === 'ask', 'a path too long to resolve asks');
+  await decide(b, 'Write', { file_path: `/a/${':'.repeat(4_000)}\n` });
   await decide(b, 'mcp__a__b', { path: 'x', t: 'a' + '\u0301\u0316'.repeat(300_000) });
   assert(await decide(open, 'mcp__a__b', { t: 'x'.repeat(1_100_000) }) === 'ask', 'input too long to inspect asks');
   assert(Date.now() - started < 3_000, 'the protected-file check stays fast on long input');
