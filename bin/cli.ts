@@ -632,8 +632,10 @@ escalationsCmd.command('serve')
       const server = startEscalationServer(ledger, { port: opts.port, host: opts.host, allowRemote: opts.allowRemote === true, secrets: { operator: operatorSecret, monitors: namedSecrets(LEDGER_MONITOR_PREFIX), agents: namedSecrets(LEDGER_AGENT_PREFIX) } });
       server.on('error', (err) => die(err.message));
       ledger.start();
-      const { seq, hash } = ledger.head();
-      process.stderr.write(`✓ escalation ledger on ${opts.host ?? '127.0.0.1'}:${opts.port} → ${file} (entry ${seq}, ${hash.slice(0, 16)}…)\n`);
+      server.on('listening', () => {
+        const { seq, hash } = open.head();
+        process.stderr.write(`✓ escalation ledger on ${opts.host ?? '127.0.0.1'}:${opts.port} → ${file} (entry ${seq}, ${hash.slice(0, 16)}…)\n`);
+      });
       const stop = (): void => { server.close(); void open.close().then(() => process.exit(0)); };
       process.once('SIGINT', stop);
       process.once('SIGTERM', stop);

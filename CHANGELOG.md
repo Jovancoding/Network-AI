@@ -21,6 +21,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 - The topology dashboard shows its icons again instead of their codes.
+- `network-ai escalations serve` says that it is ready only once its port is open.
 - `promptInjectionDetector` takes time in proportion to the length of the text; long runs of spaces could slow it down.
 - The weekly threat-intelligence sweep keeps a list of findings that were dealt with, fails on an unexpected reply, and no longer takes every product part called NPM for the package manager (#218).
 - `PhasePipeline` stops its approval timer once there is a decision. Until now a finished program kept running until the timeout, five minutes by default.

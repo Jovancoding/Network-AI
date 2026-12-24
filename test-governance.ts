@@ -758,7 +758,9 @@ async function testCli(): Promise<void> {
     await client.close();
     const delivered = await until(() => fs.existsSync(inbox) && fs.readFileSync(inbox, 'utf8').endsWith('\n'), 20_000);
     const message = delivered ? JSON.parse(fs.readFileSync(inbox, 'utf8').split('\n')[0]!) as { m: EscalationMessage; leak: string[] } : null;
-    assert(up && done.status === 'recorded' && message?.m.groups[0]?.subject === 'agent-7' && message.leak.length === 0, 'serve records a report and runs your program with it, without the secrets', stderr + JSON.stringify(message));
+    assert(up && done.status === 'recorded' && message?.m.groups[0]?.subject === 'agent-7' && message.leak.length === 0, 'serve records a report and runs your program with it, without the secrets', `${done.status} ${stderr}${JSON.stringify(message)}`);
+    const second = spawnSync(process.execPath, ['-r', 'ts-node/register', path.join(__dirname, 'bin', 'cli.ts'), 'escalations', 'serve', '--file', path.join(root, 'second.jsonl'), '--operator-pub', op.publicKeyPath, '--port', String(port), '--notify-cmd', process.execPath, '--notify-arg', script, inbox], { env: { ...process.env, NETWORK_AI_LEDGER_SECRET: SECRET, NETWORK_AI_LEDGER_OPERATOR_SECRET: opSecret }, encoding: 'utf8', timeout: 60_000 });
+    assert(second.status === 1 && second.stderr.includes('EADDRINUSE') && !second.stderr.includes('✓'), 'serve says that it is ready only when its port is open', second.stderr);
     child.stdout.destroy();
     const more = new EscalationClient({ url: `http://127.0.0.1:${port}`, secret: monSecret, spoolFile: path.join(root, 'cli2.spool'), siem: { record: () => undefined } });
     for (let i = 0; i < 5; i++) { await more.report(report({ subject: `after-${i}` })); await new Promise((r) => setTimeout(r, 100)); }
