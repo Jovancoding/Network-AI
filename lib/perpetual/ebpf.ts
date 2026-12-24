@@ -172,6 +172,21 @@ export function checkNetworkAllowRules(rules: readonly NetworkAllowRule[]): Netw
   });
 }
 
+/** Where the kernel exposes its type information (needs `CONFIG_DEBUG_INFO_BTF=y`). */
+export const KERNEL_BTF_FILE = '/sys/kernel/btf/vmlinux';
+
+/** Whether this kernel exposes BTF, which socket destruction (`bpf_sock_destroy`) and relocatable BPF objects need. */
+export function checkBtf(opts: { file?: string; platform?: NodeJS.Platform } = {}): { ok: boolean; detail: string } {
+  const file = opts.file ?? KERNEL_BTF_FILE;
+  if ((opts.platform ?? process.platform) !== 'linux') return { ok: false, detail: 'the BPF network cut-off needs Linux 6.5 or later' };
+  try {
+    if (fs.statSync(file).isFile()) return { ok: true, detail: `kernel type information is available (${file})` };
+  } catch {
+    // Reported below.
+  }
+  return { ok: false, detail: `${file} is missing: the kernel was built without CONFIG_DEBUG_INFO_BTF, so open sockets cannot be destroyed and relocatable BPF objects cannot load` };
+}
+
 /** Constructor options for {@link BpfNetworkCutoff}. */
 export interface BpfNetworkCutoffOptions {
   loader: BpfLoader;
@@ -181,6 +196,8 @@ export interface BpfNetworkCutoffOptions {
   allow?: readonly NetworkAllowRule[];
   /** Allow cgroups outside `/sys/fs/cgroup` (tests only) */
   allowAnyRoot?: boolean;
+  /** Checks for kernel type information when loading fails (default {@link checkBtf}) */
+  btf?: () => { ok: boolean; detail: string };
 }
 
 /** Outcome of {@link BpfNetworkCutoff.cut}. */
@@ -201,6 +218,7 @@ export class BpfNetworkCutoff {
   private readonly objects: readonly VerifiedBpfObject[];
   private readonly allow: NetworkAllowRule[];
   private readonly allowAnyRoot: boolean;
+  private readonly btf: () => { ok: boolean; detail: string };
 
   constructor(options: BpfNetworkCutoffOptions) {
     const l = options?.loader;
@@ -217,6 +235,7 @@ export class BpfNetworkCutoff {
     this.objects = options.objects.map((o) => ({ ...o, bytes: Buffer.from(o.bytes) }));
     this.allow = checkNetworkAllowRules(options.allow ?? []);
     this.allowAnyRoot = options.allowAnyRoot === true;
+    this.btf = options.btf ?? (() => checkBtf());
   }
 
   /** Whether the objects include socket destruction (`iter/tcp`). */
@@ -246,6 +265,15 @@ export class BpfNetworkCutoff {
       destroyed = Number.isSafeInteger(n) && n >= 0 ? n : 0;
     } catch (err) {
       errors.push(`destroy sockets: ${(err as Error).message}`);
+    }
+    if (errors.length > 0) {
+      // Loaders report a missing BTF as an unspecific failure of either step; name it.
+      try {
+        const btf = this.btf();
+        if (!btf.ok) errors.push(`btf: ${btf.detail}`);
+      } catch {
+        // The errors above already say that the cut-off failed.
+      }
     }
     return { ok: attached && errors.length === 0, attached, destroyed, errors };
   }

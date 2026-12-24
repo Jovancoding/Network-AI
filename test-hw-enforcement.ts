@@ -13,11 +13,21 @@
 import * as fs from 'fs';
 import * as os from 'os';
 import * as path from 'path';
+import { spawnSync } from 'child_process';
 import { randomBytes } from 'crypto';
+import { DelayedFinality } from './lib/assurance';
+import { ComplianceMonitor } from './lib/compliance-monitor';
+import { complianceToEvent, recordSecurityEvent, SiemSink, stagingToEvent, tripwireToEvent, verifySiemChain } from './lib/defence';
+import { CapturingTelemetryProvider } from './lib/telemetry-provider';
 import {
   BASE_DEVICE_RULES,
+  writeKeyPair,
   BpfNetworkCutoff,
   CgroupLeaf,
+  checkBtf,
+  EgressProxy,
+  postQuantumTlsSupported,
+  TripwireSet,
   ContainerSandboxRunner,
   DeviceCutoff,
   ImprovementPipeline,
@@ -939,6 +949,149 @@ async function testKeyRelease(): Promise<void> {
 
 // ---------------------------------------------------------------------------
 
+function testStrictPosture(): void {
+  section('Posture: quorum, signer, TPM register, TLS runtime, kernel type information');
+  const one = (input: Parameters<typeof runPostureChecks>[0], id: string) => runPostureChecks(input).checks.find((c) => c.id === id);
+  const base = { role: 'authority' as const, strict: false };
+  assert(one({ ...base, authorityThreshold: 1 }, 'single-authority')?.severity === 'warn' && one({ ...base, strict: true, authorityThreshold: 1 }, 'single-authority')?.severity === 'fail' && one({ ...base, strict: true, authorityThreshold: 2 }, 'single-authority')?.ok === true, 'a single authority warns, and fails in strict mode');
+  assert(one({ role: 'supervisor', strict: true, authorityThreshold: 1 }, 'single-authority')?.severity === 'warn', 'the supervisor still starts: refusing it would leave agents without a stop');
+  assert(!runPostureChecks({ ...base, strict: true, authorityThreshold: 1, currentUser: { username: 'x', uid: 1 } }).ok, 'the strict failure blocks the report');
+  for (const pcr of [16, 17, 18, 22, 23, NaN, 24]) assert(one({ ...base, anchorPcr: { pcr } }, 'resettable-pcr')?.severity === 'fail' && one({ ...base, anchorPcr: { pcr } }, 'resettable-pcr')?.ok === false, `PCR ${pcr} fails as an anchor`);
+  assert(one({ ...base, anchorPcr: { pcr: 14 } }, 'resettable-pcr')?.ok === true && one({ ...base, anchorPcr: { pcr: 14, allowResettablePcr: true } }, 'resettable-pcr')?.ok === false, 'a normal PCR passes; allowResettablePcr fails even with one');
+  assert(one({ ...base, development: true, anchorPcr: { pcr: 23 } }, 'resettable-pcr')?.severity === 'warn', 'on a development machine it only warns');
+  const old = { node: '20.19.0', openssl: '3.0.15', offersPq: false };
+  assert(one({ ...base, tlsRuntime: old }, 'pq-tls-runtime')?.severity === 'warn' && one({ ...base, strict: true, tlsRuntime: old }, 'pq-tls-runtime')?.severity === 'fail' && /20\.19\.0.*22\.20\+/.test(one({ ...base, tlsRuntime: old }, 'pq-tls-runtime')!.detail), 'an old TLS runtime warns, fails in strict mode, and says what to install');
+  assert(one({ ...base, tlsRuntime: true }, 'pq-tls-runtime')?.ok === postQuantumTlsSupported(), 'the running process is probed, not guessed from its version');
+  assert(one({ ...base, operatorSigner: 'file' }, 'operator-key-file')?.ok === false && one({ ...base, operatorSigner: 'external' }, 'operator-key-file')?.ok === true && one({ ...base, strict: true, operatorSigner: 'file' }, 'operator-key-file')?.severity === 'warn', 'an operator key in a file warns');
+  const missing = path.join(os.tmpdir(), 'no-such-btf');
+  const btf = checkBtf({ platform: 'linux', file: missing });
+  assert(!btf.ok && /CONFIG_DEBUG_INFO_BTF/.test(btf.detail) && checkBtf({ platform: 'linux', file: __filename }).ok && !checkBtf({ platform: 'darwin' }).ok, 'missing kernel type information is named');
+  assert(one({ ...base, platform: 'linux', bpfCutoff: { btfFile: missing } }, 'bpf-btf')?.severity === 'fail', 'and fails the posture when the cut-off is used');
+  const keys = fs.mkdtempSync(path.join(os.tmpdir(), 'nai-warn-'));
+  try {
+    const [a, b] = ['a', 'b'].map((n) => writeKeyPair(keys, n).privateKeyPath);
+    const rotate = (role: string) => spawnSync(process.execPath, ['-r', 'ts-node/register', path.join(__dirname, 'bin', 'cli.ts'), 'perpetual', 'rotate', '--role', role, '--old-key', a!, '--new-key', b!], { env: { ...process.env, ASI_STRICT_MODE: 'enforce' }, encoding: 'utf8', timeout: 120_000 });
+    const [op, other] = [rotate('operator'), rotate('authority')];
+    assert(op.status === 0 && op.stderr.includes('operator-key-file') && other.status === 0 && !other.stderr.includes('operator-key-file'), 'commands warn about an operator key in a file, and not about other keys', op.stderr + other.stderr);
+  } finally {
+    fs.rmSync(keys, { recursive: true, force: true });
+  }
+  assert(!runPostureChecks(base).checks.some((c) => ['resettable-pcr', 'pq-tls-runtime', 'operator-key-file', 'bpf-btf'].includes(c.id)), 'none of these checks runs unless asked for');
+
+  const configRoot = { root: 'a'.repeat(64), pcr: 23 };
+  const opts = { run: (() => ({ status: 0, stdout: '', stderr: '' })) as never, akName: 'ab'.repeat(8), expectChains: ['b'.repeat(64)] };
+  const script = (mode: string, extra = '') => spawnSync(process.execPath, ['-e', `require('ts-node/register');const {ShirudoAttestationVerifier}=require('./lib/perpetual/shirudo');new ShirudoAttestationVerifier({run:()=>({}),akName:'${opts.akName}',expectChains:${JSON.stringify(opts.expectChains)},configRoot:${JSON.stringify(configRoot)}${extra}});console.log('accepted')`], { cwd: __dirname, encoding: 'utf8', env: { ...process.env, ASI_STRICT_MODE: mode } });
+  const relaxed = script('');
+  assert(relaxed.stdout.includes('accepted') && relaxed.stderr.includes('NAI_RESETTABLE_PCR'), 'an attestation bound to a resettable PCR warns');
+  assert(!script('enforce').stdout.includes('accepted') && script('enforce', ',allowResettablePcr:true').stdout.includes('accepted'), 'and is refused in strict mode, unless allowed for development');
+}
+
+async function testBtfReport(): Promise<void> {
+  const operator = generateSigningKeyPair();
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'nai-btf-'));
+  const bytes = randomBytes(64);
+  fs.writeFileSync(path.join(dir, 'c.o'), bytes);
+  const objects = loadVerifiedBpfObjects(signBpfManifest({ v: 'nai-bpf-manifest-v1', issuedAt: Date.now(), objects: [{ file: 'c.o', sha256: bpfObjectDigest(bytes), programs: ['cgroup/connect4', 'cgroup/connect6'] }] }, operator), operator.publicKey, dir);
+  const failing = { attachNetworkCutoff: () => { throw new Error('Invalid argument'); }, destroySockets: () => 0, detach: () => undefined };
+  const r = await new BpfNetworkCutoff({ loader: failing, objects, btf: () => ({ ok: false, detail: 'no BTF' }) }).cut('/sys/fs/cgroup/x');
+  const other = await new BpfNetworkCutoff({ loader: failing, objects, btf: () => ({ ok: true, detail: '' }) }).cut('/sys/fs/cgroup/x');
+  const sockets = await new BpfNetworkCutoff({ loader: { ...failing, attachNetworkCutoff: () => undefined, destroySockets: () => { throw new Error('EINVAL'); } }, objects, btf: () => ({ ok: false, detail: 'no BTF' }) }).cut('/sys/fs/cgroup/x');
+  const broken = await new BpfNetworkCutoff({ loader: failing, objects, btf: () => { throw new Error('x'); } }).cut('/sys/fs/cgroup/x');
+  assert(sockets.attached && sockets.errors.includes('btf: no BTF') && broken.errors.length === 1, 'also when only destroying sockets failed, and a failing check changes nothing');
+  assert(!r.ok && r.errors.includes('btf: no BTF') && !other.errors.some((e) => e.startsWith('btf')), 'a failed cut-off says when missing type information is the reason');
+  fs.rmSync(dir, { recursive: true, force: true });
+}
+
+async function testSecurityTelemetry(): Promise<void> {
+  section('Compliance, staging, and decoy events reach the SIEM and telemetry');
+  const sent: string[] = [];
+  const sink = new SiemSink({ format: 'ocsf', transport: { send: async (r) => { sent.push(...r); } } });
+  const spans = new CapturingTelemetryProvider();
+  const chained: ReturnType<SiemSink['record']>[] = [];
+  const forward = (e: Parameters<SiemSink['record']>[0]) => { chained.push(sink.record(e)); recordSecurityEvent(spans, e); };
+
+  const monitor = new ComplianceMonitor({ agentConfigs: [{ agentId: 'a1', maxToolCallsPerWindow: 1 }], onViolation: (v) => forward(complianceToEvent(v)) });
+  for (let i = 0; i < 3; i++) monitor.recordAction({ agentId: 'a1', action: 'query', tool: 'db' });
+  const change = { change_id: 'c1', key: 'result', value: 1, source_agent: 'a1', previous_hash: null } as never;
+  const finality = new DelayedFinality({ holdMs: 60_000, onEvent: (e) => forward(stagingToEvent(e)) });
+  await finality.check(change);
+  const held = (reason?: string) => stagingToEvent({ at: 1, action: 'held', changeHash: 'h', key: 'k', proposer: 'a1', reason } as never);
+  assert(held('in hold window').outcome === 'blocked' && held('in hold window').severity === 'low' && held('vetoed by operator:o: bad').severity === 'high', 'a change that was refused is never reported as a success');
+  const down = { startSpan: () => { throw new Error('exporter down'); }, endSpan: () => undefined, recordEvent: () => undefined };
+  recordSecurityEvent(down, held());
+  pass('a failing telemetry provider does not disturb the monitor');
+  const set = new TripwireSet();
+  const decoy = set.createCredential('.env:KEY', 'openai');
+  const proxy = new EgressProxy({ authorityPublicKey: generateSigningKeyPair().publicKey, isLeaseActive: async () => true, routes: [{ name: 'llm', upstream: 'http://127.0.0.1:9' }], tripwires: set, onTripwire: (hit) => forward(tripwireToEvent(hit)) });
+  const server = proxy.startServer(0);
+  await new Promise((r) => server.once('listening', r));
+  const answer = await fetch(`http://127.0.0.1:${(server.address() as { port: number }).port}/llm/v1`, { headers: { Authorization: `Bearer ${decoy}` } });
+  assert(answer.status === 403, 'the proxy refuses the decoy');
+  await new Promise((r) => server.close(r));
+  await sink.flush();
+  for (const source of ['compliance-monitor', 'delayed-finality', 'tripwire']) {
+    assert(sent.some((s) => s.includes(source)) && spans.spans.some((s) => s.attributes['security.source'] === source && s.endedAt !== undefined), `${source} events are delivered to both`, JSON.stringify(chained.map((c) => c.source)));
+  }
+  assert(verifySiemChain(chained) === -1 && !sent.join().includes(decoy) && !JSON.stringify(spans.spans).includes(decoy), 'the chain verifies, and the decoy value is never sent');
+}
+
+/** Real kernel features. Runs as root, or on CI through passwordless sudo; anywhere else it says why it does not. */
+async function testRealKernel(): Promise<void> {
+  section('Real kernel (Linux)');
+  // On GitHub both checks can run, so a skip there would hide that nothing was tested.
+  const skip = (why: string): void => { if (process.env.GITHUB_ACTIONS === 'true' && process.platform === 'linux') fail('the kernel checks run on GitHub', why); else pass(`skipped: ${why}`); };
+  if (process.platform !== 'linux') { pass(`skipped on ${process.platform}: cgroup.kill and seccomp need Linux (they run on CI)`); return; }
+  const root = process.getuid?.() === 0;
+  const sudo = !root && process.env.CI === 'true' && spawnSync('sudo', ['-n', 'true']).status === 0;
+  if (!root && !sudo) skip('cgroup.kill needs root (it runs on CI)');
+  else if (!fs.existsSync('/sys/fs/cgroup/cgroup.controllers')) skip('cgroup v2 is not mounted');
+  else {
+    const name = `nai-test-${process.pid}`;
+    const code = `require('ts-node/register/transpile-only');const {CgroupLeaf,haltCgroup}=require('./lib/perpetual');const {spawn}=require('child_process');
+      (async()=>{const leaf=new CgroupLeaf('/sys/fs/cgroup','${name}');const say=(k,v)=>console.log(k+' '+JSON.stringify(v));
+      try{leaf.create()}catch(e){say('SKIP','no cgroup can be created here ('+e.code+')');process.exit(0)}
+      if(!require('fs').existsSync(leaf.path+'/cgroup.kill')){leaf.remove();say('SKIP','cgroup.kill needs Linux 5.14');process.exit(0)}
+      const kids=[0,1].map(()=>spawn('sh',['-c','trap "" TERM INT HUP; while :; do sleep 1; done'],{detached:true,stdio:'ignore'}));
+      const gone=Promise.all(kids.map(k=>new Promise(r=>k.on('exit',(c,s)=>r(s)))));
+      try{for(const k of kids)leaf.addProcess(k.pid);const before=leaf.populated();let severed=false;
+        const r=await haltCgroup(leaf,{sever:()=>{severed=true}});
+        const signals=await Promise.race([gone,new Promise(r=>setTimeout(()=>r(['still running']),10000))]);
+        say('RESULT',{before,after:r,severed,signals})}
+      finally{try{leaf.thaw()}catch{}for(const k of kids){try{process.kill(-k.pid,'SIGKILL')}catch{}}
+        await Promise.race([gone,new Promise(r=>setTimeout(r,3000))]);try{leaf.remove()}catch{}}
+      process.exit(0)})().catch(e=>{console.log('ERROR '+e.stack);process.exit(1)})`;
+    const args = [process.execPath, '-e', code];
+    const r = root ? spawnSync(args[0]!, args.slice(1), { cwd: __dirname, encoding: 'utf8', timeout: 60_000 }) : spawnSync('sudo', ['-n', 'timeout', '-k', '5', '45', ...args], { cwd: __dirname, encoding: 'utf8', timeout: 60_000 });
+    const skipped = /SKIP (.*)/.exec(r.stdout)?.[1];
+    const out = /RESULT (.*)/.exec(r.stdout)?.[1];
+    const res = out ? JSON.parse(out) as { before: boolean; after: { ok: boolean; frozen: boolean; killed: boolean }; severed: boolean; signals: string[] } : null;
+    if (skipped) skip(JSON.parse(skipped) as string);
+    else assert(res !== null && res.before && res.after.ok && res.after.frozen && res.after.killed && res.severed && res.signals.every((s) => s === 'SIGKILL'), 'cgroup.kill ends processes that ignore every catchable signal', `${r.stdout}${r.stderr}`.slice(-400));
+  }
+
+  const has = (cmd: string, a: string[]) => spawnSync(cmd, a, { stdio: 'ignore', timeout: 30_000 }).status === 0;
+  if (!has('docker', ['info']) || !has('gcc', ['--version'])) { skip('the seccomp check needs Docker and gcc'); return; }
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'nai-uring-'));
+  const image = `nai-uring-test:${process.pid}`;
+  try {
+    // One static program in an empty image, so nothing is downloaded.
+    fs.writeFileSync(path.join(dir, 'p.c'), '#include <errno.h>\n#include <stdio.h>\n#include <string.h>\n#include <unistd.h>\nint main(void){char p[256];memset(p,0,sizeof p);long r=syscall(425,1,p);printf("%d\\n",r<0?errno:0);return 0;}\n');
+    const built = has('gcc', ['-static', '-o', path.join(dir, 'p'), path.join(dir, 'p.c')]) && has('tar', ['-C', dir, '-cf', path.join(dir, 'i.tar'), 'p']) && has('docker', ['import', path.join(dir, 'i.tar'), image]);
+    if (!built) { skip('the test program could not be built (static libc missing?)'); return; }
+    const profile = path.join(dir, 'seccomp.json');
+    fs.writeFileSync(profile, JSON.stringify(denylistSeccompProfile()));
+    const run = (seccomp: string) => spawnSync('docker', ['run', '--rm', '--network', 'none', '--security-opt', `seccomp=${seccomp}`, image, '/p'], { encoding: 'utf8', timeout: 60_000 });
+    const open = run('unconfined');
+    // Nothing is left to refuse on such a kernel, so nothing was tested either.
+    if (open.stdout.trim() === '1' || open.stdout.trim() === '38') { skip(`this kernel offers io_uring to nobody (errno ${open.stdout.trim()})`); return; }
+    const closed = run(profile);
+    assert(open.stdout.trim() === '0' && closed.stdout.trim() === '1', 'io_uring_setup returns EPERM under the generated profile, and does not without it', `with: ${closed.stdout}${closed.stderr} without: ${open.stdout}${open.stderr}`.slice(0, 400));
+  } finally {
+    spawnSync('docker', ['rmi', '-f', image], { stdio: 'ignore' });
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+}
+
 async function main(): Promise<void> {
   process.stdout.write('Phase 15 — hardware-enforced termination\n');
   testSeccomp();
@@ -949,6 +1102,10 @@ async function main(): Promise<void> {
   await testEbpf();
   await testDevices();
   await testKeyRelease();
+  testStrictPosture();
+  await testBtfReport();
+  await testSecurityTelemetry();
+  await testRealKernel();
   process.stdout.write(`\n${passed} passed, ${failed} failed\n`);
   if (failed > 0) {
     for (const f of failures) process.stdout.write(`  - ${f}\n`);

@@ -8,6 +8,7 @@
  *   network-ai <command> [options]      (after npm install -g network-ai)
  */
 
+import { isAsiEnforcing } from '../lib/asi/config';
 import { Command, Option } from 'commander';
 import * as fs from 'fs';
 import * as path from 'path';
@@ -899,6 +900,14 @@ function signingKeyFrom(opts: { key?: string; signerCmd?: string; signerArg?: st
   return readKeyPair(opts.key);
 }
 
+/** The operator's signing key. Strict mode reminds the operator when it is a file. */
+function operatorKeyFrom(opts: Parameters<typeof signingKeyFrom>[0]): SigningKey {
+  if (opts.key !== undefined && opts.signerCmd === undefined && isAsiEnforcing()) {
+    process.stderr.write('warning: operator-key-file: the operator key is a file; keep it in an HSM, KMS, or hardware key and sign with --signer-cmd\n');
+  }
+  return signingKeyFrom(opts);
+}
+
 /** Flatten role secrets for the posture checks. */
 function postureSecrets(): Record<string, string | undefined> {
   const s = readRoleSecrets();
@@ -943,9 +952,15 @@ perpetualCmd.command('doctor')
   .option('--supervisor-heartbeat <file>', 'lease supervisor heartbeat file that must be fresh')
   .option('--node-flags <flags>', 'agent Node flags to check (space separated; default: this process)')
   .option('--authority-threshold <k>', 'lease-authority quorum threshold', (v) => parseInt(v, 10))
-  .action((opts: { role: string; operatorPub?: string; key?: string[]; agentUser?: string; host?: string; allowRemote?: boolean; tlsTerminated?: boolean; runtime?: string; seccompProfile?: string; supervisorHeartbeat?: string; nodeFlags?: string; authorityThreshold?: number }, cmd: Command) => {
+  .option('--state-pcr <n>', 'TPM PCR that anchors the authority state (only 0-15 pass; the others can be reset without a reboot)', (v) => parseInt(v, 10))
+  .option('--development', 'development machine: a resettable PCR is only a warning')
+  .option('--operator-signer <kind>', 'how the operator key signs: file or external (--signer-cmd)')
+  .option('--bpf-cutoff', 'the BPF network cut-off is used; check that the kernel exposes BTF')
+  .action((opts: { statePcr?: number; development?: boolean; operatorSigner?: string; bpfCutoff?: boolean; role: string; operatorPub?: string; key?: string[]; agentUser?: string; host?: string; allowRemote?: boolean; tlsTerminated?: boolean; runtime?: string; seccompProfile?: string; supervisorHeartbeat?: string; nodeFlags?: string; authorityThreshold?: number }, cmd: Command) => {
     const g = cmd.optsWithGlobals<{ json: boolean }>();
     if (!['authority', 'proxy', 'sentry', 'supervisor', 'agent'].includes(opts.role)) die('--role must be authority, proxy, sentry, supervisor, or agent');
+    if (opts.operatorSigner !== undefined && opts.operatorSigner !== 'file' && opts.operatorSigner !== 'external') die('--operator-signer must be file or external');
+    if (opts.statePcr !== undefined && !(Number.isInteger(opts.statePcr) && opts.statePcr >= 0 && opts.statePcr <= 23)) die('--state-pcr must be 0-23');
     try {
       const keyFiles = opts.key ? [...new Set(opts.key.flatMap((k) => [path.resolve(k), ...siblingKeyFiles(k)]))] : undefined;
       const report = runPostureChecks({
@@ -960,6 +975,11 @@ perpetualCmd.command('doctor')
         ...(opts.supervisorHeartbeat ? { supervisorHeartbeat: { file: path.resolve(opts.supervisorHeartbeat) } } : {}),
         nodeExecArgv: opts.nodeFlags !== undefined ? opts.nodeFlags.split(/\s+/).filter(Boolean) : undefined,
         authorityThreshold: opts.authorityThreshold,
+        tlsRuntime: true,
+        development: opts.development === true,
+        ...(opts.statePcr !== undefined ? { anchorPcr: { pcr: opts.statePcr } } : {}),
+        ...(opts.operatorSigner ? { operatorSigner: opts.operatorSigner as 'file' | 'external' } : {}),
+        ...(opts.bpfCutoff ? { bpfCutoff: true as const } : {}),
       });
       if (g.json) print(report, true);
       else process.stdout.write(`${formatPosture(report).join('\n')}\n${report.ok ? '✓ posture ok' : '✗ posture checks failed'}\n`);
@@ -988,7 +1008,7 @@ perpetualCmd.command('checkpoint [runId]')
         policyHash: policyHash(readJsonFile(opts.policy) as SignedPolicy),
         scope: opts.all ? { all: true } : { runId: runId as string },
         validForMs: opts.validFor,
-      }, signingKeyFrom(opts));
+      }, operatorKeyFrom(opts));
     } catch (err) {
       die(err instanceof Error ? err.message : String(err));
     }
@@ -1147,7 +1167,7 @@ perpetualCmd.command('sign-policy <policyFile>')
     try {
       const policy = readJsonFile(policyFile) as RenewalPolicy;
       if (policy && typeof policy === 'object' && policy.issuedAt === undefined) policy.issuedAt = Date.now();
-      const signed = signPolicy(policy, signingKeyFrom(opts));
+      const signed = signPolicy(policy, operatorKeyFrom(opts));
       const text = JSON.stringify(signed, null, 2) + '\n';
       if (opts.out) {
         fs.writeFileSync(path.resolve(opts.out), text, 'utf8');
@@ -1439,7 +1459,7 @@ perpetualCmd.command('rotate')
   .action(async (opts: { role: string; oldKey?: string; newKey?: string; signerCmd?: string; signerArg?: string[]; signerPub?: string; reason?: string; authorityUrl?: string }) => {
     try {
       if (!opts.newKey) throw new Error('--new-key is required');
-      const oldKey = signingKeyFrom({ key: opts.oldKey, signerCmd: opts.signerCmd, signerArg: opts.signerArg, signerPub: opts.signerPub });
+      const oldKey = (opts.role === 'operator' ? operatorKeyFrom : signingKeyFrom)({ key: opts.oldKey, signerCmd: opts.signerCmd, signerArg: opts.signerArg, signerPub: opts.signerPub });
       const signed = signKeyRotation({ role: opts.role as RotationRole, reason: opts.reason }, oldKey, readKeyPair(opts.newKey));
       if (opts.authorityUrl) {
         if (signed.rotation.role !== 'operator') throw new Error('only operator rotations are submitted to an authority; other roles take the statement in their configuration');
@@ -1472,7 +1492,7 @@ perpetualCmd.command('sign-guarded')
       const content: unknown = opts.delete ? null
         : opts.contentFile ? fs.readFileSync(path.resolve(opts.contentFile), 'utf8')
           : readJsonFile(opts.jsonValue!);
-      const signed = signGuardedApproval({ kind: opts.kind, name: opts.name }, content, signingKeyFrom(opts), { ttlMs: opts.ttlMs });
+      const signed = signGuardedApproval({ kind: opts.kind, name: opts.name }, content, operatorKeyFrom(opts), { ttlMs: opts.ttlMs });
       const text = JSON.stringify(signed, null, 2) + '\n';
       if (opts.out) {
         fs.writeFileSync(path.resolve(opts.out), text, 'utf8');
@@ -1525,7 +1545,7 @@ perpetualCmd.command('sign-budget <policyFile>')
     try {
       const policy = readJsonFile(policyFile) as BudgetPolicy;
       if (policy && typeof policy === 'object' && policy.issuedAt === undefined) policy.issuedAt = Date.now();
-      const signed = signBudgetPolicy(policy, signingKeyFrom(opts));
+      const signed = signBudgetPolicy(policy, operatorKeyFrom(opts));
       const text = JSON.stringify(signed, null, 2) + '\n';
       if (opts.out) fs.writeFileSync(path.resolve(opts.out), text, 'utf8');
       process.stdout.write(opts.out ? `✓ signed budget policy ${signed.policy.policyId} → ${path.resolve(opts.out)}\n` : text);
@@ -1695,7 +1715,7 @@ incidentCmd.command('export')
   .action((opts: { bundle: string; key?: string; signerCmd?: string; signerArg?: string[]; signerPub?: string }, cmd: Command) => {
     const g = cmd.optsWithGlobals<{ json: boolean }>();
     try {
-      const signed = signEvidence(opts.bundle, signingKeyFrom(opts));
+      const signed = signEvidence(opts.bundle, operatorKeyFrom(opts));
       print(g.json ? { incidentId: signed.manifest.incidentId, keyId: signed.keyId, alg: signed.alg, files: signed.manifest.files.length } : `✓ bundle ${signed.manifest.incidentId} signed (${signed.alg}, key ${signed.keyId})`, g.json);
     } catch (err) {
       die(err instanceof Error ? err.message : String(err));
