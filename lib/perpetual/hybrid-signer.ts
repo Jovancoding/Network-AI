@@ -19,6 +19,7 @@
  */
 
 import { spawnSync } from 'child_process';
+import { requireProgram } from '../program-path';
 import { sign, type KeyObject } from 'crypto';
 import {
   hybridSchemeParams,
@@ -57,7 +58,7 @@ function checkProgram(p: SignerProgram, label: string): void {
 /** Run a signer program: `input` on stdin, exactly `bytes` bytes (raw or hex) expected on stdout. */
 export function runSignerProgram(p: SignerProgram, input: Buffer, bytes: number, timeoutMs: number, label: string): Buffer {
   checkProgram(p, label);
-  const r = spawnSync(p.command, [...(p.args ?? [])], { input, timeout: timeoutMs, maxBuffer: bytes * 2 + 64, windowsHide: true, shell: false });
+  const r = spawnSync(requireProgram(p.command, {}, label), [...(p.args ?? [])], { argv0: p.command, input, timeout: timeoutMs, maxBuffer: bytes * 2 + 64, windowsHide: true, shell: false });
   if (r.error || r.status !== 0) throw new Error(`${label}: signer exited ${r.error ? r.error.message : `with status ${r.status}`}`);
   const out = r.stdout as Buffer;
   const text = out.toString('latin1').trim();

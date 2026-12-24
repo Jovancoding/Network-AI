@@ -16,6 +16,7 @@
  */
 
 import { spawn } from 'child_process';
+import { resolveProgram } from './program-path';
 import type { ChildProcess } from 'child_process';
 import { createHash } from 'crypto';
 import { close, readFile } from 'fs';
@@ -722,9 +723,14 @@ export class ShellExecutor {
 
       const inherited = this.baseEnv ?? process.env;
       const baseEnv = this.scrubEnv ? scrubSecretEnv(inherited) : inherited;
-      const child = spawn(file, args, {
+      const childEnv = env ? { ...baseEnv, ...env } : baseEnv;
+      // Never from the working directory, where agents may write.
+      const program = resolveProgram(file, { env: childEnv });
+      if (program === null) return reject(new RuntimeExecutionError(`Failed to spawn: spawn ${file} ENOENT`));
+      const child = spawn(program, args, {
+        argv0: file,
         cwd,
-        env: env ? { ...baseEnv, ...env } : baseEnv,
+        env: childEnv,
         stdio: [stdin === undefined ? 'ignore' : 'pipe', 'pipe', io.discardStderr ? 'ignore' : 'pipe'],
         windowsHide: true,
         shell: false,

@@ -12,6 +12,7 @@
  */
 
 import { spawn } from 'child_process';
+import { resolveProgram } from '../program-path';
 import { createHash, randomBytes } from 'crypto';
 import { isAbsolute, resolve } from 'path';
 import { statSync } from 'fs';
@@ -350,8 +351,10 @@ export class ContainerSandboxRunner implements ISandboxRunner {
     const containerName = `nai-sbx-${randomBytes(8).toString('hex')}`;
     const args = this.buildArgs(req, containerName);
     const startedAt = Date.now();
+    const engine = resolveProgram(this.engine);
+    if (engine === null) return Promise.reject(new Error(`sandbox: failed to start ${this.engine}: it was not found in PATH`));
     return new Promise((resolvePromise, reject) => {
-      const child = spawn(this.engine, args, { stdio: ['ignore', 'pipe', 'pipe'], windowsHide: true, shell: false, env: minimalEnv() });
+      const child = spawn(engine, args, { argv0: this.engine, stdio: ['ignore', 'pipe', 'pipe'], windowsHide: true, shell: false, env: minimalEnv() });
       let stdout = '';
       let stderr = '';
       let bytes = 0;
@@ -366,7 +369,7 @@ export class ContainerSandboxRunner implements ISandboxRunner {
       child.stderr?.on('data', (c: Buffer) => take(c, 'err'));
       const timer = setTimeout(() => {
         timedOut = true;
-        const killer = spawn(this.engine, [...(this.options.engineArgs ?? []), 'kill', containerName], { stdio: 'ignore', windowsHide: true, shell: false, env: minimalEnv() });
+        const killer = spawn(engine, [...(this.options.engineArgs ?? []), 'kill', containerName], { argv0: this.engine, stdio: 'ignore', windowsHide: true, shell: false, env: minimalEnv() });
         killer.on('error', () => undefined);
         setTimeout(() => { if (child.exitCode === null) child.kill('SIGKILL'); }, 2_000);
       }, req.limits.timeoutMs);

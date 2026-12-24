@@ -136,6 +136,7 @@ export const OWASP_AGENTIC_TOP10_2026: readonly OwaspControl[] = Object.freeze([
     status: 'covered',
     controls: [
       'AgentRuntime ShellExecutor: tokenized argv, shell-metacharacter rejection, no /bin/sh -c (lib/agent-runtime.ts)',
+      'Programs given by name are looked up only through absolute PATH entries (lib/program-path.ts)',
       'SourceProtectionError + FileAccessor path-traversal protection',
       'Per-adapter CircuitBreaker bounds blast radius (lib/circuit-breaker.ts)',
       'GuardedPaths: writes to governance files need an operator-signed approval for the exact content (lib/perpetual/guarded-paths.ts)',
@@ -147,6 +148,7 @@ export const OWASP_AGENTIC_TOP10_2026: readonly OwaspControl[] = Object.freeze([
       { suite: 'test-adversarial.ts', test: 'path tricks do not bypass guarded paths' },
       { suite: 'test-adversarial.ts', test: 'mallory cannot attach a classic BPF program to a reuseport group' },
       { suite: 'test-adversarial.ts', test: 'a sandbox profile that leaves reuseport BPF open is refused' },
+      { suite: 'test-adversarial.ts', test: 'mallory cannot replace an allowed program with one from her workspace' },
     ],
   },
   {

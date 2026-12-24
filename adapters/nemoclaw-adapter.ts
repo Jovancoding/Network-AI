@@ -31,6 +31,7 @@
  */
 
 import { BaseAdapter } from './base-adapter';
+import { requireProgram } from '../lib/program-path';
 import type {
   AdapterConfig,
   AdapterCapabilities,
@@ -638,7 +639,7 @@ const defaultCliExecutor: OpenShellExecutor = async (
     delete env['__POLICY_YAML'];
   }
 
-  const { stdout } = await execFileAsync('openshell', fullArgs, {
+  const { stdout } = await execFileAsync(requireProgram('openshell', { env }), fullArgs, {
     env,
     timeout: options?.timeout ?? 60_000,
     maxBuffer: 10 * 1024 * 1024,

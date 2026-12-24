@@ -8,6 +8,7 @@
 
 import { generateKeyPairSync, type KeyObject } from 'crypto';
 import { spawnSync } from 'child_process';
+import { requireProgram } from '../program-path';
 import { canonicalHash, canonicalJson } from '../asi/canonical';
 import {
   algOf,
@@ -177,7 +178,8 @@ export class CommandSigner implements Signer {
 
   sign(data: Buffer): Buffer {
     const bytes = signatureBytes(algOf(this.publicKey));
-    const r = spawnSync(this.command, this.args, {
+    const r = spawnSync(requireProgram(this.command, {}, 'CommandSigner'), this.args, {
+      argv0: this.command,
       input: data,
       timeout: this.timeoutMs,
       maxBuffer: bytes * 2 + 64,

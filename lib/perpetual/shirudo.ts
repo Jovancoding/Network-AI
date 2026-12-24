@@ -29,6 +29,7 @@
 import { isAsiEnforcing } from '../asi/config';
 import { anchorPcrProblem } from './tpm-anchor';
 import { spawnSync } from 'child_process';
+import { resolveProgram } from '../program-path';
 import { createHash, randomBytes } from 'crypto';
 import * as fs from 'fs';
 import * as os from 'os';
@@ -44,7 +45,9 @@ export type ShirudoRunner = (args: readonly string[]) => { status: number; stdou
 export function shirudoRunner(binary = 'shirudo', timeoutMs = 120_000): ShirudoRunner {
   if (typeof binary !== 'string' || binary.length === 0 || binary.includes('\0')) throw new TypeError('shirudoRunner: invalid binary');
   return (args) => {
-    const r = spawnSync(binary, [...args], { encoding: 'utf8', timeout: timeoutMs, maxBuffer: 8 * 1024 * 1024, windowsHide: true, shell: false });
+    const program = resolveProgram(binary);
+    if (program === null) return { status: -1, stdout: '', stderr: `${binary} was not found in PATH` };
+    const r = spawnSync(program, [...args], { argv0: binary, encoding: 'utf8', timeout: timeoutMs, maxBuffer: 8 * 1024 * 1024, windowsHide: true, shell: false });
     return { status: r.error ? -1 : r.status ?? -1, stdout: r.stdout ?? '', stderr: r.error ? r.error.message : r.stderr ?? '' };
   };
 }

@@ -26,6 +26,7 @@
  */
 
 import { spawnSync } from 'child_process';
+import { requireProgram } from '../program-path';
 
 /** An increment-only counter. Both calls must be synchronous. */
 export interface MonotonicCounter {
@@ -52,7 +53,7 @@ export class SoftwareCounter implements MonotonicCounter {
 export type BinaryCommandRunner = (command: string, args: readonly string[]) => Buffer;
 
 const defaultRunner: BinaryCommandRunner = (command, args) => {
-  const r = spawnSync(command, [...args], { timeout: 15_000, maxBuffer: 64 * 1024, windowsHide: true, shell: false });
+  const r = spawnSync(requireProgram(command, {}, `${command} failed`), [...args], { argv0: command, timeout: 15_000, maxBuffer: 64 * 1024, windowsHide: true, shell: false });
   if (r.error || r.status !== 0) throw new Error(`${command} failed: ${r.error ? r.error.message : (r.stderr?.toString() || `exit ${r.status}`).trim()}`);
   return Buffer.isBuffer(r.stdout) ? r.stdout : Buffer.from(String(r.stdout ?? ''));
 };

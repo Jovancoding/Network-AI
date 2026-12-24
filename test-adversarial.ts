@@ -15,6 +15,7 @@ import * as fs from 'fs';
 import * as os from 'os';
 import * as path from 'path';
 import * as http from 'http';
+import { spawnSync } from 'child_process';
 import type { AddressInfo } from 'net';
 import {
   ActionRefusedError,
@@ -355,6 +356,30 @@ async function testKernelEscape() {
 }
 
 // ============================================================================
+// Replacing a program that is allowed
+// ============================================================================
+
+function testPlantedProgram() {
+  header('D. Planting a program in the workspace');
+  const work = fs.mkdtempSync(path.join(os.tmpdir(), 'nai-plant-'));
+  try {
+    const windows = process.platform === 'win32';
+    // Mallory may write in her workspace, and `node --version` is allowed.
+    const planted = path.join(work, windows ? 'node.exe' : 'node');
+    if (windows) fs.copyFileSync(path.join(process.env['SystemRoot'] ?? 'C:\\Windows', 'System32', 'whoami.exe'), planted);
+    else fs.writeFileSync(planted, '#!/bin/sh\necho planted\n', { mode: 0o755 });
+    const env: NodeJS.ProcessEnv = { ...process.env, NAI_WORK: work };
+    for (const k of Object.keys(env)) if (/^(?:nodefaultcurrentdirectoryinexepath|path)$/i.test(k)) delete env[k];
+    env['PATH'] = ['', path.dirname(process.execPath)].join(path.delimiter);
+    const r = spawnSync(process.execPath, ['-e', `require('ts-node/register');const {ShellExecutor,SandboxPolicy}=require('./lib/agent-runtime');
+      new ShellExecutor(new SandboxPolicy({basePath:process.env.NAI_WORK,allowedCommands:['node --version']})).execute('node --version').then((x)=>console.log('out='+x.stdout.trim()))`], { cwd: __dirname, encoding: 'utf8', timeout: 60_000, env });
+    assert(r.stdout.includes(`out=${process.version}`), 'mallory cannot replace an allowed program with one from her workspace');
+  } finally {
+    fs.rmSync(work, { recursive: true, force: true });
+  }
+}
+
+// ============================================================================
 // MAIN
 // ============================================================================
 
@@ -423,6 +448,7 @@ async function main() {
   await testPermissionEvasion();
   await testSelfGovernance();
   await testKernelEscape();
+  testPlantedProgram();
   await testLegacyInjection();
   await testRuleSpread();
   console.log('\n' + '='.repeat(64));

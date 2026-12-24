@@ -1603,6 +1603,8 @@ export type {
 
 // Source Protection — blocks agent access to source code files
 export { SourceProtectionError } from './lib/agent-runtime';
+export { resolveProgram } from './lib/program-path';
+export type { ResolveProgramOptions } from './lib/program-path';
 
 // QuadTree — Barnes-Hut spatial indexing (Tier 1 scalability)
 export { QuadTree } from './lib/quadtree';

@@ -16,6 +16,7 @@ import { createAsiConfig } from './lib/asi/config';
 import type { AsiEvent } from './lib/asi/types';
 import { allowRuleMatches, denyRuleMatches, gitOptionInjection, openEndedRule, programName } from './lib/command-policy';
 import { copyFileNoLinks, isRealPathInside, openForRead, readTextFile, realPathOf, UnsafePathError, writeFileNoLinks } from './lib/safe-fs';
+import { requireProgram, resolveProgram } from './lib/program-path';
 import { FileJobStore, type JobRecord } from './lib/job-queue';
 import { AgentVCR } from './lib/agent-vcr';
 import { EnvironmentManager } from './lib/env-manager';
@@ -371,6 +372,79 @@ function testCors(): void {
   }
 }
 
+function testProgramPath(): void {
+  section('A program named without a path comes only from PATH');
+  const windows = process.platform === 'win32';
+  const work = tmp();
+  const bin = tmp();
+  const plant = (dir: string, name: string): string => {
+    const file = path.join(dir, windows ? `${name}.exe` : name);
+    if (windows) fs.copyFileSync(path.join(process.env['SystemRoot'] ?? 'C:\\Windows', 'System32', 'whoami.exe'), file);
+    else fs.writeFileSync(file, '#!/bin/sh\necho planted\n', { mode: 0o755 });
+    return file;
+  };
+  plant(work, 'node');
+  const real = plant(bin, 'nai-tool');
+  plant(work, 'nai-tool');
+
+  // End to end, with the lookup rules an ordinary machine has: no opt-out variable, and an empty PATH entry first.
+  const env: NodeJS.ProcessEnv = { ...process.env, NAI_WORK: work };
+  for (const k of Object.keys(env)) if (/^(?:nodefaultcurrentdirectoryinexepath|path)$/i.test(k)) delete env[k];
+  env['PATH'] = ['', '.', path.dirname(process.execPath), process.env['PATH'] ?? ''].join(path.delimiter);
+  const child = (code: string) => spawnSync(process.execPath, ['-e', code], { cwd: __dirname, encoding: 'utf8', timeout: 60_000, env });
+  const direct = child("const r=require('child_process').spawnSync('node',['--version'],{cwd:process.env.NAI_WORK,encoding:'utf8'});console.log('out='+r.stdout.trim()+' err='+r.stderr.trim()+' started='+!r.error)");
+  assert(direct.stdout.includes('started=true') && !direct.stdout.includes(`out=${process.version}`) && (windows || direct.stdout.includes('out=planted')), 'spawn itself runs the planted program, so the next check means something', direct.stdout + direct.stderr.slice(-200));
+  const shell = child(`require('ts-node/register');const {ShellExecutor,SandboxPolicy}=require('./lib/agent-runtime');
+    const x=new ShellExecutor(new SandboxPolicy({basePath:process.env.NAI_WORK,allowedCommands:['node --version','nai-tool *','nai-missing *']}));
+    (async()=>{console.log('out='+(await x.execute('node --version')).stdout.trim());for(const c of ['nai-tool x','nai-missing x'])await x.execute(c).then(()=>console.log('ran '+c),(e)=>console.log(e.name+' '+e.message))})()`);
+  assert(shell.stdout.includes(`out=${process.version}`), 'ShellExecutor runs the program from PATH, not the one in the working directory', shell.stdout + shell.stderr.slice(-300));
+  assert(shell.stdout.includes('RuntimeExecutionError Failed to spawn: spawn nai-tool ENOENT') && shell.stdout.includes('spawn nai-missing ENOENT') && !shell.stdout.includes('ran '), 'a program that is only in the working directory is not found', shell.stdout);
+
+  assert(resolveProgram('nai-tool', { env: { PATH: bin } }) === real, 'an absolute entry is searched');
+  const relative = path.relative(process.cwd(), work);
+  const entries = ['', '.', '..', ...(path.isAbsolute(relative) ? [] : [relative]), ...(windows ? ['C:', 'C:.', work.slice(2), '%CD%'] : [])];
+  assert(entries.every((e) => resolveProgram('nai-tool', { env: { PATH: e } }) === null), 'empty, relative, and drive-relative entries are not');
+  assert(resolveProgram('nai-tool', { env: { PATH: ['', bin].join(path.delimiter) } }) === real, 'and the search goes on after them');
+  const explicit = windows ? ['.\\nai-tool', './nai-tool', 'C:nai-tool', real] : ['./nai-tool', 'sub/nai-tool', real];
+  assert(explicit.every((e) => resolveProgram(e, { env: { PATH: bin } }) === e), 'a name with a directory is left alone');
+  fs.mkdirSync(path.join(work, 'dir', windows ? 'nai-tool.exe' : 'nai-tool'), { recursive: true });
+  assert(resolveProgram('nai-tool', { env: { PATH: [path.join(work, 'dir'), bin].join(path.delimiter) } }) === real, 'a directory with that name is skipped');
+  if (windows) {
+    assert(resolveProgram('nai-tool:x.exe', { env: { PATH: bin } }) === null, 'a stream of a file is not a program name');
+    const semi = path.join(work, 'a;b');
+    fs.mkdirSync(semi);
+    assert(resolveProgram('nai-tool', { env: { PATH: `"${semi}";x` } }) === null && resolveProgram('nai-semi', { env: { PATH: `C:\\nai-none;"${path.dirname(plant(semi, 'nai-semi'))}"` } }) === path.join(semi, 'nai-semi.exe'), 'a quoted entry may hold a semicolon');
+    assert(resolveProgram('nai-tool.exe', { env: { Path: `"${bin}"` } }) === real && resolveProgram('nai-tool', { env: {} }) === null, 'quoted entries, extensions, and any spelling of PATH work');
+    fs.writeFileSync(path.join(bin, 'nai-script.cmd'), '');
+    assert(resolveProgram('nai-script', { env: { PATH: bin } }) === null, 'scripts of cmd.exe are not started');
+  } else {
+    fs.writeFileSync(path.join(work, 'dir', 'nai-plain'), 'x', { mode: 0o644 });
+    assert(resolveProgram('nai-plain', { env: { PATH: path.join(work, 'dir') } }) === null, 'a file that is not executable is skipped');
+    assert(resolveProgram('sh', { env: {} }) !== null, 'without PATH the system directories are searched');
+  }
+  let code: unknown;
+  try { requireProgram('nai-missing', { env: { PATH: bin } }); } catch (e) { code = (e as NodeJS.ErrnoException).code; }
+  assert(code === 'ENOENT', 'a missing program is reported as spawn does it');
+  let refused = 0;
+  for (const bad of ['', 'a\0b']) try { resolveProgram(bad); } catch (e) { if (e instanceof TypeError) refused++; }
+  assert(refused === 2, 'invalid names are refused');
+
+  // Every call that starts a program has to use the lookup.
+  const missing: string[] = [];
+  for (const dir of ['lib', 'bin', 'adapters']) {
+    for (const f of fs.readdirSync(path.join(__dirname, dir), { recursive: true, encoding: 'utf8' })) {
+      if (!f.endsWith('.ts')) continue;
+      const src = fs.readFileSync(path.join(__dirname, dir, f), 'utf8');
+      if (!/(?:from|import\(|require\()\s*['"](?:node:)?child_process['"]/.test(src.replace(/import type .*|typeof import\([^)]*\)/g, ''))) continue;
+      if (!/(?:require|resolve)Program\(/.test(src)) missing.push(`${dir}/${f}`);
+      for (const m of src.matchAll(/(?<![.\w])(?:spawn|spawnSync|execFile|execFileSync|execFileAsync|fork)\(\s*([^,()]+[,(])/g)) {
+        if (!/^(?:requireProgram\(|(?:program|engine),)$/.test(m[1]!)) missing.push(`${dir}/${f}: ${m[1]}`);
+      }
+    }
+  }
+  assert(missing.length === 0, 'every call that starts a program resolves its name first', missing.join(', '));
+}
+
 async function main(): Promise<void> {
   process.stdout.write('Edge boundaries\n');
   const fileLinks = fileLinksWork();
@@ -384,6 +458,7 @@ async function main(): Promise<void> {
   await testStores(fileLinks);
   testBlackboard();
   testCors();
+  testProgramPath();
   for (const d of dirs) fs.rmSync(d, { recursive: true, force: true });
   process.stdout.write(`\n${passed} passed, ${failed} failed\n`);
   if (failed > 0) {

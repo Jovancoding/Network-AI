@@ -60,7 +60,7 @@ import { BaseAdapter } from './adapters/base-adapter';
 import { MCPToolConsumer, StdioClientTransport } from './lib/mcp-tool-consumer';
 import type { JsonRpcRequest, JsonRpcResponse, MCPClientTransport } from './lib/mcp-tool-consumer';
 import { ClaudeHookBridge } from './lib/claude-hooks';
-import { parseLockfile, relevantKev, fingerprint, renderReport } from './threat-intel';
+import { parseLockfile, relevantKev, fingerprint, renderReport, splitHandled, HANDLED_KEV } from './threat-intel';
 import type { AgentContext, AgentPayload, AgentResult, AdapterConfig } from './types/agent-adapter';
 
 // ============================================================================
@@ -883,6 +883,16 @@ function testThreatIntel() {
   const report = renderReport([{ name: 'a', version: '1.2.3', ids: ['GHSA-x|<script>'] }], kev, 14, now);
   assert(report.includes(`fingerprint:${fingerprint([{ name: 'a', version: '1.2.3', ids: ['GHSA-x|<script>'] }], kev)}`) && !report.includes('<script>') && !report.includes('x|<'),
     'report embeds the fingerprint and neutralises table and HTML characters');
+  const words = relevantKev([
+    { cveID: 'CVE-6', vendorProject: 'Mail', product: 'Voice', shortDescription: 'the Unified Messaging (NPM) component', dateAdded: '2026-12-09' },
+    { cveID: 'CVE-7', vendorProject: 'X', product: 'Y', shortDescription: 'a malicious npm package', dateAdded: '2026-12-09' },
+  ], now, 14);
+  assert(words.map((k) => k.cveID).join() === 'CVE-7', 'KEV: npm means the package manager, not any product part with these letters');
+  const split = splitHandled([...kev, { cveID: 'constructor', vendorProject: 'x', product: 'y', dateAdded: '2026-12-09' }], { 'CVE-1': 'fixed' });
+  assert(split.done.map((k) => k.cveID).join() === 'CVE-1' && split.open.map((k) => k.cveID).join() === 'CVE-4,constructor', 'handled entries are no longer open');
+  const handledId = Object.keys(HANDLED_KEV)[0]!;
+  const withDone = renderReport([], [], 14, now, [{ cveID: handledId, vendorProject: 'V', product: 'P', dateAdded: '2026-12-09' }]);
+  assert(withDone.includes('## Already handled') && withDone.includes(handledId) && Object.entries(HANDLED_KEV).every(([id, why]) => /^CVE-\d{4}-\d+$/.test(id) && why.length > 20), 'the report still names them, each with a reason');
 }
 
 // ============================================================================

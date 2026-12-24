@@ -156,6 +156,10 @@ cryptographic review ([docs/audit-scope.md](docs/audit-scope.md) §A4).
 - **`ContextComposer` output:** the header of an item from an agent now reads `### (from <agent>; authority: none) <key>`, and lines in its text that start with `#` are quoted with `> `. Adjust code that parses it.
 - **`enforce` mode:** an item with a `sourceAgent` is pinned only with a valid operator directive.
 
+**8.4**
+- **Programs by name:** `ShellExecutor` and the other parts that start programs find a bare name only through absolute `PATH` entries, and no longer in the working directory. If you relied on that, write the path (`./tool`) in the command and in its allow rule. A directory inside the working directory that `PATH` names absolutely is still searched (`npm run` adds `node_modules/.bin`): keep such entries out of the environment of agent hosts, or do not let agents write there.
+- `lib/program-path.ts` is a guarded path.
+
 ## Checklist
 
 - [ ] All senders on ≥ 7.4; no `plaintext-received` events for a week

@@ -14,6 +14,7 @@ import * as fs from 'fs';
 import * as path from 'path';
 import * as readline from 'readline';
 import { spawn } from 'child_process';
+import { requireProgram } from '../lib/program-path';
 
 import { LockedBlackboard } from '../lib/locked-blackboard';
 import { AuthGuardian } from '../index';
@@ -568,7 +569,7 @@ function notifyWith(program: string, args: readonly string[]): (m: EscalationMes
   return (m) => new Promise((done, failed) => {
     // Without the ledger's own secrets.
     const env = Object.fromEntries(Object.entries(process.env).filter(([k]) => !k.startsWith('NETWORK_AI_LEDGER_')));
-    const child = spawn(program, [...args], { stdio: ['pipe', 'ignore', 'inherit'], windowsHide: true, timeout: 25_000, env });
+    const child = spawn(requireProgram(program, { env }), [...args], { argv0: program, stdio: ['pipe', 'ignore', 'inherit'], windowsHide: true, timeout: 25_000, env });
     child.on('error', failed);
     child.on('close', (code) => (code === 0 ? done() : failed(new Error(`${path.basename(program)} exited with ${code}`))));
     child.stdin.on('error', () => undefined);
