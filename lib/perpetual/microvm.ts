@@ -13,6 +13,7 @@
  */
 
 import { spawn } from 'child_process';
+import { requireProgram } from '../program-path';
 import { randomBytes } from 'crypto';
 import { mkdtempSync, rmSync, writeFileSync } from 'fs';
 import { tmpdir } from 'os';
@@ -140,7 +141,7 @@ export class FirecrackerSandboxRunner implements ISandboxRunner {
     const startedAt = Date.now();
     try {
       const outcome = await new Promise<{ code: number; stdout: string; stderr: string; timedOut: boolean; truncated: boolean }>((resolve, reject) => {
-        const child = spawn(command, args, { stdio: ['ignore', 'pipe', 'pipe'], shell: false, windowsHide: true, env: { PATH: process.env['PATH'] ?? '' } });
+        const child = spawn(requireProgram(command), args, { argv0: command, stdio: ['ignore', 'pipe', 'pipe'], shell: false, windowsHide: true, env: { PATH: process.env['PATH'] ?? '' } });
         let stdout = '';
         let stderr = '';
         let bytes = 0;

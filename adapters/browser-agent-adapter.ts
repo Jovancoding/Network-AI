@@ -1,6 +1,9 @@
 /**
  * Browser Agent Adapter
  *
+ * The browser is yours: keep it current, because pages an agent visits are
+ * untrusted and browser flaws are exploited in the wild (CISA KEV).
+ *
  * Integrates browser automation agents (Playwright, Puppeteer, or
  * any CDP-compatible driver) with the SwarmOrchestrator.
  *

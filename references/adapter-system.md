@@ -760,6 +760,8 @@ const result = await browser.executeAgent('scraper', {
 });
 ```
 
+The browser is yours: Network-AI ships none. Keep it current, because the pages an agent visits are untrusted and browser flaws are exploited in the wild.
+
 ### RLMAdapter (v5.1.4)
 
 Connects to any RLM-compatible HTTP endpoint (see [arxiv 2512.24601](https://arxiv.org/abs/2512.24601) / alexzhang13/rlm). BYOC — bring your own HTTP client.

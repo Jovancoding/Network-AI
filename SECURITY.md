@@ -190,6 +190,8 @@ technique. Network-AI closes them in a loop rather than once:
    and GitHub advisories, and the CISA Known Exploited Vulnerabilities catalogue for
    new entries touching the runtime, sandbox, or AI-agent stack. Findings go to one
    tracking issue (label `threat-intel`) that only re-notifies when they change.
+   Entries that need nothing more are recorded with the reason in `HANDLED_KEV`
+   (`threat-intel.ts`); then close the issue.
 2. **Map.** For each relevant incident or advisory, ask which enforcement point the
    attack would have to pass: egress proxy, `AgentRuntime`, `LockedBlackboard`,
    `AgentChannel`, `AdapterRegistry`, MCP tool consumer, or the Claude Code hook. An

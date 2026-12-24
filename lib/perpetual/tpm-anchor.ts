@@ -25,6 +25,7 @@
  */
 
 import { spawnSync } from 'child_process';
+import { requireProgram } from '../program-path';
 import { createHash } from 'crypto';
 import { verifyConsistency } from './merkle-audit';
 
@@ -72,7 +73,7 @@ export class SoftwareAnchor implements MeasurementAnchor {
 export type CommandRunner = (command: string, args: readonly string[]) => string;
 
 const defaultRunner: CommandRunner = (command, args) => {
-  const r = spawnSync(command, [...args], { encoding: 'utf8', timeout: 15_000, maxBuffer: 64 * 1024, windowsHide: true, shell: false });
+  const r = spawnSync(requireProgram(command, {}, `${command} failed`), [...args], { argv0: command, encoding: 'utf8', timeout: 15_000, maxBuffer: 64 * 1024, windowsHide: true, shell: false });
   if (r.error || r.status !== 0) throw new Error(`${command} failed: ${r.error ? r.error.message : (r.stderr || `exit ${r.status}`).toString().trim()}`);
   return r.stdout;
 };

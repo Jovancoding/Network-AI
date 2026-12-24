@@ -15,6 +15,7 @@
 import { EventEmitter } from 'events';
 import type { MCPServerConnection, MCPTool } from '../adapters/mcp-adapter';
 import { PACKAGE_VERSION } from './package-version';
+import { requireProgram } from './program-path';
 import { scanToolResult, type ToolPinStore, type McpServerAllowList } from './defence/tool-supply-chain';
 import { PromptInjectionShield } from '../security';
 
@@ -156,7 +157,7 @@ export class StdioClientTransport implements MCPClientTransport {
       const cp = await import('child_process');
       this.spawnFn = cp.spawn;
     }
-    const command = this.allowList ? this.allowList.resolveCommand(this.command) : this.command;
+    const command = this.allowList ? this.allowList.resolveCommand(this.command) : requireProgram(this.command);
     this.process = this.spawnFn!(command, this.args, {
       stdio: ['pipe', 'pipe', 'pipe'],
     });

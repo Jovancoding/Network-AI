@@ -14,9 +14,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - `MemoryIntegrityCheck` notices when an agent's copy of an escalation was rewritten (alert) or is gone (digest). `AgentMemory.export()`.
   - The topology dashboard shows principals, taint, and open escalations (`governanceView()`).
 
+### Security
+- **Programs started by name come only from `PATH`.** On Windows, a program in the working directory was found before the one in `PATH`, and elsewhere an empty or relative `PATH` entry had the same effect. An agent that could write to its working directory could therefore replace an allowed program. `ShellExecutor`, the sandbox runners, signers, TPM tools, `shirudo`, `openshell`, the notification program of `network-ai escalations serve`, and stdio MCP servers now resolve the name to an absolute path themselves and ignore entries that are not absolute. To run a program from the working directory, give its path. A directory inside the working directory that `PATH` names absolutely is still searched (`npm run` adds `node_modules/.bin`): keep such entries out of the environment of agent hosts, or do not let agents write there. New: `resolveProgram()`.
+
 ### Fixed
 - The topology dashboard shows its icons again instead of their codes.
 - `promptInjectionDetector` takes time in proportion to the length of the text; long runs of spaces could slow it down.
+- The weekly threat-intelligence sweep keeps a list of findings that were dealt with, fails on an unexpected reply, and no longer takes every product part called NPM for the package manager (#218).
 - `PhasePipeline` stops its approval timer once there is a decision. Until now a finished program kept running until the timeout, five minutes by default.
 
 ## [8.3.0] - 2026-12-24

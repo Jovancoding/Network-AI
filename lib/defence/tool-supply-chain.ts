@@ -17,9 +17,9 @@
  * @module DefenceToolSupplyChain
  */
 
-import * as fs from 'fs';
 import * as path from 'path';
 import { canonicalHash } from '../asi/canonical';
+import { resolveProgram } from '../program-path';
 import { PromptInjectionShield } from '../../security';
 
 // ============================================================================
@@ -385,24 +385,8 @@ export class McpServerAllowList {
     if (typeof command !== 'string' || command.length === 0) throw new Error('MCP server refused: empty command');
     if (path.isAbsolute(command) && this.localCommands.has(path.resolve(command))) return path.resolve(command);
     if (/[\\/]/.test(command)) throw new Error('MCP server refused: a launcher must be named, not given as a path');
-    const win = process.platform === 'win32';
-    const pathKey = Object.keys(env).find((k) => (win ? k.toUpperCase() === 'PATH' : k === 'PATH'));
-    const dirs = (pathKey ? env[pathKey] ?? '' : '').split(path.delimiter);
-    const names = win && !/\.(exe|com)$/i.test(command) ? [`${command}.exe`, `${command}.com`] : [command];
-    for (const dir of dirs) {
-      if (!dir || !path.isAbsolute(dir)) continue;
-      for (const name of names) {
-        const candidate = path.join(dir, name);
-        try {
-          if (fs.statSync(candidate).isFile()) {
-            fs.accessSync(candidate, fs.constants.X_OK);
-            return candidate;
-          }
-        } catch {
-          // not here, or not executable
-        }
-      }
-    }
+    const program = resolveProgram(command, { env });
+    if (program !== null && path.isAbsolute(program)) return program;
     throw new Error(`MCP server refused: launcher '${command}' was not found in an absolute PATH directory`);
   }
 
