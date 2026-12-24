@@ -195,7 +195,7 @@ variant table in [THREAT_MODEL.md](../THREAT_MODEL.md) §7).
 
 | Target | Entry points | Goal |
 |---|---|---|
-| Control-plane APIs | the eleven servers listed in `test-server-conformance.ts` (dashboards, MCP SSE / Streamable HTTP, A2A, ApprovalInbox, SwarmTransport, LeaseAuthority, EgressProxy, vsock relay), all guarded by `lib/server-guards.ts` | Unauthenticated access, auth bypass, DoS beyond the documented caps, Host / Origin bypass |
+| Control-plane APIs | the thirteen servers listed in `test-server-conformance.ts` (dashboards, MCP SSE / Streamable HTTP, A2A, ApprovalInbox, SwarmTransport, LeaseAuthority, EgressProxy, LegacyMediator, EscalationServer, vsock relay), all guarded by `lib/server-guards.ts` | Unauthenticated access, auth bypass, DoS beyond the documented caps, Host / Origin bypass |
 | Sandbox escape | `ContainerSandboxRunner`, `FirecrackerSandboxRunner`, `KataSandboxRunner`, `AgentRuntime` | Reach the host, the network outside the egress proxy, or the governance files |
 | Egress bypass | `EgressProxy`, adapters (BYOC) | Use a credential outside the plan, reach an unlisted destination, read a credential |
 | Governance tampering | `GuardedPaths`, `LeaseGuard`, `AssuranceGate`, `PlanRegistry`, quarantine | An agent changes its own limits, lease, policy or trust score, or outlives a halt |

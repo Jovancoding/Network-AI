@@ -2,7 +2,7 @@
 
 ## Project Overview
 
-Network-AI is a TypeScript/Node.js multi-agent orchestrator — shared state, guardrails, budgets, and cross-framework coordination (v8.2.0). 6,348 tests across 58 suites.
+Network-AI is a TypeScript/Node.js multi-agent orchestrator — shared state, guardrails, budgets, and cross-framework coordination (v8.3.0). 6,546 tests across 59 suites.
 
 ## Architecture
 
@@ -52,13 +52,14 @@ Network-AI is a TypeScript/Node.js multi-agent orchestrator — shared state, gu
 - `lib/assurance/` — Adversarial assurance (opt-in): AssuranceGate veto chain at blackboard commit (sentry, quality validator, consensus, random reviewer), signed post-quantum receipts, separation of duties; `LockedBlackboard({ assurance })` refuses commits without a receipt and direct writes
 - `lib/perpetual/` — Perpetual Runtime (opt-in): LeaseAuthority + LeaseGuard (operator-signed leases, dead-man switch), EgressProxy, GuardedPaths, ContainerSandboxRunner, Sentry swarm (quorum), ImprovementPipeline, StateSnapshotter/SelfHealer, BudgetBalancer; CLI `network-ai perpetual`. Invariants: external stop works without agent cooperation; agents never modify their limits; spend stays inside signed ceilings
 - `lib/defence/` — Active defence (opt-in): BlastRadiusGovernor at every choke point, CapabilityStore, QuarantineManager, ToolPinStore + McpServerAllowList, DetectionEngine, SiemSink, incident evidence, OffHostReplicator; attack suite `test-adversarial.ts`
+- `lib/governance/` — Governance for large groups (opt-in): EscalationLedger + EscalationServer/EscalationClient (append-only reports, signed mutes), signDirective/DirectiveVerifier, SpreadDetector, GroupGovernor, SponsorGovernor, PopulationGuard; CLI `network-ai escalations`; docs/governance.md
 - `adapters/` — 33 framework adapters (LangChain, AutoGen, CrewAI, MCP, Codex, Gemini, OpenAI Responses, Claude Agent SDK, MiniMax, NemoClaw, APS, Hermes, Orchestrator, etc.)
 
 ## Build & Test
 
 ```bash
 npm run typecheck              # Type-check (zero errors expected)
-npm run test:all              # All 6,348 tests across 58 suites
+npm run test:all              # All 6,546 tests across 59 suites
 npm test                      # Core orchestrator tests
 npm run test:adapters         # All 33 adapters
 ```

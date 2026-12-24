@@ -335,7 +335,7 @@ advisories (GHSA-wxq3-qcg9-f8w2, GHSA-vcpg-f7j9-7hrc, GHSA-mv6j-6w7m-f6w2):
 
 | Pattern | Searched | Found and fixed | Guard |
 |---------|----------|-----------------|-------|
-| Server reachable off loopback without authentication | All 11 HTTP/socket servers in `lib/` | None beyond the dashboards fixed in 7.4.1 | `test-server-conformance.ts` (open bind refused, wrong credentials refused) |
+| Server reachable off loopback without authentication | All 13 HTTP/socket servers in `lib/` | None beyond the dashboards fixed in 7.4.1 | `test-server-conformance.ts` (open bind refused, wrong credentials refused) |
 | Unbounded input (body, frame, headers, slow clients) | Every request, socket, and frame reader | Servers without header/request timeouts or a connection cap; MCP transports split multi-byte characters across chunks | Shared `createHardenedServer` / `readRequestBody`; conformance test |
 | Crash on a malformed request target (`new URL(req.url)`) | Every `new URL` on request input | `ApprovalInbox` crashed before authentication on `GET //%5B` or a bad `Host` (released in 7.4.1) | `parseRequestTarget`; conformance and fuzz tests |
 | Secret compared with `===` | Every comparison of a secret, token, password, API key, MAC, or credential | `SharedBlackboard` agent tokens; audit-log MAC verification (offline) | Widened source scan in `test-phase20.ts` |
