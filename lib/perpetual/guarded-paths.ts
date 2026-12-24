@@ -14,7 +14,7 @@
 import { randomBytes } from 'crypto';
 import { isAbsolute, relative, resolve, sep } from 'path';
 import { InputSanitizer } from '../../security';
-import { canonicalHash } from '../asi/canonical';
+import { valueContentHash } from '../plain-data';
 import { ensureKey, keyIdOf, signWith, toSigner, verifyCanonical, type SigningKey } from './signing';
 import type { GuardedCheck } from './types';
 import { type SignatureAlg, isSignatureAlg } from '../pq-crypto';
@@ -70,7 +70,7 @@ const MAX_TTL_MS = 24 * 60 * 60 * 1000;
 
 /** Hash a write's content for an approval. Deletes use `null`. */
 export function guardedContentHash(content: unknown): string {
-  return canonicalHash(content === undefined ? null : content);
+  return valueContentHash(content === undefined ? null : content);
 }
 
 /** Sign a single-use approval for one exact write to a guarded target (operator side). */

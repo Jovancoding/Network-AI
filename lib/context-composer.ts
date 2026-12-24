@@ -44,6 +44,7 @@
 import { getAsiConfig } from './asi/config';
 import { applyContextPolicy, contextPolicyFor } from './asi/policies';
 import type { AgentTrustLevel, AsiStrictConfig } from './asi/types';
+import { packValue } from './plain-data';
 
 // ============================================================================
 // TOKEN ESTIMATION
@@ -348,7 +349,7 @@ export class ContextComposer {
 
       if (typeof raw === 'object' && ('value' in (raw as object))) {
         const entry = raw as SnapshotEntryLike;
-        const v = entry.value;
+        const v = packValue(entry.value).value;
         text = typeof v === 'string' ? v : JSON.stringify(v);
         sourceAgent = entry.sourceAgent ?? entry.source_agent;
         timestamp = entry.timestamp;

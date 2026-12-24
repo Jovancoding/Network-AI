@@ -15,6 +15,7 @@ import { appendFileSync, existsSync, mkdirSync, readFileSync, writeFileSync, ren
 import { join, resolve } from 'path';
 import { randomBytes } from 'crypto';
 import { canonicalHash, canonicalHmac, hexEqual } from '../asi/canonical';
+import { packedFields, packValue, unpackValue, type ValueTypes } from '../plain-data';
 
 /** The blackboard surface the snapshotter needs (`LockedBlackboard` satisfies it). */
 export interface SnapshotBoard {
@@ -39,7 +40,7 @@ export interface SnapshotManifestEntry {
 
 interface SnapshotFile {
   id: string;
-  entries: Record<string, { value: unknown; source_agent: string; timestamp: string; ttl: number | null }>;
+  entries: Record<string, { value: unknown; value_types?: ValueTypes; source_agent: string; timestamp: string; ttl: number | null }>;
 }
 
 const GENESIS = '0'.repeat(64);
@@ -66,7 +67,7 @@ export class StateSnapshotter {
     const entries: SnapshotFile['entries'] = {};
     for (const key of board.listKeys().sort()) {
       const e = board.read(key);
-      if (e) entries[key] = { value: e.value, source_agent: e.source_agent, timestamp: e.timestamp, ttl: e.ttl };
+      if (e) entries[key] = { ...packedFields(packValue(e.value)), source_agent: e.source_agent, timestamp: e.timestamp, ttl: e.ttl };
     }
     const id = `snap_${randomBytes(12).toString('hex')}`;
     const file: SnapshotFile = { id, entries };
@@ -138,7 +139,7 @@ export class StateSnapshotter {
     }
     let restored = 0;
     for (const [key, e] of Object.entries(file.entries)) {
-      board.write(key, e.value, `${restoredBy}:${e.source_agent}`.slice(0, 256), e.ttl ?? undefined);
+      board.write(key, unpackValue(e.value, e.value_types), `${restoredBy}:${e.source_agent}`.slice(0, 256), e.ttl ?? undefined);
       restored++;
     }
     return { restored, deleted };

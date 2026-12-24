@@ -16,6 +16,7 @@
 
 import { writeFileSync, readFileSync, existsSync, mkdirSync } from 'fs';
 import { dirname, resolve } from 'path';
+import { packValue } from './plain-data';
 
 // ============================================================================
 // TYPES
@@ -242,7 +243,7 @@ export class SemanticMemory {
   ): Promise<number> {
     let count = 0;
     for (const [key, entry] of Object.entries(snapshot)) {
-      const text = typeof entry.value === 'string' ? entry.value : JSON.stringify(entry.value);
+      const text = typeof entry.value === 'string' ? entry.value : JSON.stringify(packValue(entry.value).value);
       await this.index(key, text, entry.value, entry.source_agent);
       count++;
     }

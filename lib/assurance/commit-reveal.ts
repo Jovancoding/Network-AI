@@ -21,6 +21,7 @@
 
 import { createHash, randomBytes, timingSafeEqual } from 'crypto';
 import { canonicalJson } from '../asi/canonical';
+import { canonicalValueText, packValue, unpackEntry } from '../plain-data';
 import type { TrustLedger } from './trust-ledger';
 import type { AssuranceChange, VetoCheck } from './veto-chain';
 
@@ -31,7 +32,8 @@ const MAX_ROUNDS = 10_000;
 
 /** Commitment an agent publishes before anyone reveals. */
 export function crossCheckCommitment(roundId: string, agentId: string, answer: unknown, saltHex: string): string {
-  return createHash('sha256').update(canonicalJson({ v: 'nai-commit-v1', roundId, agentId, answer: answer ?? null, salt: saltHex }), 'utf8').digest('hex');
+  const { value, types } = packValue(answer ?? null);
+  return createHash('sha256').update(canonicalJson({ v: 'nai-commit-v1', roundId, agentId, answer: value, ...(types ? { answerTypes: types } : {}), salt: saltHex }), 'utf8').digest('hex');
 }
 
 /** Agent-side helper: a fresh 32-byte salt and the matching commitment. Keep the salt private until reveal. */
@@ -80,7 +82,7 @@ interface Round {
 }
 
 function defaultNormalize(v: unknown): string {
-  return typeof v === 'string' ? v.trim().replace(/\s+/g, ' ').toLowerCase() : canonicalJson(v ?? null);
+  return typeof v === 'string' ? v.trim().replace(/\s+/g, ' ').toLowerCase() : canonicalValueText(v ?? null);
 }
 
 /** Runs commit-reveal rounds among independent agents. */
@@ -235,9 +237,10 @@ export function crossCheckVeto(cc: BlindCrossCheck, roundOf: (change: AssuranceC
       }
       if (!res) return { allow: false, reason: 'cross-check round still running' };
       if (!res.agreed) return { allow: false, reason: 'independent answers did not agree' };
-      if (norm(res.answer) !== norm(change.value)) return { allow: false, reason: 'value differs from the independently agreed answer' };
+      const written = unpackEntry(change).value;
+      if (norm(res.answer) !== norm(written)) return { allow: false, reason: 'value differs from the independently agreed answer' };
       // Grouping may normalize; the value written must equal the agreed reveal exactly.
-      if (canonicalJson(res.answer ?? null) !== canonicalJson(change.value ?? null)) return { allow: false, reason: 'value is not exactly the independently agreed answer' };
+      if (canonicalValueText(res.answer ?? null) !== canonicalValueText(written ?? null)) return { allow: false, reason: 'value is not exactly the independently agreed answer' };
       return { allow: true };
     },
   };

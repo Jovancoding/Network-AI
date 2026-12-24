@@ -14,6 +14,8 @@
  * @module mcp-blackboard-tools
  */
 
+import { packValue } from './plain-data';
+
 // ============================================================================
 // TYPES (MCP-compatible, no external dependency required)
 // ============================================================================
@@ -243,11 +245,11 @@ export class BlackboardMCPTools {
     if (this.blackboard.getScopedSnapshot) {
       const scoped = this.blackboard.getScopedSnapshot(agentId);
       const entry = (scoped as Record<string, unknown>)[key] ?? null;
-      return { ok: true, tool: 'blackboard_read', data: entry };
+      return { ok: true, tool: 'blackboard_read', data: packValue(entry).value };
     }
 
     const entry = this.blackboard.read(key);
-    return { ok: true, tool: 'blackboard_read', data: entry };
+    return { ok: true, tool: 'blackboard_read', data: packValue(entry).value };
   }
 
   private _write(args: Record<string, unknown>): BlackboardToolResult {
@@ -290,7 +292,7 @@ export class BlackboardMCPTools {
       data: {
         keys,
         count: keys.length,
-        entries: Object.fromEntries(keys.map(k => [k, snapshot[k]])),
+        entries: packValue(Object.fromEntries(keys.map(k => [k, snapshot[k]]))).value,
       },
     };
   }

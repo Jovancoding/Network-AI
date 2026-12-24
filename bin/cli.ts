@@ -86,6 +86,7 @@ import type { ConsensusPolicy } from '../lib/asi/types';
 import type { BudgetPolicy, CapabilityEval, PostureInput, RenewalPolicy, RotationRole, Signer, SignedKeyRotation, SignedPolicy, SigningKey } from '../lib/perpetual';
 import { newIncidentId, signEvidence, snapshotEvidence, verifyEvidence } from '../lib/defence/evidence';
 import { createPrivateKey } from 'crypto';
+import { packValue } from '../lib/plain-data';
 
 // eslint-disable-next-line @typescript-eslint/no-var-requires
 const pkg = (() => {
@@ -100,7 +101,8 @@ function resolveData(opts: { data?: string }): string {
   return path.resolve(opts.data ?? path.join(process.cwd(), 'data'));
 }
 
-function print(obj: unknown, asJson: boolean): void {
+function print(value: unknown, asJson: boolean): void {
+  const obj = packValue(value).value;
   if (asJson) {
     console.log(JSON.stringify(obj, null, 2));
   } else if (typeof obj === 'string') {
@@ -188,7 +190,7 @@ bb.command('snapshot')
     const board = new LockedBlackboard(resolveData(g));
     const snap: Record<string, unknown> = {};
     for (const key of board.listKeys()) snap[key] = board.read(key);
-    console.log(JSON.stringify(snap, null, 2));
+    print(snap, true);
   });
 
 bb.command('propose <key> <value>')
@@ -746,7 +748,7 @@ program.command('inspect <key>')
       console.log(`key:    ${key}`);
       console.log(`exists: ${result['exists']}`);
       if (result['exists']) {
-        console.log(`value:  ${JSON.stringify(result['value'], null, 2)}`);
+        console.log(`value:  ${JSON.stringify(packValue(result['value']).value, null, 2)}`);
         if (result['metadata']) {
           console.log(`meta:   ${JSON.stringify(result['metadata'], null, 2)}`);
         }

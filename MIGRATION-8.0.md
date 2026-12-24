@@ -148,6 +148,8 @@ cryptographic review ([docs/audit-scope.md](docs/audit-scope.md) §A4).
 **8.2**
 - **`enforce` mode:** `perpetual authority` and `perpetual proxy` need at least two lease authorities, or `--accept-risk single-authority`.
 - **TPM anchors:** a configuration PCR above 15 is refused under `enforce`, because it can be reset without a reboot.
+- **`Map`, `Set`, and `Date` values** keep their type on the blackboard, also with assurance on. A `Date` now comes back as a `Date` instead of ISO text once the board was reloaded, and each read returns a new copy, so changing a `Map` you have read no longer changes the board. MCP tools and the CLI print the plain JSON form. A value that contains one of these is stored as JSON as a whole, also on the memory and CRDT backends: `NaN` becomes `null`, and a `bigint` is refused.
+- A blackboard key must not contain a line break. Such an entry damaged the file. Keys with spaces now survive a restart.
 - `lib/legacy-shield/`, `lib/command-policy.ts`, `lib/safe-fs.ts`, and `lib/plain-data.ts` are guarded: agents need a signed approval to change them.
 
 ## Checklist

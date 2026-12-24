@@ -38,6 +38,7 @@
  */
 
 import type { BlackboardBackend, BlackboardEntry } from './blackboard-backend';
+import { packedFields, packValue, unpackEntry } from './plain-data';
 import {
   type VectorClock,
   type CrdtEntry,
@@ -105,7 +106,7 @@ export class CrdtBackend implements BlackboardBackend {
     if (!entry) return null;
     if (entry.deleted) return null;
     if (this._isExpired(entry)) return null;
-    return entry;
+    return unpackEntry(entry);
   }
 
   /**
@@ -120,7 +121,7 @@ export class CrdtBackend implements BlackboardBackend {
 
     const entry: CrdtEntry = {
       key,
-      value,
+      ...packedFields(packValue(value)),
       source_agent: sourceAgent,
       timestamp: new Date().toISOString(),
       ttl: ttl ?? null,
@@ -130,7 +131,7 @@ export class CrdtBackend implements BlackboardBackend {
     };
 
     this._store.set(key, entry);
-    return entry;
+    return unpackEntry(entry);
   }
 
   /**
@@ -148,6 +149,7 @@ export class CrdtBackend implements BlackboardBackend {
     const tombstone: CrdtEntry = {
       ...existing,
       value: null,
+      value_types: undefined,
       deleted: true,
       timestamp: new Date().toISOString(),
       vectorClock: { ...this._clock },
@@ -178,7 +180,7 @@ export class CrdtBackend implements BlackboardBackend {
     const result: Record<string, BlackboardEntry> = {};
     for (const [key, entry] of this._store.entries()) {
       if (!entry.deleted && !this._isExpired(entry)) {
-        result[key] = entry;
+        result[key] = unpackEntry(entry);
       }
     }
     return result;

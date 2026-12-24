@@ -15,7 +15,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `complianceToEvent`, `stagingToEvent`, and `tripwireToEvent` send `ComplianceMonitor`, `DelayedFinality`, and decoy events to `SiemSink`; `recordSecurityEvent` sends any security event to a telemetry provider.
 - `ShellExecutor.executeArgv()` and `SandboxPolicy.isArgvAllowed()` for argument lists, `ShellExecutor` options `baseEnv` and `stdin`, and `decodeLeaseHeader()`.
 
+- **`Map`, `Set`, and `Date` on the blackboard.** They come back from disk, the write-ahead log, Redis, and snapshots as what they were; until now a `Map` or `Set` came back empty and a `Date` as text. They are stored as plain JSON (a list of pairs, a list, ISO text) with a `value_types` list beside it. Existing files load as before, and programs that do not know the list read the plain form. With assurance on they are accepted again: checks get the plain form, the receipt covers contents and types, and every read returns a new copy. `packValue()` and `unpackValue()` do the same for your own backend.
+
 ### Fixed
+- **The Python scripts and the Node.js engine read each other's blackboard file.** Until now `blackboard.py` skipped entries written by `LockedBlackboard`, and its next write removed them from the file; `LockedBlackboard` ignored entries written by the script. Update the skill as well when both use one file, and do not let both write at the same time: their locks do not know each other.
+- `LockedBlackboard` refuses keys with a line break, keeps keys with spaces across a restart, and ignores an entry in its file that is listed under another name. With assurance on, entries loaded from disk cannot be changed through what `read()` returns.
+- `blackboard.py` refuses `NaN` and `Infinity`, which are not JSON.
+- `bb snapshot` and `inspect` print the content of a `Map` or `Set`.
+- `findConflictingPendingChanges()` returns copies when assurance is on.
+- Size limits, input cleaning, PII redaction, quality rules, content approvals, cross-checks, and conflict detection now see what a `Map`, `Set`, or `Date` holds.
 - `ShellExecutor` really kills a program that ignores SIGTERM after a timeout, and no longer waits for a background process that keeps its output open. Characters split between two chunks of output are read correctly. New option `signal` ends a program at once.
 
 ### Changed

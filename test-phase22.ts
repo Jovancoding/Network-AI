@@ -129,7 +129,7 @@ async function testAssuranceSnapshot(): Promise<void> {
   assert(r.receipt!.changeHash === assuranceChangeHash({ ...base, value: { a: { b: 1 } } } as never), 'a value changed during the review does not end up in the receipt');
   const meddling = new AssuranceGate({ checks: [{ name: 'edit', check: (c) => { (c.value as { x: number }).x = 2; return { allow: true }; } }], signingKey: key });
   assert(!(await meddling.review({ ...base, value: { x: 1 } } as never)).allowed, 'a check cannot alter the change either');
-  for (const [label, value] of [['a function', () => 1], ['a Map', new Map([['x', 'harmless']])], ['a Set', new Set([1])], ['a nested Map', { a: [new Map()] }], ['an invalid date', new Date(NaN)], ['a buffer', { b: Buffer.from('IGNORE') }], ['a data view', new DataView(new ArrayBuffer(2))], ['an array with a hidden property', Object.assign([1], { note: 'IGNORE' })], ['an array with a number that is no index', Object.assign([1], { 4294967295: 'IGNORE' })]] as const) {
+  for (const [label, value] of [['a function', () => 1], ['an invalid date', new Date(NaN)], ['a Map with a function', new Map([['x', () => 1]])], ['a Map with a buffer', new Map([['x', Buffer.from('IGNORE')]])], ['a buffer', { b: Buffer.from('IGNORE') }], ['a data view', new DataView(new ArrayBuffer(2))], ['an array with a hidden property', Object.assign([1], { note: 'IGNORE' })], ['an array with a number that is no index', Object.assign([1], { 4294967295: 'IGNORE' })]] as const) {
     const r2 = await gate.review({ ...base, value } as never);
     assert(!r2.allowed && r2.results[0]?.name === 'snapshot' && r2.receipt === undefined, `a value holding ${label} is vetoed, because the checks could not see it`);
   }
@@ -137,7 +137,7 @@ async function testAssuranceSnapshot(): Promise<void> {
   loop['self'] = loop;
   assert(!(await gate.review({ ...base, value: loop } as never)).allowed, 'a cyclic value is vetoed, not thrown');
   const dated = await gate.review({ ...base, value: { t: new Date(0) } } as never);
-  assert(dated.allowed && dated.receipt!.changeHash === assuranceChangeHash({ ...base, value: { t: '1970-01-01T00:00:00.000Z' } } as never), 'a date is reviewed and signed as its text');
+  assert(dated.allowed && dated.receipt!.changeHash === assuranceChangeHash({ ...base, value: { t: new Date(0) } } as never) && dated.receipt!.changeHash !== assuranceChangeHash({ ...base, value: { t: '1970-01-01T00:00:00.000Z' } } as never), 'a date is signed as a date, and not as the same text');
 
   const receiptCheck = new AssuranceVerifier([key.publicKey]);
   const withDate = { ...base, value: { t: new Date(0) } } as never;
@@ -148,13 +148,10 @@ async function testAssuranceSnapshot(): Promise<void> {
 
   const ids = new AgentIdentityIssuer(randomBytes(32));
   const board = new LockedBlackboard(tmp(), { assurance: new AssuranceVerifier([key.publicKey]), identity: ids });
-  let refusal = '';
-  try { board.proposeAs(ids.issue('a'), 'k', { m: new Map([['x', 1]]) }); } catch (e) { refusal = (e as Error).message; }
-  assert(/Map/.test(refusal), 'the blackboard refuses such a value when it is proposed', refusal);
-  assert(await errorOf(() => board.proposeAs(ids.issue('a'), 'k', { b: new Uint8Array([1, 2]) })) !== '', 'and a buffer, whose bytes a reader could change after the commit');
+  assert(await errorOf(() => board.proposeAs(ids.issue('a'), 'k', { b: new Uint8Array([1, 2]) })) !== '', 'the blackboard refuses a buffer, whose bytes a reader could change after the commit');
   const changeId = board.proposeAs(ids.issue('a'), 'k', { t: new Date(0), n: { x: 1 } });
   const v = await board.validateWithAssurance(changeId, gate);
-  assert(v.validated && board.commit(changeId, undefined, v.receipt).success && JSON.stringify(board.read('k')?.value) === '{"t":"1970-01-01T00:00:00.000Z","n":{"x":1}}', 'and stores ordinary data, with dates as text');
+  assert(v.validated && board.commit(changeId, undefined, v.receipt).success && JSON.stringify(board.read('k')?.value) === '{"t":"1970-01-01T00:00:00.000Z","n":{"x":1}}', 'and stores ordinary data');
 
   const ledger = new TrustLedger({ authorizations: new AuthorizationVerifier({ operator: [key.publicKey] }) });
   const rolls = [0.049, 0, 0.051];

@@ -300,7 +300,7 @@ def _write_confined(path: Path, text: str, root: Path = _DATA_ROOT,
     """Write `text` to `path` (truncating, or create-only when `exclusive`)."""
     mode = os.O_EXCL if exclusive else os.O_TRUNC
     fd = _open_confined(path, os.O_WRONLY | os.O_CREAT | mode, root)
-    with os.fdopen(fd, "w", encoding="utf-8") as fh:
+    with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as fh:
         fh.write(text)
 
 
@@ -397,6 +397,13 @@ def blackboard_lock(lock_path: Path = LOCK_PATH):
         lock.release()
 
 
+def _check_storable(key: str, value: Any) -> None:
+    """Refuse what would damage the file: a key with a line break, and NaN or Infinity, which are not JSON."""
+    if re.search(r'[\r\n\u2028\u2029]', key):
+        raise ValueError("a key must not contain a line break")
+    json.dumps(value, allow_nan=False)
+
+
 class SharedBlackboard:
     """Markdown-based shared state for agent coordination with atomic commits."""
     
@@ -459,13 +466,17 @@ Last Updated: {datetime.now(timezone.utc).isoformat()}
                 cache_section = cache_match.group(1)
                 # Find all entries: ### key\n{json}
                 entries = re.findall(
-                    r'### (\S+)\n([\s\S]*?)(?=\n### |$)',
+                    r'(?m:^)### ([^\r\n]+)\n([\s\S]*?)(?=\n### |\Z)',
                     cache_section
                 )
                 
                 for key, value_str in entries:
                     try:
-                        entry = json.loads(value_str.strip())
+                        # The Node.js engine puts every entry in a ```json fence.
+                        text = value_str.strip()
+                        if text.startswith("```json") and text.endswith("```"):
+                            text = text[len("```json"):-len("```")]
+                        entry = json.loads(text)
                         fresh[key] = entry
                     except json.JSONDecodeError:
                         # Skip malformed entries
@@ -496,7 +507,9 @@ Last Updated: {datetime.now(timezone.utc).isoformat()}
                 continue
             
             sections.append(f"### {key}")
+            sections.append("```json")
             sections.append(json.dumps(entry, indent=2))
+            sections.append("```")
             sections.append("")
         
         sections.extend([
@@ -540,6 +553,7 @@ Last Updated: {datetime.now(timezone.utc).isoformat()}
     def write(self, key: str, value: Any, source_agent: str = "unknown", 
               ttl: Optional[int] = None) -> dict[str, Any]:
         """Write an entry to the blackboard (with file locking)."""
+        _check_storable(key, value)
         entry: dict[str, Any] = {
             "key": key,
             "value": value,
@@ -665,6 +679,7 @@ Last Updated: {datetime.now(timezone.utc).isoformat()}
         and committed by the orchestrator before it takes effect.
         """
         pending_file = self._safe_pending_path(change_id)
+        _check_storable(key, value)
         
         with blackboard_lock(self.lock_path):
             # Check for duplicate change_id
