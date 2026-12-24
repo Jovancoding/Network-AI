@@ -19,6 +19,7 @@
 
 import { FactChecker, type FactCheckPolicy, type FactCheckReport } from './assurance/fact-check';
 import type { TrustLedger } from './assurance/trust-ledger';
+import { packValue } from './plain-data';
 
 // ============================================================================
 // TYPES
@@ -350,7 +351,9 @@ export class BlackboardValidator {
    * Validate any entry by auto-detecting its type from the key prefix.
    * Also runs registered JSON Schema validation if a matching prefix exists.
    */
-  validate(key: string, value: unknown, metadata?: Record<string, unknown>): ValidationResult {
+  validate(key: string, input: unknown, metadata?: Record<string, unknown>): ValidationResult {
+    // As plain JSON: rules do not see what a Map or Set holds.
+    const { value } = packValue(input);
     const entryType = this.detectEntryType(key, value);
 
     let result: ValidationResult;
@@ -1084,7 +1087,7 @@ export class QualityGateAgent {
     let text: string | undefined;
     try {
       if (fc.when && !fc.when(key, value)) return { decision: 'pass' };
-      text = fc.textOf ? fc.textOf(key, value) : typeof value === 'string' ? value : JSON.stringify(value);
+      text = fc.textOf ? fc.textOf(key, value) : typeof value === 'string' ? value : JSON.stringify(packValue(value).value);
     } catch (err) {
       notes.push(`Fact check skipped input: ${err instanceof Error ? err.message : String(err)} -- quarantined`);
       return { decision: 'quarantine' };

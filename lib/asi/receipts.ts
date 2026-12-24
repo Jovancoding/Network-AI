@@ -10,7 +10,8 @@
  * @module AsiReceipts
  */
 
-import { canonicalHash, canonicalHmac, hexEqual } from './canonical';
+import { valueContentHash, type ValueTypes } from '../plain-data';
+import { canonicalHmac, hexEqual } from './canonical';
 import type { ValidationReceipt } from './types';
 
 /** The parts of a pending change a receipt covers (structurally a `PendingChange`). */
@@ -18,6 +19,8 @@ export interface ReceiptSubject {
   change_id: string;
   key: string;
   value: unknown;
+  /** Which parts of `value` were a `Map`, `Set`, or `Date` */
+  value_types?: ValueTypes;
   previous_hash: string | null;
   source_agent: string;
 }
@@ -26,8 +29,8 @@ export interface ReceiptSubject {
 export type BlackboardValidator = (change: ReceiptSubject) => Promise<ValidationReceipt> | ValidationReceipt;
 
 /** Hash of the canonical proposed value. */
-export function valueHash(value: unknown): string {
-  return canonicalHash(value === undefined ? null : value);
+export function valueHash(value: unknown, types?: ValueTypes): string {
+  return valueContentHash(value === undefined ? null : value, types);
 }
 
 /**
@@ -46,7 +49,7 @@ export class ReceiptSigner {
     const body = {
       changeId: change.change_id,
       key: change.key,
-      valueHash: valueHash(change.value),
+      valueHash: valueHash(change.value, change.value_types),
       previousHash: change.previous_hash,
       validatorId,
       verdict,
@@ -65,7 +68,7 @@ export class ReceiptSigner {
     const { signature, ...body } = receipt;
     if (!hexEqual(signature, canonicalHmac(this.secret, body))) return 'receipt signature invalid';
     if (receipt.changeId !== change.change_id || receipt.key !== change.key) return 'receipt is for a different change';
-    if (!hexEqual(receipt.valueHash, valueHash(change.value))) return 'receipt is for a different value';
+    if (!hexEqual(receipt.valueHash, valueHash(change.value, change.value_types))) return 'receipt is for a different value';
     if (receipt.previousHash !== change.previous_hash) return 'receipt is for a different base version';
     if (receipt.verdict !== 'approved') return 'auditor rejected the change';
     if (Date.now() > receipt.expiresAt) return 'receipt expired';

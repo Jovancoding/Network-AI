@@ -25,7 +25,7 @@
  * @module AssuranceVetoChain
  */
 
-import { frozenPlainCopy } from '../plain-data';
+import { frozenPlainCopy, packedFields, packFrozen, packValue, type ValueTypes } from '../plain-data';
 import { randomInt } from 'crypto';
 import { canonicalHash } from '../asi/canonical';
 import { algOf, isPostQuantumAlg, parsePublicKeyPem, type PublicKeyLike, type SignatureAlg } from '../pq-crypto';
@@ -35,7 +35,10 @@ import { keyIdOf, signWith, toSigner, verifyCanonical, type Signer, type Signing
 export interface AssuranceChange {
   change_id: string;
   key: string;
+  /** Checks always get plain JSON: a `Map` as a list of pairs, a `Set` as a list, a `Date` as ISO text */
   value: unknown;
+  /** Which parts of `value` were a `Map`, `Set`, or `Date`; covered by the receipt */
+  value_types?: ValueTypes;
   source_agent: string;
   previous_hash: string | null;
   proposed_at?: string;
@@ -116,7 +119,18 @@ const MAX_RECEIPT_TTL_MS = 10 * 60 * 1000;
  * conflict check under the lock covers it.)
  */
 export function assuranceChangeHash(change: AssuranceChange): string {
-  return canonicalHash({ changeId: change.change_id, key: change.key, value: change.value ?? null, proposer: change.source_agent });
+  const { value, types } = change.value_types ? { value: change.value, types: change.value_types } : packValue(change.value ?? null);
+  // The types have a field of their own, where no value can put them.
+  return canonicalHash({ changeId: change.change_id, key: change.key, value, ...(types ? { valueTypes: types } : {}), proposer: change.source_agent });
+}
+
+/** One frozen copy of `change` with its value as plain JSON. Throws when it holds something checks could not see. */
+function packChange(change: AssuranceChange): AssuranceChange {
+  if (!change || typeof change !== 'object') return change;
+  const { value, value_types: given, ...rest } = change;
+  const packed = packFrozen(value, 'the change');
+  if (given !== undefined && packed.types) throw new TypeError('the change lists value types and holds a Map, Set, or Date');
+  return frozenPlainCopy({ ...rest, ...packedFields(given === undefined ? packed : { value: packed.value, types: given }) } as AssuranceChange, 'the change');
 }
 
 function withTimeout<T>(p: Promise<T>, ms: number, label: string): Promise<T> {
@@ -182,8 +196,7 @@ export class AssuranceGate {
     let changeHash = '';
     let problem: string | null = null;
     try {
-      change = frozenPlainCopy(changeInput, 'the change');
-      // Before the checks run: they receive the copy, and buffers in it cannot be frozen.
+      change = packChange(changeInput);
       if (change && typeof change === 'object') changeHash = assuranceChangeHash(change);
     } catch (err) {
       problem = err instanceof Error ? err.message : 'the change is not plain data';
@@ -263,7 +276,7 @@ export class AssuranceVerifier {
     let change: AssuranceChange;
     try {
       // The same copy rules as review(), so a receipt never matches content the checks could not see.
-      change = frozenPlainCopy(changeInput, 'the change');
+      change = packChange(changeInput);
     } catch (err) {
       return err instanceof Error ? err.message : 'the change is not plain data';
     }

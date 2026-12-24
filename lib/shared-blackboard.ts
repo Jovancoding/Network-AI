@@ -18,6 +18,7 @@ import {
 } from './errors';
 import { CONFIG } from './orchestrator-types';
 import { matchesSecret, secretDigest } from './server-guards';
+import { membersMerge, packValue, unpackValue, type PackedValue, type ValueTypes } from './plain-data';
 import type { BlackboardEntry } from './orchestrator-types';
 
 /**
@@ -125,7 +126,7 @@ export class SharedBlackboard {
    */
   private sanitizeKey(key: string): string {
     // Keys must be safe for markdown headings -- no #, newlines, or markdown syntax
-    return key.replace(/[#\n\r|`]/g, '_').slice(0, 256);
+    return key.replace(/[#\n\r\u2028\u2029|`]/g, '_').slice(0, 256);
   }
 
   /**
@@ -177,7 +178,14 @@ export class SharedBlackboard {
     const safeKey = this.sanitizeKey(key);
 
     // 4. Validate value size/structure
-    const validation = this.validateValue(value);
+    // On the plain form, so that the content of a Map or Set is checked and cleaned like everything else.
+    let packed: PackedValue;
+    try {
+      packed = packValue(value);
+    } catch {
+      throw new ValidationError('Value cannot be serialized (circular reference or invalid structure)');
+    }
+    const validation = this.validateValue(packed.types ? [packed.value, packed.types] : packed.value);
     if (!validation.valid) {
       throw new ValidationError(validation.reason!);
     }
@@ -185,15 +193,24 @@ export class SharedBlackboard {
     // 5. Sanitize value -- strip injection payloads from string content
     let sanitizedValue: unknown;
     try {
-      sanitizedValue = InputSanitizer.sanitizeObject(value);
+      sanitizedValue = InputSanitizer.sanitizeObject(packed.value);
     } catch {
-      sanitizedValue = value; // Fall back to raw if sanitization can't handle it
+      // A Map counts as two levels. Its content must not get past the cleaning.
+      if (packed.types) throw new ValidationError('A value with a Map, Set, or Date is nested too deeply');
+      sanitizedValue = packed.value; // Fall back to raw if sanitization can't handle it
     }
 
     // 5b. PII redaction -- strip emails, SSNs, credit cards, phones, IPs
     if (this.piiRedactor) {
       const { redacted } = this.piiRedactor.redactObject(sanitizedValue);
       sanitizedValue = redacted;
+    }
+
+    if (packed.types) {
+      if (keysMerge(packed.value)) throw new ValidationError('Two keys of the value are the same after cleaning');
+      const types: ValueTypes = packed.types.map(([path, type]) => [path.map((step) => (typeof step === 'string' ? InputSanitizer.sanitizeString(step, 100) : step)), type]);
+      if (membersMerge(sanitizedValue, types, false)) throw new ValidationError('Two keys of a Map are the same after cleaning');
+      sanitizedValue = unpackValue(sanitizedValue, types);
     }
 
     // 6. Write through backend (atomic when using FileBackend; in-memory for MemoryBackend)
@@ -263,4 +280,14 @@ export class SharedBlackboard {
       this.backend.delete(key);
     }
   }
+}
+
+/** Whether cleaning makes two keys of one object the same, so that a type could end up on the wrong part. */
+function keysMerge(v: unknown): boolean {
+  if (v === null || typeof v !== 'object') return false;
+  if (!Array.isArray(v)) {
+    const keys = Object.keys(v);
+    if (new Set(keys.map((k) => InputSanitizer.sanitizeString(k, 100))).size !== keys.length) return true;
+  }
+  return Object.values(v).some(keysMerge);
 }

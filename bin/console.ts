@@ -27,6 +27,7 @@ import { FederatedBudget } from '../lib/federated-budget';
 import { JourneyFSM } from '../lib/fsm-journey';
 import { AdapterRegistry } from '../adapters/adapter-registry';
 import { createSwarmOrchestrator } from '../index';
+import { packValue } from '../lib/plain-data';
 
 // ── Parse args ────────────────────────────────────────────────────────────────
 
@@ -375,7 +376,7 @@ async function main(): Promise<void> {
       const entry = blackboard.read(key);
       if (!entry) { ui.log(`Key "${key}" not found`, 'warn'); return; }
       ui.log(`── ${key} ──`);
-      ui.log(`  Value: ${JSON.stringify(entry.value)}`);
+      ui.log(`  Value: ${JSON.stringify(packValue(entry.value).value)}`);
       ui.log(`  Source: ${entry.source_agent} | Updated: ${entry.timestamp}`);
     } else if (sub === 'write') {
       const key = parts[1];
@@ -664,7 +665,7 @@ async function executePipeCommand(
       if (sub === 'read') {
         const entry = blackboard.read(parts[1]);
         if (!entry) throw new Error(`Key "${parts[1]}" not found`);
-        return entry;
+        return packValue(entry).value;
       }
       if (sub === 'write') {
         let parsed: unknown;
@@ -690,10 +691,10 @@ async function executePipeCommand(
         return blackboard.commit(parts[1]);
       }
       if (sub === 'pending') {
-        return { pending: blackboard.listPendingChanges() };
+        return { pending: packValue(blackboard.listPendingChanges()).value };
       }
       if (sub === 'snapshot') {
-        return blackboard.getSnapshot();
+        return packValue(blackboard.getSnapshot()).value;
       }
       throw new Error(`Unknown bb subcommand: ${sub}`);
     }

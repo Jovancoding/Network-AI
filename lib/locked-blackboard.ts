@@ -35,7 +35,7 @@ import { join, dirname, resolve } from 'path';
 import { randomUUID, createHash } from 'crypto';
 import { Logger } from './logger';
 import { LockAcquisitionError } from './errors';
-import { frozenPlainCopy } from './plain-data';
+import { frozenPlainCopy, packedFields, packFrozen, packValue, unpackEntry, validTypes, type PackedValue, type ValueTypes } from './plain-data';
 import type { SecureAuditLogger } from '../security';
 import { asiViolation, getAsiConfig, isAsiActive, isAsiEnforcing, trustRank } from './asi/config';
 import type { BlackboardValidator, ReceiptSigner } from './asi/receipts';
@@ -180,11 +180,6 @@ export interface AgentAuthenticator {
   authenticate(credential: unknown): string | null;
 }
 
-/** Deep copy, then deep freeze: the value can no longer be changed through any reference. */
-function sealValue<T>(value: T): T {
-  return frozenPlainCopy(value, 'LockedBlackboard: with assurance on, a value');
-}
-
 /** Verifies assurance receipts at commit (structurally `AssuranceVerifier`). */
 export interface AssuranceCommitCheck {
   check(receipt: unknown, change: PendingChange, validatedBy?: string): string | null;
@@ -216,6 +211,8 @@ export interface LockedBlackboardAsiOptions {
 export interface BlackboardEntry {
   key: string;
   value: unknown;
+  /** Internal: how `Map`, `Set`, and `Date` parts of `value` are stored. Not present on what `read()` returns. */
+  value_types?: ValueTypes;
   source_agent: string;
   timestamp: string;
   ttl: number | null;
@@ -226,6 +223,8 @@ export interface PendingChange {
   change_id: string;
   key: string;
   value: unknown;
+  /** Set when `value` held a `Map`, `Set`, or `Date`: `value` is then plain JSON, and this lists which parts were what */
+  value_types?: ValueTypes;
   source_agent: string;
   proposed_at: string;
   ttl: number | null;
@@ -728,16 +727,19 @@ Content Hash: ${this.computeHash('')}
 
   private loadFromDisk(): void {
     try {
-      const content = readFileSync(this.blackboardPath, 'utf-8');
+      const content = readFileSync(this.blackboardPath, 'utf-8').replace(/\r\n/g, '\n');
       const cacheSection = content.match(/## Knowledge Cache\n([\s\S]*?)(?=\n## |$)/);
       
       if (cacheSection) {
-        const entries = Array.from(cacheSection[1].matchAll(/### (\S+)\n```json\n([\s\S]*?)\n```/g));
+        // The Python scripts up to 8.1 wrote entries without the fence.
+        const entries = Array.from(cacheSection[1].matchAll(/^### (.+)\n(?:```json\n([\s\S]*?)\n```|(\{(?:(?!\n### )[\s\S])*?\n\})(?=\n|$))/gm));
         for (const entry of entries) {
           const key = entry[1];
           try {
-            const data = JSON.parse(entry[2]);
-            this.cache.set(key, data);
+            const data = JSON.parse(entry[2] ?? entry[3]) as BlackboardEntry;
+            // An entry under another name than its own is not one this class wrote.
+            if (data === null || typeof data !== 'object' || (data.key !== undefined && data.key !== key)) continue;
+            this.cache.set(key, this.loaded(data));
           } catch {
             // Skip malformed entries
           }
@@ -746,6 +748,16 @@ Content Hash: ${this.computeHash('')}
     } catch (error) {
       log.error('Failed to load from disk', { error: error instanceof Error ? error.message : String(error) });
     }
+  }
+
+  /** With assurance on, entries from disk are as unchangeable as committed ones. */
+  private loaded(entry: BlackboardEntry): BlackboardEntry {
+    return this.assurance ? frozenPlainCopy(entry, 'the entry') : entry;
+  }
+
+  /** A line break in a key would start a new line, and so another entry, in the file. */
+  private assertKey(key: string): void {
+    if (typeof key === 'string' && /[\r\n\u2028\u2029]/.test(key)) throw new TypeError('LockedBlackboard: a key must not contain a line break');
   }
 
   private loadPendingChanges(): void {
@@ -762,6 +774,11 @@ Content Hash: ${this.computeHash('')}
           const content = readFileSync(join(this.pendingDir, file), 'utf-8');
           const change: PendingChange = JSON.parse(content);
           if (change.status === 'pending' || change.status === 'validated') {
+            // The status has to stay changeable; the content that is reviewed does not.
+            if (this.assurance) {
+              change.value = frozenPlainCopy(change.value, 'the change');
+              if (change.value_types) change.value_types = frozenPlainCopy(change.value_types, 'the change');
+            }
             // Reconcile against WAL-replayed cache: if the key was already
             // committed (by WAL replay or a prior run), the current cache hash
             // will differ from previous_hash.  Such a change will always fail
@@ -982,13 +999,16 @@ ${cacheContent}
       this.audit('BLACKBOARD_WRITE', 'unknown', 'propose', 'denied', { key, reason: 'unauthenticated' });
       throw new Error('LockedBlackboard.proposeAs: credential is not valid');
     }
-    return this.proposeInternal(key, this.assurance ? sealValue(value) : value, agentId, ttl, priority);
+    return this.proposeInternal(key, value, agentId, ttl, priority);
   }
 
   private proposeInternal(key: string, value: unknown, sourceAgent: string, ttl?: number, priority?: AgentPriority): string {
+    this.assertKey(key);
+    // With assurance on, a private deep-frozen copy: it can no longer be changed through any reference.
+    const packed = this.assurance ? packFrozen(value, 'LockedBlackboard: with assurance on, a value') : packValue(value);
     this.lease?.assertActive({ tool: 'blackboard_write' });
     this.assertGoverned(key, sourceAgent);
-    this.assertNotGuarded(key, value, sourceAgent);
+    this.assertNotGuarded(key, packed, sourceAgent);
     const changeId = `chg_${randomUUID().substring(0, 8)}`;
 
     // Validate priority
@@ -1003,7 +1023,7 @@ ${cacheContent}
     const change: PendingChange = {
       change_id: changeId,
       key,
-      value,
+      ...packedFields(packed),
       source_agent: sourceAgent,
       proposed_at: new Date().toISOString(),
       ttl: ttl ?? null,
@@ -1027,8 +1047,9 @@ ${cacheContent}
     return Math.max(0, Math.min(3, priority)) as AgentPriority;
   }
 
-  private assertNotGuarded(key: string, value: unknown, sourceAgent: string): void {
-    const reason = this.guarded?.check({ kind: 'key', name: key }, value) ?? null;
+  private assertNotGuarded(key: string, packed: PackedValue, sourceAgent: string): void {
+    // Unpacked again, so the content that is approved is the content that is stored.
+    const reason = this.guarded?.check({ kind: 'key', name: key }, unpackEntry({ value: packed.value, value_types: packed.types }).value) ?? null;
     if (!reason) return;
     this.audit('BLACKBOARD_WRITE', sourceAgent, 'guarded', 'denied', { key, reason });
     throw new GuardedPathError(reason, { kind: 'key', name: key });
@@ -1299,6 +1320,7 @@ ${cacheContent}
       const entry: BlackboardEntry = {
         key: change.key,
         value: change.value,
+        ...(change.value_types ? { value_types: change.value_types } : {}),
         source_agent: change.source_agent,
         timestamp: new Date().toISOString(),
         ttl: change.ttl,
@@ -1334,7 +1356,7 @@ ${cacheContent}
         success: true,
         change_id: changeId,
         message: `Successfully committed ${change.key} (v${newVersion})`,
-        entry
+        entry: unpackEntry(entry)
       };
     } finally {
       this.lock.release();
@@ -1366,9 +1388,11 @@ ${cacheContent}
    * Find all pending/validated changes targeting the same key, excluding the given changeId.
    */
   findConflictingPendingChanges(key: string, excludeChangeId: string): PendingChange[] {
-    return Array.from(this.pendingChanges.values()).filter(
+    const list = Array.from(this.pendingChanges.values()).filter(
       c => c.key === key && c.change_id !== excludeChangeId && (c.status === 'pending' || c.status === 'validated')
-    );
+    ).map(unpackEntry);
+    // With assurance on, nobody gets the pending change itself.
+    return this.assurance ? list.map((c) => Object.freeze({ ...c, validation: c.validation ? { ...c.validation } : undefined })) : list;
   }
 
   /**
@@ -1481,7 +1505,7 @@ ${cacheContent}
       return null;
     }
 
-    return entry;
+    return unpackEntry(entry);
   }
 
   /**
@@ -1492,7 +1516,9 @@ ${cacheContent}
     this.enforceFlowControl();
     this.lease?.assertActive({ tool: 'blackboard_write' });
     this.assertGoverned(key, sourceAgent);
-    this.assertNotGuarded(key, value, sourceAgent);
+    this.assertKey(key);
+    const packed = packValue(value);
+    this.assertNotGuarded(key, packed, sourceAgent);
     const holderId = `write-${randomUUID().substring(0, 8)}`;
     const lockStart = Date.now();
     
@@ -1509,7 +1535,7 @@ ${cacheContent}
 
       const entry: BlackboardEntry = {
         key,
-        value,
+        ...packedFields(packed),
         source_agent: sourceAgent,
         timestamp: new Date().toISOString(),
         ttl: ttl ?? null,
@@ -1529,7 +1555,7 @@ ${cacheContent}
         hadPreviousValue: !!currentEntry,
       });
       
-      return entry;
+      return unpackEntry(entry);
     } finally {
       this.lock.release();
     }
@@ -1542,7 +1568,7 @@ ${cacheContent}
     if (this.assurance) throw new AssuranceRequiredError('delete()');
     this.enforceFlowControl();
     this.lease?.assertActive({ tool: 'blackboard_write' });
-    this.assertNotGuarded(key, null, 'system');
+    this.assertNotGuarded(key, { value: null }, 'system');
     const holderId = `delete-${randomUUID().substring(0, 8)}`;
     const lockStart = Date.now();
     
@@ -1621,13 +1647,13 @@ ${cacheContent}
   private _entryToMetadata(entry: BlackboardEntry): BlackboardEntryMetadata {
     let sizeBytes = 0;
     try {
-      sizeBytes = Buffer.byteLength(JSON.stringify(entry.value), 'utf8');
+      sizeBytes = Buffer.byteLength(JSON.stringify(entry.value), 'utf8') + (entry.value_types ? Buffer.byteLength(JSON.stringify(entry.value_types), 'utf8') : 0);
     } catch {
       sizeBytes = 0;
     }
     return {
       key: entry.key,
-      type: Array.isArray(entry.value) ? 'array' : typeof entry.value,
+      type: validTypes(entry.value_types).some(([path]) => path.length === 0) ? 'object' : Array.isArray(entry.value) ? 'array' : typeof entry.value,
       sizeBytes,
       version: entry.version,
       timestamp: entry.timestamp,
@@ -1642,7 +1668,7 @@ ${cacheContent}
     const snapshot: Record<string, BlackboardEntry> = {};
     for (const [key, entry] of Array.from(this.cache.entries())) {
       if (!this.isExpired(entry)) {
-        snapshot[key] = entry;
+        snapshot[key] = unpackEntry(entry);
       }
     }
     return this.assurance ? Object.freeze(snapshot) : snapshot;
@@ -1652,7 +1678,7 @@ ${cacheContent}
    * List all pending changes.
    */
   listPendingChanges(): PendingChange[] {
-    const list = Array.from(this.pendingChanges.values());
+    const list = Array.from(this.pendingChanges.values(), unpackEntry);
     return this.assurance ? list.map((c) => Object.freeze({ ...c, validation: c.validation ? { ...c.validation } : undefined })) : list;
   }
 
@@ -1822,7 +1848,7 @@ ${cacheContent}
       for (const [opId, record] of pending.entries()) {
         if (checkpointed.has(opId)) continue;
         if (record.op === 'write' && record.entry && record.key) {
-          this.cache.set(record.key, record.entry);
+          this.cache.set(record.key, this.loaded(record.entry));
           replayed++;
         } else if (record.op === 'delete' && record.key) {
           this.cache.delete(record.key);

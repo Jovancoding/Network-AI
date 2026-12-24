@@ -40,6 +40,7 @@
  */
 
 import type { BlackboardBackend, BlackboardEntry } from './blackboard-backend';
+import { packedFields, packValue, unpackEntry } from './plain-data';
 
 // ============================================================================
 // MINIMAL REDIS CLIENT INTERFACE
@@ -137,7 +138,7 @@ export class RedisBackend implements BlackboardBackend {
       this.client.del(this.keyPrefix + key).catch(() => {});
       return null;
     }
-    return entry;
+    return unpackEntry(entry);
   }
 
   /**
@@ -150,7 +151,7 @@ export class RedisBackend implements BlackboardBackend {
 
     const entry: BlackboardEntry = {
       key,
-      value,
+      ...packedFields(packValue(value)),
       source_agent: sourceAgent,
       timestamp: new Date().toISOString(),
       ttl: ttl ?? null,
@@ -159,7 +160,7 @@ export class RedisBackend implements BlackboardBackend {
 
     this.cache.set(key, entry);
     this._pushToRedis(key, entry, ttl);
-    return entry;
+    return unpackEntry(entry);
   }
 
   /**
@@ -189,7 +190,7 @@ export class RedisBackend implements BlackboardBackend {
     const result: Record<string, BlackboardEntry> = {};
     for (const [key, entry] of this.cache.entries()) {
       if (!this._isExpired(entry)) {
-        result[key] = entry;
+        result[key] = unpackEntry(entry);
       }
     }
     return result;

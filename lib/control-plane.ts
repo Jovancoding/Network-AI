@@ -26,6 +26,7 @@ import type { Socket } from 'net';
 import type { WorkTree, WorkTreeSnapshot } from './work-tree';
 import type { LockedBlackboard, BlackboardEntry, PendingChange } from './locked-blackboard';
 import { isAllowedHostHeader, isAllowedOriginHeader, type HostGuardConfig } from './http-guards';
+import { packValue } from './plain-data';
 import { createHardenedServer, DashboardAuth, parseRequestTarget, WsFrameReader, WsMessageRate, WsProtocolError, encodeWsClose, encodeWsFrame, websocketAcceptKey } from './server-guards';
 
 // ============================================================================
@@ -522,8 +523,8 @@ export class ControlPlane extends EventEmitter {
     if (ws.config.blackboard) {
       const bb = ws.config.blackboard;
       data.blackboard = {
-        entries: bb.getSnapshot(),
-        pending: bb.listPendingChanges(),
+        entries: packValue(bb.getSnapshot()).value,
+        pending: packValue(bb.listPendingChanges()).value,
         lock: bb.getLockStatus(),
         paused: bb.isPaused(),
       };

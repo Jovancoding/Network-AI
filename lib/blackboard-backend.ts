@@ -18,6 +18,7 @@
 
 import { LockedBlackboard } from './locked-blackboard';
 import type { BlackboardEntry } from './locked-blackboard';
+import { packedFields, packValue, unpackEntry } from './plain-data';
 
 export type { BlackboardEntry };
 
@@ -155,7 +156,7 @@ export class MemoryBackend implements BlackboardBackend {
   read(key: string): BlackboardEntry | null {
     const entry = this.store.get(key);
     if (!entry || this.isExpired(entry)) return null;
-    return entry;
+    return unpackEntry(entry);
   }
 
   write(key: string, value: unknown, sourceAgent: string, ttl?: number): BlackboardEntry {
@@ -163,14 +164,14 @@ export class MemoryBackend implements BlackboardBackend {
     const version = existing ? existing.version + 1 : 1;
     const entry: BlackboardEntry = {
       key,
-      value,
+      ...packedFields(packValue(value)),
       source_agent: sourceAgent,
       timestamp: new Date().toISOString(),
       ttl: ttl ?? null,
       version,
     };
     this.store.set(key, entry);
-    return entry;
+    return unpackEntry(entry);
   }
 
   delete(key: string): boolean {
@@ -187,7 +188,7 @@ export class MemoryBackend implements BlackboardBackend {
     const result: Record<string, BlackboardEntry> = {};
     for (const [key, entry] of this.store.entries()) {
       if (!this.isExpired(entry)) {
-        result[key] = entry;
+        result[key] = unpackEntry(entry);
       }
     }
     return result;

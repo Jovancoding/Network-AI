@@ -19,6 +19,7 @@ import * as fs from 'fs';
 import * as os from 'os';
 import * as path from 'path';
 import { spawnSync } from 'child_process';
+import { LockedBlackboard } from './lib/locked-blackboard';
 
 let passed = 0;
 let failed = 0;
@@ -83,6 +84,28 @@ function canSymlinkFiles(dir: string): boolean {
   } finally {
     fs.rmSync(l, { force: true });
     fs.rmSync(t, { force: true });
+  }
+}
+
+function testSharedFile(python: string): void {
+  section('blackboard.py and the Node.js engine share one file');
+  const p = makeProject();
+  try {
+    const file = path.join(p.data, 'swarm-blackboard.md');
+    new LockedBlackboard(p.data).write('ts', { m: new Map([['a', 1]]), text: 'a ``` fence and\nžluťoučký' }, 'node');
+    const r = runPy(python, p.root, ['res["seen"] = bb.read("ts")["value"]', 'bb.write("py", {"v": [1, "x"]}, "python")', 'res["keys"] = sorted(bb.cache.keys())'].join('\n'));
+    assert(JSON.stringify(r.out['seen']) === JSON.stringify({ m: [['a', 1]], text: 'a ``` fence and\nžluťoučký' }) && JSON.stringify(r.out['keys']) === '["py","ts"]', 'the script reads an entry of the engine', r.raw.slice(0, 400));
+    const board = new LockedBlackboard(p.data);
+    const back = board.read('ts')?.value as { m?: unknown } | undefined;
+    assert(back?.m instanceof Map && JSON.stringify(board.read('py')?.value) === '{"v":[1,"x"]}', 'after a write of the script, the engine still has its entry, with its types, and sees the new one', fs.readFileSync(file, 'utf8').slice(0, 600));
+    const strange = runPy(python, p.root, ['bb.write("a b", 1)', 'res["spaces"] = m.SharedBlackboard().read("a b")["value"]', 'refused = 0', 'for k, v in [("x", float("nan")), ("x\\n### y", 1)]:', '    try:', '        bb.write(k, v)', '    except ValueError:', '        refused += 1', 'res["refused"] = refused'].join('\n'));
+    assert(strange.out['spaces'] === 1 && strange.out['refused'] === 2 && new LockedBlackboard(p.data).read('a b')?.value === 1, 'keys with spaces work on both sides, and what would damage the file is refused', strange.raw.slice(0, 400));
+    assert(board.write('py', 2, 'node').version === 1 && board.write('py', 3, 'node').version === 2, 'an entry without a version can be updated');
+    fs.writeFileSync(file, `# Swarm Blackboard\n\n## Knowledge Cache\n### old\n${JSON.stringify({ key: 'old', value: { a: 1 }, source_agent: 'x', timestamp: new Date().toISOString(), ttl: null }, null, 2)}\n\n### old2\n${JSON.stringify({ key: 'old2', value: 2, source_agent: 'x', timestamp: new Date().toISOString(), ttl: null }, null, 2)}\n\n## Coordination Signals\n`);
+    const earlier = new LockedBlackboard(p.data);
+    assert(JSON.stringify(earlier.read('old')?.value) === '{"a":1}' && earlier.read('old2')?.value === 2, 'the engine reads files that earlier scripts wrote');
+  } finally {
+    fs.rmSync(p.root, { recursive: true, force: true });
   }
 }
 
@@ -360,6 +383,7 @@ function main(): void {
   if (!python) {
     pass('skipped: no Python 3 interpreter found');
   } else {
+    testSharedFile(python);
     testPendingPaths(python);
     testRedirectedDataDirectory(python);
     testConfinedReadsDeletesAndLinks(python);

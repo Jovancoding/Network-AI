@@ -16,6 +16,7 @@ import { readFileSync, writeFileSync, existsSync, mkdirSync, appendFileSync } fr
 import { join, dirname } from 'path';
 import { randomUUID, createHmac, createCipheriv, createDecipheriv, randomBytes, CipherGCM, DecipherGCM } from 'crypto';
 import { Logger } from './logger';
+import { packedFields, packValue, unpackEntry, type ValueTypes } from './plain-data';
 
 // ============================================================================
 // TYPE DEFINITIONS
@@ -58,6 +59,8 @@ export interface PermissionGrant {
 export interface BlackboardEntry {
   key: string;
   value: unknown;
+  /** Internal: how `Map`, `Set`, and `Date` parts of `value` are stored */
+  value_types?: ValueTypes;
   source_agent: string;
   timestamp: string;
   ttl: number | null;
@@ -164,7 +167,7 @@ Last Updated: ${new Date().toISOString()}
         for (const entry of entries) {
           const key = entry[1];
           try {
-            const metadata = JSON.parse(entry[2].trim());
+            const metadata = JSON.parse(entry[2].trim().replace(/^```json\n([\s\S]*)\n```$/, '$1'));
             this.cache.set(key, metadata);
           } catch {
             // Skip malformed entries
@@ -221,13 +224,13 @@ Last Updated: ${new Date().toISOString()}
       return null;
     }
 
-    return entry;
+    return unpackEntry(entry);
   }
 
   write(key: string, value: unknown, sourceAgent: string, ttl?: number): BlackboardEntry {
     const entry: BlackboardEntry = {
       key,
-      value,
+      ...packedFields(packValue(value)),
       source_agent: sourceAgent,
       timestamp: new Date().toISOString(),
       ttl: ttl ?? null,
@@ -235,7 +238,7 @@ Last Updated: ${new Date().toISOString()}
 
     this.cache.set(key, entry);
     this.persistToDisk();
-    return entry;
+    return unpackEntry(entry);
   }
 
   delete(key: string): boolean {

@@ -39,6 +39,7 @@
  */
 
 import type { BlackboardBackend, BlackboardEntry } from './blackboard-backend';
+import { packedFields, packValue, unpackEntry } from './plain-data';
 
 // ============================================================================
 // TYPES
@@ -163,7 +164,7 @@ export class ConsistentBackend implements BlackboardBackend {
           this._session.delete(key);
           return null;
         }
-        return cached;
+        return unpackEntry(cached);
       }
     }
     return this._backend.read(key);
@@ -181,7 +182,7 @@ export class ConsistentBackend implements BlackboardBackend {
   write(key: string, value: unknown, sourceAgent: string, ttl?: number): BlackboardEntry {
     const entry = this._backend.write(key, value, sourceAgent, ttl);
     if (this._level === 'session') {
-      this._session.set(key, entry);
+      this._session.set(key, { ...entry, ...packedFields(packValue(entry.value)) });
     }
     return entry;
   }
@@ -245,7 +246,7 @@ export class ConsistentBackend implements BlackboardBackend {
         // Session delete
         delete result[key];
       } else if (!this._isExpired(entry)) {
-        result[key] = entry;
+        result[key] = unpackEntry(entry);
       }
     }
 
