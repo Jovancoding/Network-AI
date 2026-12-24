@@ -108,7 +108,9 @@ async function testExtraction(): Promise<void> {
   assert(checkValues(dates, { d: '2028-02-29', l: [1, 2] }).ok && !checkValues(dates, { d: '2027-02-29', l: [] }).ok && !checkValues(dates, { d: '2028-02-29', l: [1, 2, 3] }).ok, 'dates must exist, and lists are bounded');
   for (const [label, pattern] of [['unanchored', /ORD/], ['open at the end', /^ORD-\d+/], ['multi-line', /^a$/m], ['global', /^a$/g]] as const) assert(errorOf(() => defineSchema('s', { x: { type: 'id', pattern } })) !== '', `a pattern that is ${label} is refused when it is defined`);
 
-  for (const [pattern, bad] of [[/^ORD\\|x$/, 'anything;rm/x'], [/^ORD-\d+\$/, 'ORD-1$;--force'], [/^a|b$/, 'axx'], [/^a|b$/, 'xxb']] as const) assert(!checkValues(defineSchema('s', { x: { type: 'id', pattern } }), { x: bad }).ok, `${String(pattern)} still has to match the whole value`);
+  // Wrong on purpose: patterns whose anchors do not cover every alternative.
+  const either = (...parts: string[]) => new RegExp(parts.join('|'));
+  for (const [pattern, bad] of [[either('^ORD\\\\', 'x$'), 'anything;rm/x'], [/^ORD-\d+\$/, 'ORD-1$;--force'], [either('^a', 'b$'), 'axx'], [either('^a', 'b$'), 'xxb']] as const) assert(!checkValues(defineSchema('s', { x: { type: 'id', pattern } }), { x: bad }).ok, `${String(pattern)} still has to match the whole value`);
 
   const extract = async (answer: unknown) => new QuarantinedExtractor({ schema: ORDER, model: async () => answer }).extract('doc');
   assert((await extract({ have_enough_information: true, values: good })).ok && (await extract(JSON.stringify({ have_enough_information: true, values: good }))).ok, 'an object or its JSON text is accepted');

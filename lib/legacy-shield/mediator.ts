@@ -574,7 +574,7 @@ function secretForms(secret: string): Set<string> {
     forms.add(hex).add(hex.toUpperCase());
     for (let pad = 0; pad < 3; pad++) {
       // The characters that do not depend on the neighbouring bytes.
-      const b64 = Buffer.concat([Buffer.alloc(pad), raw]).toString('base64').replace(/=+$/, '');
+      const b64 = Buffer.concat([Buffer.alloc(pad), raw]).toString('base64');
       const core = b64.slice(Math.ceil((pad * 8) / 6), Math.floor(((pad + raw.length) * 8) / 6));
       forms.add(core).add(core.replace(/\+/g, '-').replace(/\//g, '_'));
     }
