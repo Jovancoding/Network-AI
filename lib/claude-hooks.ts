@@ -31,7 +31,7 @@
  *     "PreToolUse": [{
  *       "matcher": "^(Bash|PowerShell|Monitor|Write|Edit|MultiEdit|NotebookEdit|WebFetch|WebSearch|mcp__.*)$",
  *       "hooks": [{ "type": "command",
- *                   "command": "npx -y -p network-ai@8.4.0 network-ai hook pre-tool-use --mode enforce" }]
+ *                   "command": "npx -y -p network-ai@8.4.1 network-ai hook pre-tool-use --mode enforce" }]
  *     }]
  *   }
  * }
