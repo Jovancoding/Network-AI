@@ -8,9 +8,9 @@
  * @module PerpetualProfile
  */
 
-import { parseStrictMode } from '../asi/config';
+import { strictModeOf } from '../asi/config';
 import type { ConsensusPolicy } from '../asi/types';
-import type { PublicKeyLike } from '../pq-crypto';
+import { legacySwitchSet, type PublicKeyLike } from '../pq-crypto';
 import { verifySignedPolicy } from './signing';
 import type { SignedPolicy } from './types';
 
@@ -54,11 +54,11 @@ export function checkLegacyShieldProfile(input: ProfileInput): ProfileCheck[] {
   const add = (id: ProfileCheckId, ok: boolean, detail: string) => checks.push({ id, ok, severity: 'fail', detail });
   const env = input.env ?? process.env;
 
-  const mode = parseStrictMode(env['ASI_STRICT_MODE']);
+  const mode = strictModeOf(env);
   add('profile-strict-mode', mode === 'enforce', mode === 'enforce' ? 'ASI_STRICT_MODE=enforce (includes forward secrecy between agents)' : `ASI_STRICT_MODE is ${mode}; set it to enforce`);
 
-  const legacy = (env['NETWORK_AI_PQ_LEGACY'] ?? '').trim();
-  add('profile-legacy-keys', legacy === '', legacy === '' ? 'NETWORK_AI_PQ_LEGACY is unset' : 'NETWORK_AI_PQ_LEGACY is set; unset it and use hybrid keys');
+  const legacy = legacySwitchSet(env);
+  add('profile-legacy-keys', !legacy, !legacy ? 'NETWORK_AI_PQ_LEGACY is unset' : 'NETWORK_AI_PQ_LEGACY is set; unset it and use hybrid keys');
 
   const weak = [env['NETWORK_AI_FSYNC'] === '0' ? 'NETWORK_AI_FSYNC=0' : '', env['NETWORK_AI_MINIMAL'] === '1' ? 'NETWORK_AI_MINIMAL=1' : ''].filter(Boolean);
   add('profile-durability', weak.length === 0, weak.length === 0 ? 'commits are flushed to disk' : `${weak.join(', ')} turns off durable commits; unset it`);
