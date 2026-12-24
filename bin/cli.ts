@@ -4,7 +4,7 @@
  * Imports core classes directly (Option B: no server required).
  *
  * Usage:
- *   npx -y network-ai@8.4.0 <command> [options]
+ *   npx -y network-ai@8.4.1 <command> [options]
  *   network-ai <command> [options]      (after npm install -g network-ai)
  */
 
@@ -971,11 +971,11 @@ const hookCmd = program.command('hook')
 
 hookCmd.command('pre-tool-use')
   .description('Handle a PreToolUse hook event: reads hook JSON from stdin, writes a permission decision to stdout')
-  .option('--mode <mode>', "'observe' (audit only) or 'enforce' (AuthGuardian-gated)", process.env['NETWORK_AI_HOOKS_MODE'] ?? 'observe')
+  .option('--mode <mode>', "'observe' (audit only) or 'enforce' (AuthGuardian-gated); neither skips Claude Code\'s own permission prompt", process.env['NETWORK_AI_HOOKS_MODE'] ?? 'observe')
   .option('--agent <id>', 'agent identity for permission requests', 'claude-code')
   .option('--trust <level>', 'trust level for the agent identity (0-1)', (v: string) => parseFloat(v), 0.7)
   .option('--deny <pattern...>', 'regex pattern(s) — matching tool calls are denied outright (invalid or backtracking-prone patterns block every call)')
-  .option('--allow <pattern...>', 'regex pattern(s) — matching tool calls are allowed without gating')
+  .option('--allow <pattern...>', 'regex pattern(s) — matching tool calls are allowed and skip Claude Code\'s permission prompt; anchor them (^...$)')
   .option('--blocked-decision <decision>', "decision when the guardian denies: 'ask' (escalate to human) or 'deny'", 'ask')
   .action(async (opts: { mode: string; agent: string; trust: number; deny?: string[]; allow?: string[]; blockedDecision: string }, cmd: Command) => {
     const g = cmd.optsWithGlobals<{ data: string; json: boolean }>();

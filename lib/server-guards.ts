@@ -393,6 +393,24 @@ function escapeHtml(s: string): string {
   return s.replace(/[&<>"']/g, (c) => `&#${c.charCodeAt(0)};`);
 }
 
+/** Whether `Origin` or `Referer` names another host or port than the request's own `Host`. */
+function cameFromElsewhere(req: IncomingMessage): boolean {
+  return [req.headers['origin'], req.headers['referer']].some((from) => {
+    if (typeof from !== 'string') return false;
+    try {
+      return new URL(from).host !== (req.headers['host'] ?? '').toLowerCase();
+    } catch {
+      return true;
+    }
+  });
+}
+
+/** A signed-in browser: when it expires, and how to close its live connections. */
+interface DashboardSession {
+  expires: number;
+  readonly connections: Set<() => void>;
+}
+
 /**
  * Sign-in for the browser dashboards (`ControlPlane`, `DashboardServer`,
  * `WorkTreeDashboard`).
@@ -403,12 +421,16 @@ function escapeHtml(s: string): string {
  * `Authorization: Bearer <secret>` or a session cookie obtained at
  * `/login` — with the secret in a form, or with a single-use link from
  * {@link createLoginToken} (the secret itself never goes in a URL).
+ *
+ * `/logout` ends the session on the server, so a copy of its cookie stops
+ * working, and closes the WebSockets opened with it. `/logout?all=1` (from a
+ * signed-in browser) and {@link endAllSessions} do this for every session.
  */
 export class DashboardAuth {
   /** Whether sign-in is required */
   readonly enabled: boolean;
   private readonly digest: Buffer | null;
-  private readonly sessions = new Map<string, number>();
+  private readonly sessions = new Map<string, DashboardSession>();
   private readonly loginTokens = new Map<string, number>();
   private readonly failedLogins: number[] = [];
   private readonly ttl: number;
@@ -463,16 +485,60 @@ export class DashboardAuth {
   isAuthorized(req: IncomingMessage): boolean {
     if (!this.enabled) return true;
     if (matchesSecret(bearerToken(req), this.digest)) return true;
-    const session = cookieValue(req, this.cookieName);
-    if (!session || session.length > 128) return false;
-    const key = secretDigest(session).toString('hex');
-    const expires = this.sessions.get(key);
-    if (expires === undefined) return false;
-    if (expires <= this.now()) {
-      this.sessions.delete(key);
-      return false;
+    return this.liveSessionKey(req) !== null;
+  }
+
+  /**
+   * Tie a long-lived connection (a WebSocket) to the session it was opened
+   * with: `close` runs once when that session ends by sign-out, expiry, or
+   * eviction. Returns a function to call when the connection closes by itself.
+   * Connections authorised only by the bearer secret have no session.
+   */
+  bindConnection(req: IncomingMessage, close: () => void): () => void {
+    const key = this.enabled ? this.liveSessionKey(req) : null;
+    const session = key === null ? undefined : this.sessions.get(key);
+    if (!session) {
+      // The session expired since the handshake was authorised.
+      if (this.enabled && !matchesSecret(bearerToken(req), this.digest)) setImmediate(close);
+      return () => { /* nothing to release */ };
     }
-    return true;
+    session.connections.add(close);
+    return () => { session.connections.delete(close); };
+  }
+
+  /** End every session, close their live connections, and void unused sign-in links. */
+  endAllSessions(): void {
+    this.loginTokens.clear();
+    for (const key of [...this.sessions.keys()]) this.endSession(key);
+  }
+
+  /** End sessions that have expired, closing their live connections. Servers call this periodically. */
+  endExpiredSessions(): void {
+    this.prune();
+  }
+
+  /** Key of the unexpired session named by the request's cookie, or `null`. */
+  private liveSessionKey(req: IncomingMessage): string | null {
+    const cookie = cookieValue(req, this.cookieName);
+    if (!cookie || cookie.length > 128) return null;
+    const key = secretDigest(cookie).toString('hex');
+    const session = this.sessions.get(key);
+    if (!session) return null;
+    if (session.expires <= this.now()) {
+      this.endSession(key);
+      return null;
+    }
+    return key;
+  }
+
+  private endSession(key: string): void {
+    const session = this.sessions.get(key);
+    if (!session) return;
+    this.sessions.delete(key);
+    for (const close of [...session.connections]) {
+      try { close(); } catch { /* already closed */ }
+    }
+    session.connections.clear();
   }
 
   /**
@@ -482,7 +548,26 @@ export class DashboardAuth {
   handleLogin(req: IncomingMessage, res: ServerResponse, path: string, query: URLSearchParams): boolean {
     if (!this.enabled || (path !== '/login' && path !== '/logout')) return false;
     if (path === '/logout') {
-      res.writeHead(303, { ...SECURITY_HEADERS, Location: '/login', 'Set-Cookie': `${this.cookieName}=; HttpOnly; SameSite=Strict; Path=/; Max-Age=0` }).end();
+      // SameSite=Strict keeps the cookie off cross-site requests, but not off those
+      // from another port of this host. Browsers name both in Sec-Fetch-Site, but
+      // send it only over HTTPS or to localhost; otherwise use Origin and Referer.
+      const site = req.headers['sec-fetch-site'];
+      if (site !== undefined ? site !== 'same-origin' && site !== 'none' : cameFromElsewhere(req)) {
+        res.writeHead(403, SECURITY_HEADERS).end();
+        return true;
+      }
+      if (!['GET', 'POST'].includes((req.method ?? 'GET').toUpperCase())) {
+        res.writeHead(405, { ...SECURITY_HEADERS, Allow: 'GET, POST' }).end();
+        return true;
+      }
+      // Who is asking is decided first and only from the cookie or the secret;
+      // the query then chooses how much an authorized caller ends.
+      if (this.isAuthorized(req)) {
+        const own = this.liveSessionKey(req);
+        if (query.get('all') === '1') this.endAllSessions();
+        else if (own !== null) this.endSession(own);
+      }
+      res.writeHead(303, { ...SECURITY_HEADERS, Location: '/login', 'Set-Cookie': `${this.cookieName}=; HttpOnly; SameSite=Strict; Path=/; Max-Age=0${this.opts.secureCookie ? '; Secure' : ''}` }).end();
       return true;
     }
     const method = (req.method ?? 'GET').toUpperCase();
@@ -547,9 +632,9 @@ export class DashboardAuth {
 
   private startSession(res: ServerResponse): void {
     this.prune();
-    if (this.sessions.size >= MAX_SESSIONS) this.sessions.delete(this.sessions.keys().next().value as string);
+    if (this.sessions.size >= MAX_SESSIONS) this.endSession(this.sessions.keys().next().value as string);
     const session = randomBytes(32).toString('base64url');
-    this.sessions.set(secretDigest(session).toString('hex'), this.now() + this.ttl);
+    this.sessions.set(secretDigest(session).toString('hex'), { expires: this.now() + this.ttl, connections: new Set() });
     const cookie = `${this.cookieName}=${session}; HttpOnly; SameSite=Strict; Path=/; Max-Age=${Math.floor(this.ttl / 1000)}${this.opts.secureCookie ? '; Secure' : ''}`;
     res.writeHead(303, { ...SECURITY_HEADERS, Location: '/', 'Set-Cookie': cookie }).end();
   }
@@ -579,7 +664,7 @@ export class DashboardAuth {
 
   private prune(): void {
     const t = this.now();
-    for (const [k, exp] of this.sessions) if (exp <= t) this.sessions.delete(k);
+    for (const [k, s] of [...this.sessions]) if (s.expires <= t) this.endSession(k);
     for (const [k, exp] of this.loginTokens) if (exp <= t) this.loginTokens.delete(k);
   }
 }

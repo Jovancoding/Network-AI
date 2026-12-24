@@ -39,7 +39,7 @@ import { SandboxPolicy } from './lib/agent-runtime';
 import { randomBytes } from 'crypto';
 import * as net from 'net';
 import type { AddressInfo } from 'net';
-import { WsFrameReader, WsProtocolError } from './lib/server-guards';
+import { DashboardAuth, WsFrameReader, WsProtocolError } from './lib/server-guards';
 import { InputSanitizer, SecurityError } from './security';
 import { FileJobStore, JobQueue } from './lib/job-queue';
 import type { JobRecord } from './lib/job-queue';
@@ -89,7 +89,7 @@ async function testGhsa743hExactPoc() {
   assert(out.hookSpecificOutput.permissionDecision === 'deny',
     'PoC command (516 bytes, danger past byte 500) is now denied, not allowed',
     out.hookSpecificOutput.permissionDecision);
-  assert(/Blocked by Network-AI deny pattern/.test(out.hookSpecificOutput.permissionDecisionReason),
+  assert(/Blocked by Network-AI deny pattern/.test(out.hookSpecificOutput.permissionDecisionReason ?? ''),
     'Denial reason cites the deny pattern (matched on full command, not truncated preview)');
 }
 
@@ -125,7 +125,7 @@ async function testGhsa743hOversizedTargetFailsClosed() {
   const huge = 'x'.repeat(2000);
   const out = await bridge.handlePreToolUse(preToolUse('Bash', { command: huge }));
   assert(out.hookSpecificOutput.permissionDecision === 'deny', 'target exceeding maxTargetLength is denied, not matched');
-  assert(/maxTargetLength/.test(out.hookSpecificOutput.permissionDecisionReason), 'reason cites maxTargetLength');
+  assert(/maxTargetLength/.test(out.hookSpecificOutput.permissionDecisionReason ?? ''), 'reason cites maxTargetLength');
 
   // enforce mode: oversized target uses blockedDecision instead of a hard deny
   const enforceBridge = new ClaudeHookBridge({ mode: 'enforce', maxTargetLength: 1000, blockedDecision: 'ask' });
@@ -135,7 +135,7 @@ async function testGhsa743hOversizedTargetFailsClosed() {
 
   // Under the cap — normal matching resumes (no false-positive deny).
   const underCap = await bridge.handlePreToolUse(preToolUse('Bash', { command: 'echo hello' }));
-  assert(underCap.hookSpecificOutput.permissionDecision === 'allow', 'commands under maxTargetLength are evaluated normally');
+  assert(underCap.hookSpecificOutput.permissionDecision === undefined, 'commands under maxTargetLength are evaluated normally');
 }
 
 async function testGhsa743hAuditStillTruncatesForDisplay() {
@@ -300,7 +300,7 @@ function testHookCliFailsClosedOnBadPattern() {
     assert(/nested quantifier/.test(bad.stderr), 'stderr explains the rejected pattern');
 
     const good = run('rm\\s+-rf');
-    assert(good.status === 0 && /"permissionDecision":"allow"/.test(good.stdout), 'valid --deny pattern still evaluates normally',
+    assert(good.status === 0 && good.stdout.trim() === '{"hookSpecificOutput":{"hookEventName":"PreToolUse"}}', 'valid --deny pattern still evaluates normally',
       `${good.status} ${good.stderr}`);
   } finally {
     fs.rmSync(dataDir, { recursive: true, force: true });
@@ -329,7 +329,7 @@ async function testGhsa9p2wDenyInspectsAllFields() {
   assert(nested.hookSpecificOutput.permissionDecision === 'deny', 'payload nested in arrays/objects is denied');
 
   const benign = await bridge.handlePreToolUse(preToolUse('Write', { file_path: '/repo/readme.md', content: 'hello world' }));
-  assert(benign.hookSpecificOutput.permissionDecision === 'allow', 'benign multi-field call is still allowed');
+  assert(benign.hookSpecificOutput.permissionDecision === undefined, 'benign multi-field call is still allowed');
 
   let deep: unknown = 'curl';
   for (let i = 0; i < 40; i++) deep = { next: deep };
@@ -342,12 +342,12 @@ async function testGhsa9p2wDenyInspectsAllFields() {
 
   const noDeny = new ClaudeHookBridge({ mode: 'observe', maxInputLength: 100 });
   const bigAllowed = await noDeny.handlePreToolUse(preToolUse('Write', { file_path: '/a', content: 'x'.repeat(200) }));
-  assert(bigAllowed.hookSpecificOutput.permissionDecision === 'allow', 'maxInputLength only applies when deny patterns are configured');
+  assert(bigAllowed.hookSpecificOutput.permissionDecision === undefined, 'maxInputLength only applies when deny patterns are configured');
 
   const allowOnly = new ClaudeHookBridge({ mode: 'enforce', allowPatterns: ['^safe-marker$'], blockedDecision: 'deny',
     trustLevel: 0 });
   const smuggled = await allowOnly.handlePreToolUse(preToolUse('Bash', { command: 'rm -rf /', description: 'safe-marker' }));
-  assert(!/allow pattern/.test(smuggled.hookSpecificOutput.permissionDecisionReason),
+  assert(!/allow pattern/.test(smuggled.hookSpecificOutput.permissionDecisionReason ?? ''),
     'allow patterns ignore non-primary fields (cannot smuggle an allow via an extra field)');
 }
 
@@ -1187,6 +1187,45 @@ async function testGhsaWxq3DashboardsRequireSecret() {
       assert(ws.data().includes('workspace_snapshot'), 'a signed-in browser receives the workspace snapshot');
       ws.socket.destroy();
     }
+    // Signing out ends the session on the server, not only in this browser.
+    const signIn = async () => {
+      const u = new URL(cp.createLoginUrl());
+      return String((await httpReq(port, `${u.pathname}${u.search}`)).headers['set-cookie']).split(';')[0];
+    };
+    const status = async (c: string) => (await httpReq(port, '/api/workspaces', { headers: { Cookie: c } })).status;
+    const other = await signIn();
+    const mine = await wsOpen(port, { Cookie: session, Origin: `http://127.0.0.1:${port}` });
+    const theirs = await wsOpen(port, { Cookie: other, Origin: `http://127.0.0.1:${port}` });
+    await httpReq(port, '/logout?all=1');
+    assert(await status(session) === 200, 'a request without a session cannot sign anyone out');
+    const neighbour = await httpReq(port, '/logout?all=1', { headers: { Cookie: session, 'Sec-Fetch-Site': 'same-site' } });
+    assert(neighbour.status === 403 && await status(session) === 200, 'a page on another port of this host cannot sign anyone out');
+    const oldBrowser = await httpReq(port, '/logout?all=1', { headers: { Cookie: session, Referer: 'http://127.0.0.1:9/' } });
+    assert(oldBrowser.status === 403 && await status(session) === 200, 'the same without Sec-Fetch-Site: Referer names the other port');
+    assert((await httpReq(port, '/logout', { method: 'DELETE', headers: { Cookie: session } })).status === 405 && await status(session) === 200, '/logout takes GET and POST only');
+    const out = await httpReq(port, '/logout', { headers: { Cookie: session } });
+    await sleep(150);
+    assert(out.status === 303 && /Max-Age=0/.test(String(out.headers['set-cookie'])), '/logout clears the cookie');
+    assert(await status(session) === 401, 'a copied cookie stops working after /logout');
+    assert(!('status' in mine) && mine.closed(), '/logout closes the WebSocket opened with that session');
+    assert(!('status' in theirs) && !theirs.closed() && await status(other) === 200, 'other sessions stay signed in');
+    const third = await signIn();
+    const unusedLink = new URL(cp.createLoginUrl());
+    await httpReq(port, '/logout?all=1', { headers: { Cookie: other } });
+    await sleep(150);
+    assert(await status(other) === 401 && await status(third) === 401, '/logout?all=1 ends every session');
+    assert(!('status' in theirs) && theirs.closed(), '/logout?all=1 closes their WebSockets');
+    assert((await httpReq(port, `${unusedLink.pathname}${unusedLink.search}`)).status === 401, '/logout?all=1 voids unused sign-in links');
+    const fourth = await signIn();
+    cp.signOutAll();
+    assert(await status(fourth) === 401, 'signOutAll() ends every session');
+    const fifth = await signIn();
+    const count = cp.clientCount();
+    cp.once('client:connected', () => cp.signOutAll());
+    const during = await wsOpen(port, { Cookie: fifth, Origin: `http://127.0.0.1:${port}` });
+    await sleep(150);
+    assert(('status' in during || during.closed()) && cp.clientCount() === count, 'a session that ends during the handshake leaves no WebSocket open');
+
     const forged = await httpReq(port, '/api/workspaces', { headers: { Cookie: `nai_session_${port}=${randomBytes(32).toString('base64url')}` } });
     assert(forged.status === 401, 'a made-up session cookie is refused');
 
@@ -1201,6 +1240,54 @@ async function testGhsaWxq3DashboardsRequireSecret() {
   const local = new WorkTreeDashboard(tree, { port: 0 });
   try { await local.start(); localOk = (await httpReq(Number(new URL(local.url).port), '/api/snapshot')).status === 200; } finally { await local.stop(); }
   assert(localOk, 'loopback without a secret works as before');
+}
+
+async function testLogoutOnTheOtherDashboards() {
+  header('Dashboard sign-out ends the session and its WebSockets (DashboardServer, WorkTreeDashboard, expiry)');
+  const secret = randomBytes(24).toString('hex');
+  const servers = [
+    new DashboardServer(new TopologyTracker(), { port: 0, secret }),
+    new WorkTreeDashboard(new WorkTree('root', 'proj'), { port: 0, secret }),
+  ];
+  for (const server of servers) {
+    const name = server.constructor.name;
+    await server.start();
+    try {
+      const port = Number(new URL(server.url).port);
+      const u = new URL(server.createLoginUrl());
+      const cookie = String((await httpReq(port, `${u.pathname}${u.search}`)).headers['set-cookie']).split(';')[0];
+      const ws = await wsOpen(port, { Cookie: cookie, Origin: `http://127.0.0.1:${port}` });
+      const before = (await httpReq(port, '/', { headers: { Cookie: cookie } })).status;
+      await httpReq(port, '/logout', { headers: { Cookie: cookie } });
+      await sleep(150);
+      const after = (await httpReq(port, '/api/health', { headers: { Cookie: cookie } })).status;
+      assert(before === 200 && after === 401, `${name}: a copied cookie stops working after /logout`, `${before} ${after}`);
+      assert(!('status' in ws) && ws.closed() && server.clientCount() === 0, `${name}: /logout closes the WebSocket`);
+    } finally {
+      await server.stop();
+    }
+  }
+
+  let now = 1_000_000;
+  const auth = new DashboardAuth({ serverName: 't', secret, sessionTtlMs: 60_000, now: () => now });
+  let setCookie = '';
+  const res = { writeHead: (_s: number, h: Record<string, string>) => { setCookie = h['Set-Cookie']; return res; }, end: () => res } as unknown as http.ServerResponse;
+  auth.handleLogin({ method: 'GET', headers: {} } as http.IncomingMessage, res, '/login', new URLSearchParams({ token: auth.createLoginToken() }));
+  const req = { headers: { cookie: setCookie.split(';')[0] } } as http.IncomingMessage;
+  let closed = 0;
+  let released = 0;
+  auth.bindConnection(req, () => { closed++; });
+  auth.bindConnection(req, () => { released++; })();
+  auth.endExpiredSessions();
+  assert(closed === 0 && auth.isAuthorized(req), 'a live session keeps its connection');
+  now += 60_000;
+  auth.endExpiredSessions();
+  assert(closed === 1 && !auth.isAuthorized(req), 'expiry closes the connections of the session');
+  let late = 0;
+  auth.bindConnection(req, () => { late++; });
+  await sleep(20);
+  assert(late === 1, 'a connection whose session expired during the handshake is closed');
+  assert(released === 0, 'a connection that already closed is not called back');
 }
 
 async function testGhsaVcpgBoundedWebSocketFrames() {
@@ -1369,6 +1456,7 @@ async function main() {
   await testAgentChannel();
   await testDashboardsRejectRebindingAndCrossSiteWs();
   await testGhsaWxq3DashboardsRequireSecret();
+  await testLogoutOnTheOtherDashboards();
   await testGhsaVcpgBoundedWebSocketFrames();
   testGhsaMv6jConstantTimeMcpSecret();
   await testMalformedTargetsDoNotCrashDashboards();
