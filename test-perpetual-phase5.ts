@@ -1426,9 +1426,26 @@ function testCore(): void {
   assert(stopOk && quorumActive([]) === 'unknown', 'stop needs one: any inactive authority wins');
 }
 
+/**
+ * An installed Lean. elan's own `lean` is only a launcher that downloads a
+ * missing toolchain (about 700 MB), and stopping it leaves the download behind.
+ * So this looks for the toolchains themselves and never starts the launcher.
+ */
+function leanCandidates(home: string, searchPath: string): string[] {
+  const exe = (name: string) => (process.platform === 'win32' ? `${name}.exe` : name);
+  const isFile = (f: string) => { try { return fs.statSync(f).isFile(); } catch { return false; } };
+  const toolchains = path.join(home, 'toolchains');
+  let names: string[] = [];
+  try { names = fs.readdirSync(toolchains); } catch { /* no elan */ }
+  const installed = names.filter((n) => !/\.(tmp|lock)$/.test(n)).sort((a, b) => b.localeCompare(a, 'en', { numeric: true })).map((n) => path.join(toolchains, n, 'bin'));
+  const onPath = searchPath.split(path.delimiter).filter((d) => d !== '').filter((dir) => {
+    try { return !isFile(path.join(path.dirname(fs.realpathSync(path.join(dir, exe('lean')))), exe('elan'))) && !isFile(path.join(dir, exe('elan'))); } catch { return false; }
+  });
+  return [...installed, ...onPath].map((dir) => path.join(dir, exe('lean'))).filter(isFile);
+}
+
 function findLean(): string | null {
-  const home = process.env['ELAN_HOME'] ?? path.join(os.homedir(), '.elan');
-  for (const candidate of [path.join(home, 'bin', process.platform === 'win32' ? 'lean.exe' : 'lean'), 'lean']) {
+  for (const candidate of leanCandidates(process.env['ELAN_HOME'] ?? path.join(os.homedir(), '.elan'), process.env['PATH'] ?? '')) {
     const r = spawnSync(candidate, ['--version'], { encoding: 'utf8', timeout: 30_000 });
     if (r.status === 0 && /Lean \(version 4/.test(r.stdout)) return candidate;
   }
@@ -1505,7 +1522,25 @@ async function testLean(): Promise<void> {
   assert(!(await fake.verify(proofOf('spend-monotone', 'x', 'coq'), binding)).valid, 'other tools rejected');
   assert(!(await fake.verify({ ...proofOf('spend-monotone', 'x'), certificate: '{' }, binding)).valid, 'malformed certificate rejected');
 
+  const elanHome = fs.mkdtempSync(path.join(os.tmpdir(), 'nai-lean-'));
+  try {
+    const exe = (name: string) => (process.platform === 'win32' ? `${name}.exe` : name);
+    const put = (...parts: string[]) => { const f = path.join(elanHome, ...parts); fs.mkdirSync(path.dirname(f), { recursive: true }); fs.writeFileSync(f, ''); return f; };
+    put('bin', exe('lean'));
+    put('bin', exe('elan'));
+    put('toolchains', 'v4.37.tmp', 'bin', exe('lean'));
+    fs.mkdirSync(path.join(elanHome, 'toolchains', 'v4.38'));
+    const older = put('toolchains', 'v4.9.0', 'bin', exe('lean'));
+    const newer = put('toolchains', 'v4.36.0', 'bin', exe('lean'));
+    const plain = put('usr', exe('lean'));
+    const found = leanCandidates(elanHome, [path.join(elanHome, 'bin'), path.join(elanHome, 'usr'), path.join(elanHome, 'none')].join(path.delimiter));
+    assert(found.join() === [newer, older, plain].join(), 'only an installed Lean is started, never the launcher that downloads one', found.join());
+  } finally {
+    fs.rmSync(elanHome, { recursive: true, force: true });
+  }
+
   const lean = findLean();
+  process.stdout.write(`  Lean: ${lean ?? 'none installed, so the proofs are not machine-checked in this run'}\n`);
   if (lean) {
     section('5c.3 Lean toolchain: model and certificates are machine-checked');
     const model = spawnSync(lean, [path.join(__dirname, 'references', 'formal', 'PerpetualCore.lean')], { encoding: 'utf8', timeout: 300_000 });
