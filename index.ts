@@ -12,7 +12,7 @@
 
 import { mkdirSync } from 'fs';
 import { join } from 'path';
-import { randomUUID } from 'crypto';
+import { createHash, randomUUID } from 'crypto';
 import { AdapterRegistry } from './adapters/adapter-registry';
 import { InputSanitizer, SecureSwarmGateway, PromptInjectionShield } from './security';
 import { FileBackend } from './lib/blackboard-backend';
@@ -30,6 +30,7 @@ import type { IAgentAdapter, AgentPayload, AgentContext, AdapterConfig } from '.
 // Extracted modules (Phase 1.1 — split god-file)
 import { SharedBlackboard } from './lib/shared-blackboard';
 import { AuthGuardian, type JustificationMode } from './lib/auth-guardian';
+import { attachRequest, detached, OriginalRequestStore, type OriginalRequest } from './lib/original-request';
 import { ExplainabilityTracer } from './lib/explainability';
 import type { DecisionCard, DecisionFactor } from './lib/explainability';
 import { OrchestratorEventBus } from './lib/event-bus';
@@ -75,6 +76,21 @@ const log = Logger.create('SwarmOrchestrator');
 // ============================================================================
 // SWARM ORCHESTRATOR - MAIN SKILL IMPLEMENTATION
 // ============================================================================
+
+const INVALID_TASK: SkillResult = Object.freeze({
+  success: false,
+  error: Object.freeze({ code: 'INVALID_PARAMS', message: 'A task for a request needs an agent, an instruction as text, and plain data', recoverable: false }),
+});
+
+/** A copy of a task that a reviewer can judge, or `null` when there is no readable instruction or something that cannot be copied. */
+function checkedTask(task: TaskPayload | undefined): TaskPayload | null {
+  if (typeof task?.instruction !== 'string' || task.instruction.trim() === '') return null;
+  try {
+    return detached(task);
+  } catch {
+    return null;
+  }
+}
 
 /**
  * The main orchestrator class — coordinates agents, permissions, blackboard,
@@ -122,6 +138,8 @@ export class SwarmOrchestrator implements OpenClawSkill {
 
   /** Named isolated blackboards, keyed by board name */
   private namedBlackboards: Map<string, SharedBlackboard> = new Map();
+  private readonly originalRequests = new OriginalRequestStore();
+  private readonly requireOriginalRequest: boolean;
   /** Root workspace path -- used as the parent for named board subdirectories */
   private _workspacePath: string;
 
@@ -139,6 +157,8 @@ export class SwarmOrchestrator implements OpenClawSkill {
       aiReviewCallback?: AIReviewCallback;
       /** How an agent's justification counts in the permission score (see {@link AuthGuardian}) */
       justificationMode?: JustificationMode;
+      /** Refuse to hand over work without a `requestId` from {@link SwarmOrchestrator.registerOriginalRequest} (default false) */
+      requireOriginalRequest?: boolean;
     }
   ) {
     if (workspacePath !== undefined && typeof workspacePath !== 'string') {
@@ -147,6 +167,10 @@ export class SwarmOrchestrator implements OpenClawSkill {
     if (workspacePath !== undefined && workspacePath.trim() === '') {
       throw new ValidationError('workspacePath must not be empty');
     }
+    if (options?.requireOriginalRequest !== undefined && typeof options.requireOriginalRequest !== 'boolean') {
+      throw new ValidationError('requireOriginalRequest must be a boolean');
+    }
+    this.requireOriginalRequest = options?.requireOriginalRequest ?? false;
     this._workspacePath = workspacePath;
     this.blackboard = new SharedBlackboard(workspacePath);
     this.authGuardian = new AuthGuardian({
@@ -188,6 +212,45 @@ export class SwarmOrchestrator implements OpenClawSkill {
       throw new ValidationError('adapter.name must be a non-empty string');
     }
     await this.adapters.addAdapter(adapter, config);
+  }
+
+  /**
+   * Store what the person asked for, in their own words. Pass the returned id as
+   * `context.requestId` to {@link execute}. The adapter of every agent that
+   * gets work for this request then receives the text (`handoff.originalRequest`)
+   * and the id (`context.requestId`); most adapters pass only the instruction on to
+   * the agent. `aiReviewCallback` gets the text next to every result. Agents pass on only
+   * the id, so they cannot change the text. Call this from your own code, not
+   * from an agent.
+   *
+   * @param text - The request
+   * @returns The id of the request
+   */
+  registerOriginalRequest(text: string): string {
+    return this.originalRequests.register(text);
+  }
+
+  /** Remove a finished request; its id is refused from then on. */
+  forgetOriginalRequest(requestId: string): boolean {
+    return this.originalRequests.forget(requestId);
+  }
+
+  /** The request that work is handed over for, or the reason to refuse. */
+  private requestOf(context: SkillContext): { request?: OriginalRequest; refusal?: SkillResult } {
+    const request = this.originalRequests.get(context.requestId);
+    if (request) return { request };
+    if (context.requestId === undefined && !this.requireOriginalRequest) return {};
+    return {
+      refusal: {
+        success: false,
+        error: {
+          code: 'ORIGINAL_REQUEST_REQUIRED',
+          message: context.requestId === undefined ? 'context.requestId is required to hand over work' : 'context.requestId is unknown',
+          recoverable: true,
+          suggestedAction: 'Pass on the requestId that you got with your own task',
+        },
+      },
+    };
   }
 
   /**
@@ -312,8 +375,15 @@ export class SwarmOrchestrator implements OpenClawSkill {
   // -------------------------------------------------------------------------
 
   private async delegateTask(params: Record<string, unknown>, context: SkillContext): Promise<SkillResult> {
+    const { request, refusal } = this.requestOf(context);
+    if (refusal) return refusal;
     const targetAgent = params.targetAgent as string;
-    const taskPayload = params.taskPayload as TaskPayload;
+    let taskPayload = params.taskPayload as TaskPayload;
+    if (request) {
+      const task = checkedTask(taskPayload);
+      if (!task || typeof targetAgent !== 'string') return INVALID_TASK;
+      taskPayload = task;
+    }
     const priority = (params.priority as string) ?? 'normal';
     const timeout = (params.timeout as number) ?? CONFIG.defaultTimeout;
     const requiresAuth = (params.requiresAuth as boolean) ?? false;
@@ -411,8 +481,10 @@ export class SwarmOrchestrator implements OpenClawSkill {
     }
 
     // Check blackboard for existing work
-    const cacheKey = `task:${targetAgent}:${JSON.stringify(taskPayload).slice(0, 50)}`;
-    const existingWork = this.blackboard.read(cacheKey);
+    const cacheKey = `task:${targetAgent}:${createHash('sha256').update(JSON.stringify(taskPayload)).digest('hex')}`;
+    // A result is approved for one request only, and kept where no agent can write.
+    const taskKey = request ? this.originalRequests.taskKey('delegate_task', targetAgent, taskPayload) : '';
+    const existingWork = request ? this.originalRequests.recall(request.id, taskKey) : this.blackboard.read(cacheKey);
     if (existingWork) {
       return {
         success: true,
@@ -489,15 +561,19 @@ export class SwarmOrchestrator implements OpenClawSkill {
           context: taskPayload.context,
           constraints: taskPayload.constraints,
           expectedOutput: taskPayload.expectedOutput,
+          // The agent gets its own copy, so that it cannot change what the reviewer sees.
+          ...(request ? detached({ context: taskPayload.context, constraints: taskPayload.constraints, expectedOutput: taskPayload.expectedOutput }) : {}),
           metadata: handoff.metadata as unknown as Record<string, unknown>,
         },
         blackboardSnapshot: scopedSnapshot as Record<string, unknown>,
       };
+      if (request) attachRequest(agentPayload, request);
 
       const agentContext: AgentContext = {
         agentId: context.agentId,
         taskId: context.taskId,
         sessionId: context.sessionId,
+        ...(request ? { requestId: request.id } : {}),
       };
 
       const otelSpan = this.otel.startDelegation(context.agentId, targetAgent, handoff.handoffId);
@@ -514,10 +590,29 @@ export class SwarmOrchestrator implements OpenClawSkill {
         sanitizedResult = InputSanitizer.sanitizeObject(result) as typeof result;
       } catch { /* use raw if sanitization fails */ }
 
+      // With a reviewer and no request, the reviewer still gets every result, as before.
+      const byRules = request !== undefined || !this.qualityGate.reviewsWithAI;
+      if (byRules && sanitizedResult.success !== true) {
+        this.metrics.delegationErrors.inc({ agent: targetAgent });
+        this.eventBus.publish('orchestrator', 'delegation_failed', 'error', { error: sanitizedResult.error?.message ?? 'unknown' }, targetAgent, delegationTraceId);
+        return {
+          success: false,
+          error: {
+            code: sanitizedResult.error?.code ?? 'AGENT_FAILED',
+            message: sanitizedResult.error?.message ?? `Agent ${targetAgent} reported a failure`,
+            recoverable: sanitizedResult.error?.recoverable ?? true,
+          },
+        };
+      }
+      // Nobody may change the result after the review.
+      if (request) sanitizedResult = detached(sanitizedResult);
+
       // Quality gate: validate result before committing to blackboard
       const gateResult = await this.qualityGate.gate(cacheKey, sanitizedResult, targetAgent, {
+        ...(byRules ? { entryType: 'result', answer: sanitizedResult.data } : {}),
         taskInstruction: taskPayload.instruction,
         expectedOutput: taskPayload.expectedOutput,
+        ...(request ? { originalRequest: request.text, task: detached(taskPayload), reviewTimeoutMs: timeout } : {}),
       });
 
       this.tracer.record({
@@ -546,13 +641,14 @@ export class SwarmOrchestrator implements OpenClawSkill {
       }
 
       if (gateResult.decision === 'quarantine') {
-        // Still return the result but flag it
+        // Still return the result but flag it. For a request, the caller learns only that it was held back.
         return {
-          success: true,
+          success: !request,
+          ...(request ? { error: { code: 'RESULT_NOT_APPROVED', message: `The result of ${targetAgent} was held back: ${gateResult.reviewNotes.at(-1) ?? 'not approved'}`, recoverable: true } } : {}),
           data: {
             taskId: handoff.handoffId,
             status: 'quarantined',
-            result: sanitizedResult,
+            ...(request ? {} : { result: sanitizedResult }),
             agentTrace: [context.agentId, targetAgent],
             qualityGate: {
               decision: 'quarantine',
@@ -566,7 +662,8 @@ export class SwarmOrchestrator implements OpenClawSkill {
       }
 
       // Approved -- cache result
-      this.blackboard.write(cacheKey, sanitizedResult, context.agentId, 1800, this.systemToken); // 30 min TTL
+      if (request) this.originalRequests.keep(request.id, taskKey, sanitizedResult, 1_800_000);
+      else this.blackboard.write(cacheKey, sanitizedResult, context.agentId, 1800, this.systemToken); // 30 min TTL
       this.metrics.delegationDurationMs.observe({ agent: targetAgent }, Date.now() - delegationStartMs);
       this.heatmap.record(targetAgent, {
         durationMs: Date.now() - delegationStartMs,
@@ -707,6 +804,8 @@ export class SwarmOrchestrator implements OpenClawSkill {
     params: Record<string, unknown>,
     context: SkillContext
   ): Promise<SkillResult> {
+    const { request, refusal } = this.requestOf(context);
+    if (refusal) return refusal;
     const tasks = params.tasks as ParallelTask[];
     const synthesisStrategy = (params.synthesisStrategy as SynthesisStrategy) ?? 'merge';
 
@@ -721,8 +820,27 @@ export class SwarmOrchestrator implements OpenClawSkill {
       };
     }
 
+    let checked = tasks;
+    if (request) {
+      checked = [];
+      for (const task of tasks) {
+        const taskPayload = checkedTask(task?.taskPayload);
+        if (!taskPayload || typeof task.agentType !== 'string') return INVALID_TASK;
+        checked.push({ ...task, taskPayload });
+      }
+    }
+
     try {
-      const result = await this.taskDecomposer.executeParallel(tasks, synthesisStrategy, context);
+      const result = await this.taskDecomposer.executeParallel(checked, synthesisStrategy, context, request && {
+        ...request,
+        store: this.originalRequests,
+        review: async (value, agent, task) => {
+          const gate = await this.qualityGate.gate(`result:${agent}`, value, agent, {
+            entryType: 'result', taskInstruction: task.instruction, expectedOutput: task.expectedOutput, originalRequest: request.text, task: detached(task), reviewTimeoutMs: CONFIG.defaultTimeout,
+          });
+          return gate.decision === 'approve' ? null : (gate.reviewNotes.at(-1) ?? gate.decision);
+        },
+      });
 
       return {
         success: true,
@@ -852,7 +970,12 @@ export class SwarmOrchestrator implements OpenClawSkill {
       success: true,
       data: {
         metrics: this.qualityGate.getMetrics(),
-        quarantined: this.qualityGate.getQuarantined(),
+        // Agents can call this. They must not get a result this way that was held back.
+        quarantined: this.qualityGate.getQuarantined().map((entry) => {
+          if (!entry.forRequest) return entry;
+          const { value: _held, ...rest } = entry;
+          return rest;
+        }),
       },
     };
   }
@@ -870,6 +993,13 @@ export class SwarmOrchestrator implements OpenClawSkill {
           message: 'quarantineId and decision ("approve" or "reject") are required',
           recoverable: false,
         },
+      };
+    }
+
+    if (this.qualityGate.getQuarantined().some((q) => q.quarantineId === quarantineId && q.forRequest)) {
+      return {
+        success: false,
+        error: { code: 'HOST_REVIEW_REQUIRED', message: 'A result held back for a request can only be released by the host, through getQualityGate()', recoverable: false },
       };
     }
 
@@ -1669,12 +1799,13 @@ export function createSwarmOrchestrator(config?: Partial<typeof CONFIG> & {
   qualityThreshold?: number;
   aiReviewCallback?: AIReviewCallback;
   justificationMode?: JustificationMode;
+  requireOriginalRequest?: boolean;
 }): SwarmOrchestrator {
   if (config !== undefined && (typeof config !== 'object' || config === null || Array.isArray(config))) {
     throw new ValidationError('config must be a plain object');
   }
   if (config) {
-    const { adapters: adapterList, adapterRegistry, trustLevels, resourceProfiles, validationConfig, qualityThreshold, aiReviewCallback, justificationMode, ...rest } = config;
+    const { adapters: adapterList, adapterRegistry, trustLevels, resourceProfiles, validationConfig, qualityThreshold, aiReviewCallback, justificationMode, requireOriginalRequest, ...rest } = config;
     Object.assign(CONFIG, rest);
 
     const registry = adapterRegistry ?? new AdapterRegistry();
@@ -1685,6 +1816,7 @@ export function createSwarmOrchestrator(config?: Partial<typeof CONFIG> & {
       qualityThreshold,
       aiReviewCallback,
       justificationMode,
+      requireOriginalRequest,
     });
 
     // Initialize adapters if provided

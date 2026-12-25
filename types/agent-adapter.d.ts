@@ -35,6 +35,8 @@ export interface AgentPayload {
     context?: Record<string, unknown>;
     constraints?: string[];
     expectedOutput?: string;
+    /** The person's original request, unchanged; `instruction` is the part for this agent */
+    originalRequest?: string;
     metadata?: Record<string, unknown>;
   };
   /** Shared state snapshot from the blackboard */
@@ -51,6 +53,8 @@ export interface AgentContext {
   taskId?: string;
   /** Session identifier for multi-turn interactions */
   sessionId?: string;
+  /** Id of the person's original request; pass it on when you hand work to another agent */
+  requestId?: string;
   /** Arbitrary metadata from the host system */
   metadata?: Record<string, unknown>;
 }

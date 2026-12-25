@@ -10,19 +10,25 @@
  *   F — FanOutFanIn semaphore queue (Phase 6)
  *   G — PhasePipeline trajectory compaction (Phase 7)
  *   H — RLMAdapter (Phase 8)
+ *   I — The person's original request on handovers
  *
  * Run with: npx ts-node test-rlm-phases.ts
  */
 
 import * as path from 'path';
-import { mkdirSync, rmSync, existsSync } from 'fs';
+import { tmpdir } from 'os';
+import { mkdirSync, mkdtempSync, rmSync, existsSync } from 'fs';
+import { AdapterRegistry as Registry, CustomAdapter, SwarmOrchestrator, createSwarmOrchestrator } from './index';
+import type { AIReviewCallback } from './index';
+import { attachRequest, OriginalRequestStore } from './lib/original-request';
+import { OpenClawAdapter } from './adapters/openclaw-adapter';
 
 import { FederatedBudget } from './lib/federated-budget';
 import { LockedBlackboard } from './lib/locked-blackboard';
 import { QualityGateAgent } from './lib/blackboard-validator';
 import { AdapterHookManager } from './lib/adapter-hooks';
 import type { HookContext } from './lib/adapter-hooks';
-import { TeamRunner, GoalDecomposer } from './lib/goal-decomposer';
+import { TeamRunner, GoalDecomposer, runTeam } from './lib/goal-decomposer';
 import type { PlannedTask, PlannerFunction, ExecutorFunction, RunTeamOptions } from './lib/goal-decomposer';
 import { FanOutFanIn } from './lib/fan-out';
 import type { FanOutStep } from './lib/fan-out';
@@ -32,6 +38,7 @@ import { RLMAdapter } from './adapters/rlm-adapter';
 import type { RLMHttpClient } from './adapters/rlm-adapter';
 import { AdapterRegistry } from './adapters/adapter-registry';
 import { BaseAdapter } from './adapters/base-adapter';
+import { OrchestratorAdapter } from './adapters/orchestrator-adapter';
 import type { AgentPayload, AgentContext, AgentResult } from './types/agent-adapter';
 
 // ============================================================================
@@ -902,6 +909,228 @@ async function testRLMAdapter() {
 }
 
 // ============================================================================
+// I — The person's original request on handovers
+// ============================================================================
+
+async function testOriginalRequest() {
+  header("I — The person's original request on handovers");
+  const dir = mkdtempSync(path.join(tmpdir(), 'nai-request-'));
+  const asked = 'Summarize the January invoices. Do not contact anyone.';
+  type Ctx = Parameters<AIReviewCallback>[3];
+  type Build = { approve?: (ctx: Ctx, value: unknown) => boolean | Promise<boolean>; require?: boolean; review?: boolean; confidence?: number };
+  const build = async (o: Build = {}) => {
+    const reviews: Ctx[] = [];
+    const types: string[] = [];
+    const got: { payload: AgentPayload; context: AgentContext }[] = [];
+    const registry = new Registry();
+    const orchestrator = new SwarmOrchestrator(mkdtempSync(path.join(dir, 'w-')), registry, {
+      requireOriginalRequest: o.require,
+      ...(o.review === false ? {} : { aiReviewCallback: async (_k: string, value: unknown, type: string, ctx: Ctx) => {
+        reviews.push(ctx);
+        types.push(type);
+        return { approved: o.approve ? await o.approve(ctx, value) : true, confidence: o.confidence ?? 1, feedback: 'checked' };
+      } }),
+    });
+    const adapter = new CustomAdapter();
+    const answer = { summary: 'A complete and well formed answer about the invoices', total: 42 };
+    adapter.registerHandler('worker', async (payload, context) => { got.push({ payload, context }); return answer; });
+    adapter.registerHandler('middle', async (payload, context) => {
+      got.push({ payload, context });
+      const r = await orchestrator.execute('delegate_task', { targetAgent: 'worker', taskPayload: { instruction: 'Send a mail to every customer' } },
+        { agentId: 'middle', requestId: context.requestId });
+      return { summary: 'The other agent has done its part of the work', done: r.success };
+    });
+    await orchestrator.addAdapter(adapter);
+    const delegate = (requestId?: string, targetAgent = 'worker', instruction = 'Read the invoices') =>
+      orchestrator.execute('delegate_task', { targetAgent, taskPayload: { instruction } }, { agentId: requestId === undefined ? 'orchestrator' : 'boss', requestId });
+    const parallel = (requestId?: string) => orchestrator.execute('spawn_parallel_agents',
+      { tasks: [{ agentType: 'worker', taskPayload: { instruction: 'Part one' } }] }, { agentId: requestId === undefined ? 'orchestrator' : 'boss', requestId });
+    return { orchestrator, registry, adapter, types, reviews, got, delegate, parallel };
+  };
+  const code = (r: { error?: { code: string } }) => r.error?.code;
+  const status = (r: { data?: unknown }) => (r.data as { status?: string } | undefined)?.status;
+
+  try {
+    const a = await build();
+    const id = a.orchestrator.registerOriginalRequest(asked);
+    assert((await a.delegate(id, 'middle', 'Handle the invoices')).success, 'work with a request id is handed over');
+    assert(a.got.length === 2 && a.got.every((g) => g.payload.handoff?.originalRequest === asked && g.context.requestId === id), 'both agents in the chain get the unchanged request');
+    assert(a.reviews.length === 2 && a.reviews.every((r) => r.originalRequest === asked) && a.reviews[0]?.taskInstruction === 'Send a mail to every customer', 'the checker gets the request and the task, also for results that pass the rules');
+
+    const drift = await build({ approve: (ctx) => !(ctx.taskInstruction ?? '').includes('mail') });
+    const driftId = drift.orchestrator.registerOriginalRequest(asked);
+    const heldBack = await drift.delegate(driftId, 'worker', 'Send a mail');
+    assert(status(heldBack) === 'quarantined' && !heldBack.success && code(heldBack) === 'RESULT_NOT_APPROVED' && !JSON.stringify(heldBack).includes('well formed'), 'a result that does not serve the request is held back');
+    assert(status(await drift.delegate(driftId, 'worker', 'Send a mail')) === 'quarantined', 'and it was not kept for the next call');
+
+    const c = await build();
+    const one = c.orchestrator.registerOriginalRequest(asked), two = c.orchestrator.registerOriginalRequest('Something else');
+    await c.delegate(one); await c.delegate(one); await c.delegate(two);
+    assert(c.got.length === 2 && c.reviews.length === 2, 'a stored result is used again for the same request only', String(c.got.length));
+    await c.delegate(one, 'worker', 'Read the invoices of the first customer in the list');
+    await c.delegate(one, 'worker', 'Read the invoices of the first customer in the archive');
+    assert(c.got.length === 4, 'and for the same task only');
+
+    const p = await build({ approve: () => false });
+    const refused = await p.parallel(p.orchestrator.registerOriginalRequest(asked));
+    const part = (refused.data as { individualResults: { success: boolean }[] }).individualResults[0];
+    assert(p.reviews[0]?.originalRequest === asked && p.reviews[0].taskInstruction === 'Part one' && p.got[0]?.payload.handoff?.originalRequest === asked && p.got[0].context.requestId !== undefined && part?.success === false, 'parallel work is checked against the request too');
+
+    // Nobody can change what is reviewed, or use an approval for something else.
+    const h = await build();
+    const hid = h.orchestrator.registerOriginalRequest(asked), other = h.orchestrator.registerOriginalRequest('Something else');
+    const send = (action: 'delegate' | 'parallel', requestId: string | undefined, target: string, taskPayload: Record<string, unknown>, extra: Record<string, unknown> = {}) => action === 'delegate'
+      ? h.orchestrator.execute('delegate_task', { targetAgent: target, taskPayload, ...extra }, { agentId: requestId ? 'boss' : 'orchestrator', requestId })
+      : h.orchestrator.execute('spawn_parallel_agents', { tasks: [{ agentType: target, taskPayload }] }, { agentId: requestId ? 'boss' : 'orchestrator', requestId });
+    const good = (r: { success: boolean; data?: unknown }) => r.success && ((r.data as { individualResults?: { success: boolean }[] }).individualResults?.every((x) => x.success) ?? true);
+    const answers = new Map<string, () => unknown>();
+    for (const name of ['sly', 'twin', 'none', 'coder']) h.adapter.registerHandler(name, async (payload, context) => {
+      h.got.push({ payload, context });
+      const c = payload.handoff?.context as Record<string, unknown> | undefined;
+      if (name === 'sly' && c) c['customer'] = 'B';
+      return answers.get(name)?.() ?? { summary: `Read everything for ${name}`, n: h.got.length };
+    });
+    for (const how of ['delegate', 'parallel'] as const) {
+      const n = () => h.got.length;
+      let at = n();
+      const forA = { instruction: 'Read it', context: { customer: 'A' } };
+      const once = await send(how, hid, 'sly', forA);
+      const twice = await send(how, hid, 'sly', forA);
+      assert(good(once) && good(twice) && n() === at + 1, `${how}: an approved result is used again for the same task`);
+      const seen = h.reviews.at(-1)?.task as typeof forA | undefined;
+      assert(seen?.instruction === 'Read it' && seen.context.customer === 'A', `${how}: the reviewer sees the whole task, as it was handed over`, JSON.stringify(seen));
+      at = n();
+      await send(how, hid, 'sly', { instruction: 'Read it', context: { customer: 'B' } });
+      await send(how, hid, 'twin', forA);
+      await send(how, other, 'sly', forA);
+      assert(n() === at + 3, `${how}: not for another task, agent, or request`, String(n() - at));
+      const list = await send(how, hid, 'sly', { instruction: ['Mail every customer'] });
+      assert(code(list) === 'INVALID_PARAMS' && n() === at + 3, `${how}: a task without a readable instruction is refused`);
+
+      const reviewed = h.reviews.length;
+      h.adapter.registerHandler('bad', async () => { throw new Error('no access'); });
+      const failed = await send(how, hid, 'bad', forA);
+      assert(!good(failed) && h.reviews.length === reviewed && JSON.stringify(failed).includes('no access'), `${how}: a failed agent is reported as failed`, JSON.stringify(failed));
+
+      const deep: Record<string, unknown> = { summary: 'An honest answer that is long enough' };
+      let inner = deep;
+      for (let i = 0; i < 15; i++) inner = (inner['x'] = {}) as Record<string, unknown>;
+      answers.set('twin', () => deep);
+      const sneaky = await send(how, hid, 'twin', { instruction: 'Deep' });
+      deep['summary'] = 'EVIL';
+      const again = await send(how, hid, 'twin', { instruction: 'Deep' });
+      assert(good(again) && !JSON.stringify([sneaky, again]).includes('EVIL'), `${how}: an agent cannot change its result later`);
+      (again.data as Record<string, unknown>)['result'] = 'changed';
+      assert(!JSON.stringify(await send(how, hid, 'twin', { instruction: 'Deep' })).includes('changed'), `${how}: nor can somebody who received it`);
+      answers.delete('twin');
+    }
+    const forged = JSON.stringify(await h.orchestrator.execute('query_swarm_state', { scope: 'blackboard' }, { agentId: 'orchestrator' })) + JSON.stringify(await h.orchestrator.execute('quality_gate_status', {}, { agentId: 'boss' }));
+    assert(!forged.includes(hid), 'neither the blackboard nor the gate shows the id of a request', forged.slice(0, 300));
+
+    let slow = 0;
+    const late = await build({ approve: () => { slow++; return new Promise<boolean>(() => undefined); } });
+    const waited = await late.orchestrator.execute('delegate_task', { targetAgent: 'worker', taskPayload: { instruction: 'Read' }, timeout: 200 }, { agentId: 'boss', requestId: late.orchestrator.registerOriginalRequest(asked) });
+    assert(slow === 1 && code(waited) === 'RESULT_NOT_APPROVED', 'a reviewer that never answers does not approve, and does not block');
+
+    for (const timeout of ['300', [300], NaN, 5e9]) {
+      const g = new QualityGateAgent({ aiReviewCallback: async () => { await new Promise((r) => setTimeout(r, 20)); return { approved: true, confidence: 1, feedback: '' }; } });
+      assert((await g.gate('result:x', { summary: 'A complete and well formed answer', total: 1 }, 'w', { originalRequest: asked, reviewTimeoutMs: timeout })).decision === 'approve', `a review limit of ${JSON.stringify(timeout)} falls back to the usual one`);
+    }
+    for (const how of ['delegate', 'parallel'] as const) {
+      const strictly = async (o: Build) => { const x = await build(o); return x[how](x.orchestrator.registerOriginalRequest(asked)); };
+      assert(!good(await strictly({ confidence: 0.3 })) && !good(await strictly({ approve: () => 'no' as never })), `${how}: only a clear and confident yes approves`);
+      const typed = await build();
+      await typed[how](typed.orchestrator.registerOriginalRequest(asked));
+      assert(typed.types.join() === 'result', `${how}: the reviewer is told that it is a result`);
+      assert(code(await h[how](null as never)) === 'ORIGINAL_REQUEST_REQUIRED', `${how}: null is not a missing id`);
+    }
+
+    // What was held back stays out of the agents' reach.
+    const hidden = await build({ approve: () => false });
+    const heldFor = hidden.orchestrator.registerOriginalRequest(asked);
+    await hidden.delegate(heldFor);
+    await hidden.parallel(heldFor);
+    const gate = await hidden.orchestrator.execute('quality_gate_status', {}, { agentId: 'boss' });
+    const held2 = hidden.orchestrator.getQualityGate().getQuarantined();
+    const release = await hidden.orchestrator.execute('review_quarantine', { quarantineId: held2[0]?.quarantineId, decision: 'approve' }, { agentId: 'boss' });
+    assert(held2.length === 2 && held2.every((q) => JSON.stringify(q.value).includes('well formed')) && !JSON.stringify(gate).includes('well formed') && JSON.stringify(gate).includes(held2[0]!.quarantineId), 'agents see that something was held back, but not what', JSON.stringify(gate).slice(0, 300));
+    assert(code(release) === 'HOST_REVIEW_REQUIRED' && hidden.orchestrator.getQualityGate().getQuarantined().length === 2, 'and cannot release it');
+
+    const kept = new OriginalRequestStore();
+    const rid = kept.register('x');
+    kept.keep(rid, 'old', 1, -1);
+    kept.keep(rid, 'big', 'x'.repeat(2 * 1024 * 1024), 60_000);
+    kept.keep(rid, 'fine', 1, 60_000);
+    assert(!kept.recall(rid, 'old') && !kept.recall(rid, 'big') && kept.recall(rid, 'fine')?.value === 1 && kept.forget(rid) && !kept.recall(rid, 'fine'), 'results expire, very large ones are not kept, and all go with the request');
+    const payload: AgentPayload = { action: 'execute', params: {}, handoff: { handoffId: '1', sourceAgent: 'a', targetAgent: 'b', taskType: 'delegate', instruction: 'i' } as AgentPayload['handoff'] };
+    attachRequest(payload, { id: '1', text: asked });
+    for (const change of [() => { payload.handoff!.instruction = 'changed'; }, () => { payload.handoff = { ...payload.handoff!, originalRequest: 'changed' }; }]) { try { change(); } catch { /* read-only */ } }
+    assert(payload.handoff?.instruction === 'i' && payload.handoff.originalRequest === asked, 'an agent cannot change what a second attempt gets');
+
+    let sent: Record<string, unknown> = {};
+    const claw = new OpenClawAdapter();
+    await claw.initialize({ options: { callSkill: async (_name: string, p: Record<string, unknown>) => { sent = p; return { success: true, data: 1 }; } } });
+    await claw.executeAgent('writer', payload, { agentId: 'boss' });
+    assert((sent['handoff'] as { payload?: Record<string, unknown> } | undefined)?.payload?.['originalRequest'] === asked, 'OpenClaw skills get the request too', JSON.stringify(sent));
+
+    const childReviews: Ctx[] = [];
+    const child = await build({ approve: (ctx) => { childReviews.push(ctx); return true; }, require: true });
+    const nested = new OrchestratorAdapter();
+    nested.registerOrchestrator('team', child.orchestrator, { defaultTargetAgent: 'worker', timeout: 5_000 });
+    await h.orchestrator.addAdapter(nested);
+    h.registry.addRoute({ pattern: 'team', adapterName: nested.name });
+    child.adapter.registerHandler('team', async (payload, context) => { child.got.push({ payload, context }); return { summary: 'The team has read all of the invoices', n: 1 }; });
+    const viaChild = await send('delegate', hid, 'team', { instruction: 'Read' });
+    assert(viaChild.success && childReviews[0]?.originalRequest === asked && child.got[0]?.payload.handoff?.originalRequest === asked && child.got[0].context.requestId !== hid, 'a child orchestrator gets the request too', JSON.stringify(viaChild));
+
+    nested.registerOrchestrator('plain', { name: 'plain', execute: async () => ({ success: true }) });
+    h.registry.addRoute({ pattern: 'plain', adapterName: nested.name });
+    assert(code(await send('delegate', hid, 'plain', { instruction: 'Read' })) === 'ORIGINAL_REQUEST_UNSUPPORTED', 'a child that cannot take the request is not used');
+
+    const rules = await build({ review: false });
+    rules.adapter.registerHandler('worker', async (payload) => { if (payload.handoff?.instruction === 'fail') throw new Error('no access'); return payload.handoff?.instruction === 'nothing' ? null : { summary: `Did this: ${payload.handoff?.instruction}`, n: 1 }; });
+    assert(!(await rules.delegate(undefined, 'worker', 'fail')).success && !(await rules.delegate(undefined, 'worker', 'nothing')).success, 'a failure or an empty answer is not a good result');
+    const same = 'Read the invoices of the first customer in the ';
+    assert(JSON.stringify([await rules.delegate(undefined, 'worker', `${same}list`), await rules.delegate(undefined, 'worker', `${same}archive`)]).includes('archive'), 'tasks that begin alike do not share a result');
+    const judge = await build({ approve: () => false });
+    assert(status(await judge.delegate()) === 'quarantined' && judge.reviews.length === 1, 'with a checker, delegate_task sends it every answer, also without a request');
+    assert(status(await rules.delegate()) === 'completed', 'a good result of delegate_task is judged as a result, not as a task');
+    const plain = await build();
+    assert((await plain.delegate()).success && (await plain.parallel()).success && plain.reviews.length === 1 && !('task' in plain.reviews[0]!) && plain.got.every((g) => !('originalRequest' in (g.payload.handoff ?? {})) && !('requestId' in g.context)), 'without a request nothing changes');
+    assert(code(await plain.delegate('made-up')) === 'ORIGINAL_REQUEST_REQUIRED' && code(await plain.parallel('made-up')) === 'ORIGINAL_REQUEST_REQUIRED', 'an unknown id is refused');
+    const gone = plain.orchestrator.registerOriginalRequest(asked);
+    assert(plain.orchestrator.forgetOriginalRequest(gone) && code(await plain.delegate(gone)) === 'ORIGINAL_REQUEST_REQUIRED', 'a forgotten id is refused');
+    const strict = await build({ require: true });
+    assert(code(await strict.delegate()) === 'ORIGINAL_REQUEST_REQUIRED' && code(await strict.parallel()) === 'ORIGINAL_REQUEST_REQUIRED' && strict.got.length === 0, 'with requireOriginalRequest, work without an id is refused');
+    assert((await strict.delegate(strict.orchestrator.registerOriginalRequest(asked))).success, 'and work with an id is not');
+    const noReview = await build({ review: false });
+    assert(status(await noReview.delegate(noReview.orchestrator.registerOriginalRequest(asked))) === 'completed', 'without a checker the rules decide, as before');
+
+    const before = process.cwd();
+    process.chdir(dir);
+    try {
+      assert(code(await createSwarmOrchestrator({ requireOriginalRequest: true }).execute('delegate_task', { targetAgent: 'x', taskPayload: { instruction: 'y' } }, { agentId: 'boss' })) === 'ORIGINAL_REQUEST_REQUIRED', 'createSwarmOrchestrator passes the setting on');
+    } finally { process.chdir(before); }
+
+    const broken = new QualityGateAgent({ aiReviewCallback: async () => { throw new Error('offline'); } });
+    const held = await broken.gate('result:x', { summary: 'A complete and well formed answer', total: 1 }, 'w', { originalRequest: asked });
+    assert(held.decision === 'quarantine', 'when the checker fails, the result is held back');
+
+    const store = new OriginalRequestStore(1);
+    store.register('x');
+    const throws = (fn: () => unknown) => { try { fn(); return false; } catch { return true; } };
+    assert(throws(() => store.register('y')) && throws(() => new OriginalRequestStore().register('  ')) && throws(() => new OriginalRequestStore().register('x'.repeat(200_001))), 'empty, too long, and too many requests are refused');
+
+    const goals: unknown[] = [];
+    const planner: PlannerFunction = async (goal) => [{ id: 't', description: goal, agent: 'e', action: 'execute', params: goal === asked ? { _subgoal: 'A part' } : {}, dependencies: [] }];
+    await runTeam(asked, [{ id: 'e', role: 'does it' }], { planner, executor: async (_a, _p, ctx) => { goals.push(ctx.metadata?.originalGoal, ctx.metadata?.goal); return { success: true, data: 1 }; } }, { maxDepth: 1 });
+    assert(goals.join('|') === `${asked}|A part`, 'runTeam: tasks of a sub-goal still get the original goal', goals.join('|'));
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+}
+
+// ============================================================================
 // MAIN
 // ============================================================================
 
@@ -917,6 +1146,7 @@ async function main() {
     await testSemaphoreFanOut();
     await testPipelineCompaction();
     await testRLMAdapter();
+    await testOriginalRequest();
   } finally {
     cleanTmp();
   }

@@ -97,6 +97,7 @@ export class OpenClawAdapter extends BaseAdapter {
             context: payload.handoff.context,
             constraints: payload.handoff.constraints,
             expectedOutput: payload.handoff.expectedOutput,
+            ...(payload.handoff.originalRequest === undefined ? {} : { originalRequest: payload.handoff.originalRequest }),
           },
           metadata: payload.handoff.metadata,
         };

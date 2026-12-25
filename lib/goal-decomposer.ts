@@ -149,6 +149,12 @@ export interface RunTeamOptions {
    */
   depth?: number;
   /**
+   * The goal of the whole run. Every task gets it as `context.metadata.originalGoal`,
+   * also tasks of a sub-goal. Set automatically.
+   * @internal
+   */
+  originalGoal?: string;
+  /**
    * Agent pool available for recursive sub-goal decomposition.
    * Must be provided when `maxDepth > 1`.
    */
@@ -683,6 +689,7 @@ export class TeamRunner extends EventEmitter {
             const childResult = await childRunner.run(childDag, {
               ...options,
               depth: currentDepth + 1,
+              originalGoal: options.originalGoal ?? dag.goal,
             });
 
             const result: AgentResult = {
@@ -725,7 +732,7 @@ export class TeamRunner extends EventEmitter {
             agentId: node.agent,
             taskId: node.id,
             sessionId,
-            metadata: { ...metadata, goal: dag.goal, layer: layers.indexOf(layer) },
+            metadata: { ...metadata, goal: dag.goal, originalGoal: options.originalGoal ?? dag.goal, layer: layers.indexOf(layer) },
           };
 
           try {
@@ -1013,6 +1020,7 @@ export async function runTeam(
   // Thread agents + decomposer into options so recursive sub-goal calls can use them
   const enrichedOptions: RunTeamOptions = {
     ...options,
+    originalGoal: goal,
     agents: options.agents ?? agents,
     subGoalDecomposer: options.subGoalDecomposer ?? decomposer,
   };

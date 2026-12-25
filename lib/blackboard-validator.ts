@@ -128,7 +128,16 @@ export type AIReviewCallback = (
   key: string,
   value: unknown,
   entryType: string,
-  context: { sourceAgent: string; validation: ValidationResult }
+  context: {
+    sourceAgent: string;
+    validation: ValidationResult;
+    /** The task that was handed over */
+    taskInstruction?: string;
+    /** The whole task with its context and constraints, when there is an original request */
+    task?: unknown;
+    /** What the person asked for; check that the result serves this, not only the task */
+    originalRequest?: string;
+  }
 ) => Promise<{
   approved: boolean;
   confidence: number;
@@ -350,11 +359,13 @@ export class BlackboardValidator {
   /**
    * Validate any entry by auto-detecting its type from the key prefix.
    * Also runs registered JSON Schema validation if a matching prefix exists.
+   * `metadata.entryType: 'result'` says that the value is an agent's result, whatever the key;
+   * `metadata.answer` is then the part of it that the rules look at.
    */
   validate(key: string, input: unknown, metadata?: Record<string, unknown>): ValidationResult {
     // As plain JSON: rules do not see what a Map or Set holds.
-    const { value } = packValue(input);
-    const entryType = this.detectEntryType(key, value);
+    const { value } = packValue(metadata?.['entryType'] === 'result' && 'answer' in metadata ? metadata['answer'] : input);
+    const entryType = metadata?.['entryType'] === 'result' ? 'result' : this.detectEntryType(key, value);
 
     let result: ValidationResult;
     switch (entryType) {
@@ -979,7 +990,12 @@ export class BlackboardValidator {
 
 export class QualityGateAgent {
   private validator: BlackboardValidator;
-  private quarantine: Map<string, { key: string; value: unknown; issues: ValidationIssue[]; submittedBy: string; timestamp: string }> = new Map();
+  /** Whether an `aiReviewCallback` is set */
+  get reviewsWithAI(): boolean {
+    return this.aiReviewEnabled;
+  }
+
+  private quarantine: Map<string, { key: string; value: unknown; issues: ValidationIssue[]; submittedBy: string; timestamp: string; forRequest?: boolean }> = new Map();
   private reviewCallback?: AIReviewCallback;
   private metrics = {
     totalChecked: 0,
@@ -1029,6 +1045,10 @@ export class QualityGateAgent {
    * - 'reject': do not write, return error to submitting agent
    * - 'quarantine': stored separately for human/senior-agent review
    * - 'needs_review': requires AI review (only if callback is set)
+   *
+   * With `metadata.originalRequest`, every entry goes to the AI review, also one
+   * that passes all rules: a good answer to the wrong question looks fine by the rules.
+   * `metadata.reviewTimeoutMs` limits how long the review may take; after that it counts as failed.
    */
   async gate(
     key: string,
@@ -1072,12 +1092,12 @@ export class QualityGateAgent {
       return { decision: 'reject', validation, reviewNotes, factCheck: facts.report };
     }
     if (facts.decision === 'quarantine') {
-      const qKey = this.addToQuarantine(key, value, validation.issues, sourceAgent);
+      const qKey = this.addToQuarantine(key, value, validation.issues, sourceAgent, typeof metadata?.['originalRequest'] === 'string');
       this.metrics.quarantined++;
       return { decision: 'quarantine', validation, quarantineKey: qKey, reviewNotes, ...(facts.report ? { factCheck: facts.report } : {}) };
     }
     const withFacts = <T extends QualityGateResult>(r: T): T => (facts.report ? { ...r, factCheck: facts.report } : r);
-    return withFacts(await this._gateAfterFacts(key, value, sourceAgent, validation, reviewNotes));
+    return withFacts(await this._gateAfterFacts(key, value, sourceAgent, validation, reviewNotes, metadata));
   }
 
   /** @internal — fact check step; `pass` when not configured, not applicable, or within the policy. */
@@ -1118,10 +1138,16 @@ export class QualityGateAgent {
     sourceAgent: string,
     validation: ValidationResult,
     reviewNotes: string[],
+    metadata?: Record<string, unknown>,
   ): Promise<QualityGateResult> {
+    const text = (field: string): string | undefined => (typeof metadata?.[field] === 'string' ? metadata[field] as string : undefined);
+    const taskInstruction = text('taskInstruction');
+    const originalRequest = text('originalRequest');
+    const clean = validation.passed && validation.score >= this.qualityThreshold;
+    const compare = originalRequest !== undefined && this.aiReviewEnabled;
 
     // Clean pass: no issues, high quality
-    if (validation.passed && validation.score >= this.qualityThreshold) {
+    if (clean && !compare) {
       this.metrics.approved++;
       reviewNotes.push(`Approved: score ${validation.score.toFixed(2)}, ${validation.rulesApplied.length} rules passed`);
       return {
@@ -1134,14 +1160,17 @@ export class QualityGateAgent {
     // Borderline: send for AI review if available
     if (this.aiReviewEnabled && this.reviewCallback) {
       this.metrics.aiReviewed++;
-      reviewNotes.push(`Borderline score ${validation.score.toFixed(2)} -- sending for AI review`);
+      reviewNotes.push(clean ? 'Sending for AI review against the original request' : `Borderline score ${validation.score.toFixed(2)} -- sending for AI review`);
 
       try {
-        const entryType = this.detectEntryType(key, value);
-        const aiResult = await this.reviewCallback(key, value, entryType, {
+        const entryType = metadata?.['entryType'] === 'result' ? 'result' : this.detectEntryType(key, value);
+        const review = this.reviewCallback(key, value, entryType, {
           sourceAgent,
           validation,
+          ...(taskInstruction !== undefined ? { taskInstruction } : {}),
+          ...(originalRequest !== undefined ? { originalRequest, task: metadata?.['task'] } : {}),
         });
+        const aiResult = metadata && 'reviewTimeoutMs' in metadata ? await within(review, metadata['reviewTimeoutMs']) : await review;
 
         reviewNotes.push(`AI review: ${aiResult.approved ? 'APPROVED' : 'REJECTED'} (confidence: ${aiResult.confidence.toFixed(2)})`);
         reviewNotes.push(`AI feedback: ${aiResult.feedback}`);
@@ -1149,7 +1178,7 @@ export class QualityGateAgent {
           reviewNotes.push(`Suggested fixes: ${aiResult.suggestedFixes.join('; ')}`);
         }
 
-        if (aiResult.approved && aiResult.confidence >= 0.6) {
+        if ((originalRequest !== undefined ? aiResult.approved === true : aiResult.approved) && aiResult.confidence >= 0.6) {
           this.metrics.approved++;
           return {
             decision: 'approve',
@@ -1159,7 +1188,7 @@ export class QualityGateAgent {
           };
         } else {
           // AI rejected or low confidence -- quarantine
-          const qKey = this.addToQuarantine(key, value, validation.issues, sourceAgent);
+          const qKey = this.addToQuarantine(key, value, validation.issues, sourceAgent, originalRequest !== undefined);
           this.metrics.quarantined++;
           return {
             decision: 'quarantine',
@@ -1178,9 +1207,9 @@ export class QualityGateAgent {
     // No AI review available or AI review failed -- quarantine or reject based on severity
     if (validation.passed) {
       // Passed rules but low quality score -- quarantine for review
-      const qKey = this.addToQuarantine(key, value, validation.issues, sourceAgent);
+      const qKey = this.addToQuarantine(key, value, validation.issues, sourceAgent, originalRequest !== undefined);
       this.metrics.quarantined++;
-      reviewNotes.push(`Quarantined: passed rules but score ${validation.score.toFixed(2)} below quality threshold ${this.qualityThreshold}`);
+      reviewNotes.push(clean ? 'Quarantined: not compared with the original request' : `Quarantined: passed rules but score ${validation.score.toFixed(2)} below quality threshold ${this.qualityThreshold}`);
       return {
         decision: 'quarantine',
         validation,
@@ -1200,9 +1229,10 @@ export class QualityGateAgent {
   }
 
   /**
-   * Get all quarantined entries for manual review.
+   * Get all quarantined entries for manual review. `forRequest` marks those held back
+   * after a comparison with the original request; keep their values from the agents.
    */
-  getQuarantined(): Array<{ quarantineId: string; key: string; value: unknown; issues: ValidationIssue[]; submittedBy: string; timestamp: string }> {
+  getQuarantined(): Array<{ quarantineId: string; key: string; value: unknown; issues: ValidationIssue[]; submittedBy: string; timestamp: string; forRequest?: boolean }> {
     return Array.from(this.quarantine.entries()).map(([id, entry]) => ({
       quarantineId: id,
       ...entry,
@@ -1301,7 +1331,7 @@ export class QualityGateAgent {
     }
   }
 
-  private addToQuarantine(key: string, value: unknown, issues: ValidationIssue[], submittedBy: string): string {
+  private addToQuarantine(key: string, value: unknown, issues: ValidationIssue[], submittedBy: string, forRequest = false): string {
     const id = `quarantine_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
     this.quarantine.set(id, {
       key,
@@ -1309,6 +1339,7 @@ export class QualityGateAgent {
       issues,
       submittedBy,
       timestamp: new Date().toISOString(),
+      ...(forRequest ? { forRequest } : {}),
     });
     return id;
   }
@@ -1319,4 +1350,12 @@ export class QualityGateAgent {
     if (/^code:|^source:|^file:/i.test(key)) return 'code';
     return 'generic';
   }
+}
+
+/** Rejects when `work` takes longer than `limit`, or two minutes when that is not a usable time. */
+function within<T>(work: Promise<T>, limit: unknown): Promise<T> {
+  const ms = typeof limit === 'number' && limit > 0 && limit < 2 ** 31 ? limit : 120_000;
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  return Promise.race([work, new Promise<never>((_, reject) => { timer = setTimeout(() => reject(new Error(`no answer within ${ms} ms`)), ms); })])
+    .finally(() => clearTimeout(timer));
 }
