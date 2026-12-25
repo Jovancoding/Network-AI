@@ -994,7 +994,9 @@ async function testOriginalRequest() {
       const n = () => h.got.length;
       let at = n();
       const forA = { instruction: 'Read it', context: { customer: 'A' } };
-      assert(good(await send(how, hid, 'sly', forA)) && good(await send(how, hid, 'sly', forA)) && n() === at + 1, `${how}: an approved result is used again for the same task`);
+      const first = await send(how, hid, 'sly', forA);
+      const again = await send(how, hid, 'sly', forA);
+      assert(good(first) && good(again) && n() === at + 1, `${how}: an approved result is used again for the same task`);
       const seen = h.reviews.at(-1)?.task as typeof forA | undefined;
       assert(seen?.instruction === 'Read it' && seen.context.customer === 'A', `${how}: the reviewer sees the whole task, as it was handed over`, JSON.stringify(seen));
       at = n();
