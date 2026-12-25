@@ -68,6 +68,7 @@ const SUITES = [
   'test-server-conformance.ts',
   'test-defence.ts',
   'test-legacy-shield.ts',
+  'test-ai-detector.ts',
   'test-adversarial.ts',
   'test-owasp.ts',
 ];

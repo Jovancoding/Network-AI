@@ -22,6 +22,12 @@ All paths are relative to the **data directory** (default: `./data/`, override w
 | `project-context.json` | `GoalDecomposer` | Active project metadata for LLM-assisted goal decomposition | Internal | No |
 | `backups/` | `EnvironmentManager` | Point-in-time snapshots created by `env backup create` | Sensitive | Same as source |
 
+## AI detector (in your home folder)
+
+| File / Directory | Created by | Purpose | Data class | Contains secrets? |
+|---|---|---|---|---|
+| `~/.network-ai/ai-detector.json` (or `--state <file>`) | `network-ai detect`, `detectAi()` | What earlier checks saw, and what you marked as yours. Mode 0600. Not written with `--no-save`. | Sensitive | No (startup commands only as hashes; a weak password in one could be guessed from them) |
+
 ## Perpetual Runtime (`data/perpetual/` and audit files)
 
 Created only when the operator uses the opt-in Perpetual Runtime (`network-ai perpetual …`). Keep everything under `data/perpetual/` outside the agents' writable paths — it is on the default guarded-path list.

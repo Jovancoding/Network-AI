@@ -268,6 +268,10 @@ network-ai incident verify --bundle evidence/ --pub op.pub   # check signature, 
 
 ---
 
+### 🔎 AI detector
+
+`network-ai detect` reports the AI tools on a Windows or Linux computer, the programs connected to AI services, and what was added to startup since the last check. It only looks, and changes no program and no setting. It cannot find every AI: an empty report means that nothing known was found. See [docs/ai-detector.md](docs/ai-detector.md).
+
 ## ⚡ Try in 60 Seconds
 
 ```bash

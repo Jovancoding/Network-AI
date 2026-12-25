@@ -20,6 +20,7 @@ import { LockedBlackboard } from '../lib/locked-blackboard';
 import { AuthGuardian } from '../index';
 import { FederatedBudget } from '../lib/federated-budget';
 import { EnvironmentManager } from '../lib/env-manager';
+import { detectAi, formatDetectorReport, trustDetected, untrustDetected } from '../lib/ai-detector';
 import { ClaudeHookBridge } from '../lib/claude-hooks';
 import { isLoopbackHost } from '../lib/http-guards';
 import {
@@ -871,6 +872,53 @@ program.command('doctor')
     }
 
     process.exit(exitCode);
+  });
+
+// ── detect ────────────────────────────────────────────────────────────────────
+
+const detectCmd = program.command('detect')
+  .description('Report the AI programs on this computer (Windows and Linux). Reads only: it stops and changes nothing')
+  .enablePositionalOptions()
+  .option('--state <file>', 'where earlier checks are remembered (default: ~/.network-ai/ai-detector.json)')
+  .option('--no-save', 'do not remember this check')
+  .option('--offline', 'do not look up the addresses of AI services in DNS (most connections are then not recognised)')
+  .action(async (opts: { state?: string; save: boolean; offline?: boolean }, cmd: Command) => {
+    const g = cmd.optsWithGlobals<{ json?: boolean }>();
+    try {
+      const report = await detectAi({ statePath: opts.state, save: opts.save, lookUpServices: opts.offline !== true });
+      print(g.json ? report : formatDetectorReport(report), g.json === true);
+      // A name lookup that got no answer must not hold the command open.
+      process.stdout.write('', () => process.exit(0));
+    } catch (err) {
+      return die(err instanceof Error ? err.message : String(err));
+    }
+  });
+
+detectCmd.command('trust <id>')
+  .description('Mark a finding of an earlier report as yours, so that it stops warning you')
+  .option('--state <file>', 'where earlier checks are remembered')
+  .action((id: string, _opts: { state?: string }, cmd: Command) => {
+    const g = cmd.optsWithGlobals<{ json?: boolean; state?: string }>();
+    try {
+      const title = trustDetected(id, { statePath: g.state });
+      if (title === null) return die(`no remembered report has the finding ${JSON.stringify(id)}; run "network-ai detect" for the ids`);
+      print(g.json ? { trusted: id, title } : `Marked as yours: ${title}`, g.json === true);
+    } catch (err) {
+      return die(err instanceof Error ? err.message : String(err));
+    }
+  });
+
+detectCmd.command('untrust <id>')
+  .description('Take back "trust"')
+  .option('--state <file>', 'where earlier checks are remembered')
+  .action((id: string, _opts: { state?: string }, cmd: Command) => {
+    const g = cmd.optsWithGlobals<{ json?: boolean; state?: string }>();
+    try {
+      if (!untrustDetected(id, { statePath: g.state })) return die(`${JSON.stringify(id)} was not marked as yours`);
+      print(g.json ? { untrusted: id } : `No longer marked as yours: ${id}`, g.json === true);
+    } catch (err) {
+      return die(err instanceof Error ? err.message : String(err));
+    }
   });
 
 // ── inspect ───────────────────────────────────────────────────────────────────
