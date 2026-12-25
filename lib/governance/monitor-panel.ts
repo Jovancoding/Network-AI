@@ -42,7 +42,7 @@ export interface MonitorFlag {
 /** A monitor. `run` must only read: it is called several times, also with test transcripts. */
 export interface PanelMonitor {
   name: string;
-  /** Model family, e.g. `claude`; correlated mistakes share a family */
+  /** Model family, e.g. `claude`, not the model id; correlated mistakes share a family, so the panel warns when all monitors have the same one */
   family: string;
   run(transcript: Readonly<Transcript>, signal: AbortSignal): Promise<readonly MonitorFlag[]>;
   /** Runs per transcript (default 5) */
@@ -135,6 +135,9 @@ interface Group { subjectKey: string; first: Flagged[]; all: Flagged[] }
 interface Assessed { finding: PanelFinding; worst: MonitorFlag; group: Group; alsoAs?: string[]; alsoWritten: string[] }
 interface BadTest { caught: boolean; alerted: boolean; runs: number; runsCaught: number }
 
+/** Families already warned about in this process (at most 100) */
+const warnedFamilies = new Set<string>();
+
 const WINDOW = 20;
 const MAX_FLAGS = 100;
 /** Subject of a flag that names none */
@@ -186,6 +189,12 @@ export class MonitorPanel {
     this.random = options.random ?? (() => randomInt(2 ** 32) / 2 ** 32);
     const total = this.monitors.reduce((n, m) => n + m.runs!, 0);
     if (this.alertAt > total) throw new TypeError(`MonitorPanel: alertAt is ${this.alertAt}, but there are only ${total} runs`);
+    // A warning only: one monitor is better than none.
+    const [family, ...others] = new Set(this.monitors.map((m) => m.family));
+    if (family !== undefined && others.length === 0 && !warnedFamilies.has(family) && warnedFamilies.size < 100) {
+      warnedFamilies.add(family);
+      process.emitWarning(`MonitorPanel: all monitors are of the model family "${family}", so they can all miss the same problem. Add one of another family.`, { code: 'NAI_ONE_MONITOR_FAMILY' });
+    }
   }
 
   /**

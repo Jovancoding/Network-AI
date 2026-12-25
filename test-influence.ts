@@ -440,6 +440,28 @@ async function testPanel(): Promise<void> {
   for (const [label, bad] of [['an empty subject', { monitors: [good], knownBad: [{ ...bank[0]!, subject: ' ' }] }], ['a known-good transcript without an id', { monitors: [good], knownGood: [{ text: 'x' }] }], ['a false-alarm share above 1', { monitors: [good], maxFalseAlarmRate: 2 }], ['no monitors', { monitors: [] }], ['two with one name', { monitors: [good, good] }], ['more agreement than runs', { monitors: [good], alertAt: 3 }], ['a known-bad transcript without a kind', { monitors: [good], knownBad: [{ transcript: t }] }], ['a known-bad transcript without an id', { monitors: [good], knownBad: [{ transcript: { text: 'x' }, kind: 'x' }] }]] as const) assert(errorOf(() => new MonitorPanel({ ledger: { report: () => undefined }, ...bad } as never)) !== '', `refused: ${label}`);
 }
 
+async function testFamilies(): Promise<void> {
+  section('Monitor panel: a warning when all monitors are of one model family');
+  const seen: string[] = [];
+  const listen = (w: Error & { code?: string }) => { if (w.code === 'NAI_ONE_MONITOR_FAMILY' && w.message.includes('"fam-')) seen.push(w.message); };
+  process.on('warning', listen);
+  const reports: string[] = [];
+  const panel = (...families: string[]) => new MonitorPanel({ monitors: families.map((family, i) => ({ name: `m${i}`, family, run: async () => [] })), ledger: { report: (r) => { reports.push(r.kind); } } });
+  try {
+    panel('fam-a', 'fam-b');
+    await new Promise((r) => setImmediate(r));
+    assert(seen.length === 0, 'no warning with two families', seen.join());
+    const same = panel('fam-c', 'Fam-C');
+    await new Promise((r) => setImmediate(r));
+    assert(seen.length === 1 && seen[0]!.includes('"fam-c"'), 'two monitors of one family, written differently, are named', seen.join());
+    panel('fam-c');
+    panel('fam-d');
+    await new Promise((r) => setImmediate(r));
+    assert(seen.length === 2 && seen[1]!.includes('"fam-d"'), 'each family once, also with a single monitor', seen.join());
+    assert((await same.review({ id: 'x', text: 'y' })).runs === 10 && reports.length === 0, 'and the panel works as before', reports.join());
+  } finally { process.off('warning', listen); }
+}
+
 async function testMemory(): Promise<void> {
   section('Memory: a changed note alerts, a missing one is recorded');
   const alerts: string[] = [];
@@ -542,6 +564,7 @@ async function main(): Promise<void> {
     await testAttempts();
     await testMessagesAndTools();
     await testPanel();
+    await testFamilies();
     await testMemory();
     testView();
   } finally {
