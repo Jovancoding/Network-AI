@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [8.5.0] - 2026-12-25
+
 ### Added
 - `MonitorPanel`: `knownGood` transcripts, `testKnownGood()`, and `maxFalseAlarmRate` measure false alarms, a known-bad transcript can name the `subject`, and `reliability()` also shows how often a monitor would have alerted you and how many single runs flagged the problem.
 - `SpreadDetector`: `onGap` tells you what could not be looked at or remembered, `maxPerSender` decides whose sentences are forgotten first when it is full, and `spreadGapToEvent()`.
