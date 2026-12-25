@@ -1738,6 +1738,10 @@ export {
 } from './lib/mcp-transport-sse';
 export type { McpToolProvider, McpSseServerOptions } from './lib/mcp-transport-sse';
 
+// Fixed agent identities for MCP connections
+export { McpIdentityRegistry, bindMcpIdentity, loadMcpAgents, mcpAgentIdentity } from './lib/mcp-identity';
+export type { McpAgentCredential, McpAgentIdentity, McpCaller } from './lib/mcp-identity';
+
 // MCP Streamable HTTP Transport — 2025 MCP spec (tools + resources + prompts)
 export {
   McpStreamableServer,

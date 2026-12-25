@@ -19,6 +19,7 @@
 
 import type { MCPToolDefinition, BlackboardToolResult } from './mcp-blackboard-tools';
 import type { McpToolProvider } from './mcp-transport-sse';
+import type { McpCaller } from './mcp-identity';
 import { PACKAGE_VERSION } from './package-version';
 
 // ============================================================================
@@ -190,14 +191,14 @@ export class ControlMcpTools implements McpToolProvider {
     return CONTROL_TOOL_DEFINITIONS;
   }
 
-  async call(toolName: string, args: Record<string, unknown>): Promise<BlackboardToolResult> {
+  async call(toolName: string, args: Record<string, unknown>, caller?: McpCaller): Promise<BlackboardToolResult> {
     try {
       switch (toolName) {
         case 'config_get':        return this._configGet(args);
         case 'config_set':        return this._configSet(args);
         case 'agent_list':        return this._agentList(args);
-        case 'agent_spawn':       return this._agentSpawn(args);
-        case 'agent_stop':        return this._agentStop(args);
+        case 'agent_spawn':       return this._agentSpawn(args, caller);
+        case 'agent_stop':        return this._agentStop(args, caller);
         case 'fsm_transition':    return this._fsmTransition(args);
         case 'orchestrator_info': return this._orchestratorInfo();
         default:
@@ -306,7 +307,7 @@ export class ControlMcpTools implements McpToolProvider {
     return { ok: true, tool: 'agent_list', data: { agents, count: agents.length } };
   }
 
-  private _agentSpawn(args: Record<string, unknown>): BlackboardToolResult {
+  private _agentSpawn(args: Record<string, unknown>, caller?: McpCaller): BlackboardToolResult {
     const agentId = String(args['agent_id'] ?? '');
     const taskKey = String(args['task_key'] ?? '');
     const instruction = String(args['instruction'] ?? '');
@@ -331,6 +332,7 @@ export class ControlMcpTools implements McpToolProvider {
       payload: extraPayload,
       spawnedAt: new Date().toISOString(),
       spawnedBy: 'mcp-control',
+      ...(caller ? { requestedBy: caller.identity.agentId } : {}),
       status: 'pending',
     };
 
@@ -353,7 +355,7 @@ export class ControlMcpTools implements McpToolProvider {
     };
   }
 
-  private _agentStop(args: Record<string, unknown>): BlackboardToolResult {
+  private _agentStop(args: Record<string, unknown>, caller?: McpCaller): BlackboardToolResult {
     const agentId = String(args['agent_id'] ?? '');
     const reason = String(args['reason'] ?? 'stopped via MCP control tool');
 
@@ -363,7 +365,10 @@ export class ControlMcpTools implements McpToolProvider {
 
     const stopKey = `agent:stop:${agentId}`;
     if (this._blackboard) {
-      this._blackboard.write(stopKey, JSON.stringify({ agentId, reason, stoppedAt: new Date().toISOString() }), 'mcp-control', 300, this._systemToken);
+      this._blackboard.write(stopKey, JSON.stringify({
+        agentId, reason, stoppedAt: new Date().toISOString(),
+        ...(caller ? { requestedBy: caller.identity.agentId } : {}),
+      }), 'mcp-control', 300, this._systemToken);
     }
 
     return {

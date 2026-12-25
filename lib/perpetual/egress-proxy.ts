@@ -45,6 +45,15 @@ export interface EgressRoute {
   /** Allowed upstream path prefixes (default: all) */
   pathPrefixes?: readonly string[];
   /**
+   * Request headers of the agent that may be passed on, besides `Accept` and
+   * `Content-Type`. `[]` passes only those two. Without this list, other
+   * headers pass too, and {@link EgressEvent.unlistedHeaders} names them.
+   * Claims such as `X-Forwarded-User` pass only when listed, or with
+   * {@link EgressProxyOptions.allowClaimHeaders}. The lease,
+   * cookies, `Authorization`, and connection headers never pass.
+   */
+  forwardHeaders?: readonly string[];
+  /**
    * Financial route: every request must carry a JSON body with a numeric amount
    * at `amountField` (dot path, in USD). Requests above `maxPerRequestUsd`, or
    * that would take a run past `maxPerRunUsd`, are refused here, outside the agent.
@@ -62,6 +71,11 @@ export interface EgressEvent {
   runId?: string;
   status?: number;
   reason?: string;
+  /**
+   * Names of agent headers that `forwardHeaders` does not list. Without a list they were passed on, except
+   * claims such as `X-Forwarded-User`, which are dropped unless `allowClaimHeaders` is on.
+   */
+  unlistedHeaders?: readonly string[];
 }
 
 /** Constructor options for {@link EgressProxy}. */
@@ -74,6 +88,14 @@ export interface EgressProxyOptions {
   /** Revocation check against the authority (e.g. `HttpLeaseTransport.isActive`); receives the lease's run id */
   isLeaseActive: (leaseId: string, runId?: string) => Promise<boolean>;
   routes: readonly EgressRoute[];
+  /**
+   * Turn off the protection against made-up claims (default false). Headers such
+   * as `X-Forwarded-User` and `X-HTTP-Method-Override` from the agent then pass on
+   * routes without {@link EgressRoute.forwardHeaders}, as they did up to 8.5. A
+   * service may believe that they come from you, or let such a header get around
+   * `methods` and `pathPrefixes`.
+   */
+  allowClaimHeaders?: boolean;
   /** How long a positive status check is cached (default 2 s) */
   statusCacheMs?: number;
   /** Max forwarded requests per lease per minute (default 120) */
@@ -125,6 +147,27 @@ const DROP_REQUEST_HEADERS = new Set([
   'host', 'authorization', 'cookie', 'proxy-authorization', 'proxy-connection', 'connection',
   'keep-alive', 'transfer-encoding', 'te', 'upgrade', 'trailer', 'content-length', LEASE_HEADER,
 ]);
+/** Passed on even when a route lists its own headers */
+const BASIC_REQUEST_HEADERS = new Set(['accept', 'content-type']);
+/** Sent by most HTTP clients; not worth reporting */
+const CLIENT_NOISE_HEADERS = new Set(['user-agent', 'accept-language', 'accept-encoding', 'sec-fetch-mode', 'cache-control', 'pragma']);
+/**
+ * Claims about who sent the request or which address it was sent to; some
+ * servers believe them. Passed on only when the route lists them.
+ */
+const CLAIM_REQUEST_HEADERS = new Set([
+  'forwarded', 'via', 'x-real-ip', 'x-client-ip', 'x-cluster-client-ip', 'true-client-ip', 'cf-connecting-ip',
+  'remote-user', 'x-remote-user', 'x-remote-addr', 'x-rewrite-url',
+]);
+const CLAIM_REQUEST_PREFIXES = ['x-forwarded-', 'x-original-', 'x-auth-request-'] as const;
+/** Ask the server for another method than the one checked here. Dropping one would change what the request does, so it is refused. */
+const METHOD_REQUEST_HEADERS = new Set(['x-http-method', 'x-http-method-override', 'x-method-override']);
+/** Many servers read `X_Api_Key` as `X-Api-Key`, so both are compared in one spelling */
+const canonicalHeader = (name: string): string => name.toLowerCase().replace(/_/g, '-');
+const isClaimHeader = (canonical: string): boolean =>
+  CLAIM_REQUEST_HEADERS.has(canonical) || CLAIM_REQUEST_PREFIXES.some((p) => canonical.startsWith(p));
+const PROXY_USER_AGENT = 'network-ai-egress-proxy';
+const HEADER_NAME = /^[A-Za-z0-9!#$%&'*+.^_`|~-]{1,128}$/;
 const DROP_RESPONSE_HEADERS = new Set(['set-cookie', 'connection', 'keep-alive', 'transfer-encoding', 'content-length', 'content-encoding']);
 /** Statuses whose response must not carry a body */
 const NULL_BODY_STATUS = new Set([204, 205, 304]);
@@ -132,7 +175,7 @@ const ROUTE_NAME = /^[A-Za-z0-9_.:-]{1,128}$/;
 
 /** Lease-gated, credential-injecting forward gateway. */
 export class EgressProxy {
-  private readonly routes = new Map<string, EgressRoute & { base: URL }>();
+  private readonly routes = new Map<string, EgressRoute & { base: URL; allowed?: ReadonlySet<string> }>();
   private readonly statusCache = new Map<string, number>();
   private readonly rate = new Map<string, number[]>();
   private readonly runSpend = new Map<string, number>();
@@ -149,6 +192,7 @@ export class EgressProxy {
     if (!Number.isInteger(k) || k < 1 || k > 16 || (k > 1 && (options.authorityPublicKeys?.length ?? 0) < k)) {
       throw new TypeError('EgressProxy: authorityThreshold must be between 1 and the number of authority keys');
     }
+    if (options.allowClaimHeaders !== undefined && typeof options.allowClaimHeaders !== 'boolean') throw new TypeError('EgressProxy: allowClaimHeaders must be a boolean');
     if (options.requirePqTls === true && !postQuantumTlsSupported()) {
       throw new Error(`EgressProxy: requirePqTls needs a Node.js build that offers ${PQ_TLS_GROUP} (OpenSSL 3.5+; this one has ${process.versions.openssl})`);
     }
@@ -166,7 +210,18 @@ export class EgressProxy {
         || !(fin.maxPerRunUsd >= 0 && Number.isFinite(fin.maxPerRunUsd)))) {
         throw new TypeError(`EgressProxy: route ${route.name} has an invalid financial limit`);
       }
-      this.routes.set(route.name, { ...route, base });
+      let allowed: Set<string> | undefined;
+      if (route.forwardHeaders !== undefined) {
+        const list: unknown = route.forwardHeaders;
+        if (!Array.isArray(list) || list.length > 256 || !list.every((h): h is string => typeof h === 'string' && HEADER_NAME.test(h))) {
+          throw new TypeError(`EgressProxy: route ${route.name} has invalid forwardHeaders`);
+        }
+        allowed = new Set([...BASIC_REQUEST_HEADERS, ...list.map((h) => h.toLowerCase())]);
+        const reserved = new Set([...DROP_REQUEST_HEADERS, ...(route.credential ? [canonicalHeader(route.credential.header)] : [])]);
+        const never = list.find((h) => reserved.has(canonicalHeader(h)));
+        if (never !== undefined) throw new TypeError(`EgressProxy: route ${route.name} cannot forward the agent's ${never} header`);
+      }
+      this.routes.set(route.name, { ...route, base, ...(allowed ? { allowed } : {}) });
       if (route.credential) this.credentialVersions.set(route.name, 1);
     }
   }
@@ -269,6 +324,8 @@ export class EgressProxy {
 
     const method = (req.method ?? 'GET').toUpperCase();
     if (!(route.methods ?? ['GET', 'POST']).includes(method)) return this.deny(res, 405, 'method not allowed', ctx);
+    const methodHeader = Object.keys(req.headers).find((h) => METHOD_REQUEST_HEADERS.has(canonicalHeader(h)) && !(route.allowed ? route.allowed.has(h) : this.options.allowClaimHeaders === true));
+    if (methodHeader !== undefined) return this.deny(res, 400, `header ${canonicalHeader(methodHeader)} not allowed`, ctx);
     if (rest.some((seg) => seg === '..' || seg === '.' || decodeURIComponent(seg).includes('/'))) return this.deny(res, 400, 'invalid path', ctx);
     const upstreamPath = `${route.base.pathname.replace(/\/$/, '')}/${rest.join('/')}`;
     if (route.pathPrefixes && !route.pathPrefixes.some((p) => upstreamPath.startsWith(p))) return this.deny(res, 403, 'path not allowed', ctx);
@@ -302,10 +359,26 @@ export class EgressProxy {
     }
 
     const headers: Record<string, string> = {};
+    const unlisted: string[] = [];
+    // A header named in Connection is meant for this hop only (RFC 9110, 7.6.1).
+    const hopOnly = new Set(String(req.headers['connection'] ?? '').toLowerCase().split(',').map((h) => h.trim()));
+    const reserved = new Set([...DROP_REQUEST_HEADERS, ...(route.credential ? [canonicalHeader(route.credential.header)] : [])]);
+    let unnamed = 0;
     for (const [key, value] of Object.entries(req.headers)) {
-      if (DROP_REQUEST_HEADERS.has(key.toLowerCase()) || value === undefined) continue;
+      const canonical = canonicalHeader(key);
+      // The agent never supplies the credential header, in any spelling.
+      if (reserved.has(canonical) || hopOnly.has(key) || value === undefined) continue;
+      const listed = route.allowed ? route.allowed.has(key) : BASIC_REQUEST_HEADERS.has(key);
+      if (!listed && !CLIENT_NOISE_HEADERS.has(key)) {
+        if (unlisted.length < 100) unlisted.push(key.slice(0, 64));
+        else unnamed++;
+      }
+      if (!listed && (route.allowed || (isClaimHeader(canonical) && this.options.allowClaimHeaders !== true))) continue;
       headers[key] = Array.isArray(value) ? value.join(', ') : value;
     }
+    if (unnamed > 0) unlisted.push(`(${unnamed} more)`);
+    // Some APIs refuse a request without one.
+    headers['user-agent'] ??= PROXY_USER_AGENT;
     const secrets: string[] = [];
     if (route.credential) {
       const value = route.credential.value();
@@ -348,7 +421,7 @@ export class EgressProxy {
     });
     const scrubbed = isTextual(outHeaders['content-type']) ? Buffer.from(scrub(raw.toString('utf8'), secrets), 'utf8') : raw;
     res.writeHead(upstream.status, { ...outHeaders, 'content-length': String(scrubbed.length) }).end(scrubbed);
-    this.emit({ outcome: 'forwarded', ...ctx, status: upstream.status });
+    this.emit({ outcome: 'forwarded', ...ctx, status: upstream.status, ...(unlisted.length > 0 ? { unlistedHeaders: unlisted } : {}) });
   }
 
   private tripwireIn(parts: readonly (string | Buffer)[]): string | null {

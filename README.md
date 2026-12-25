@@ -477,9 +477,32 @@ curl http://localhost:3001/tools    # full tool list
 - `agent_list` / `agent_spawn` / `agent_stop` — agent lifecycle
 - `fsm_transition` — write FSM state transitions to the blackboard
 
-Each tool takes an `agent_id` parameter, recorded as the source agent of every write. The MCP server's trust boundary is transport authentication (the bearer secret over SSE/HTTP, or local stdio): once a client is admitted, the server writes on its behalf with a server-held random identity, so any `agent_id` works and no shared token needs to be known. Caller-supplied `agent_token` values are ignored over MCP. In-process TypeScript code keeps per-agent tokens and namespaces via `registerAgent()`.
+Each tool takes an `agent_id` parameter, recorded as the source agent of every write. The MCP server's trust boundary is transport authentication (the bearer secret over SSE/HTTP, or local stdio): once a client is admitted, the server writes on its behalf with a server-held random identity, so any `agent_id` works and no shared token needs to be known. Caller-supplied `agent_token` values are ignored over MCP. To tie each agent to one name, see below. In-process TypeScript code keeps per-agent tokens and namespaces via `registerAgent()`.
 
 Options: `--no-budget`, `--no-token`, `--no-control`, `--ceiling <n>`, `--board <name>`, `--audit-log <path>`.
+
+**One fixed name per agent** (from 8.6). With a shared secret, a client can use any `agent_id`. If several agents use the server, give each its own secret, and the server decides the name:
+
+```bash
+# Make a secret for one agent, and the hash that goes into the file
+node -e "const c=require('crypto'),s=c.randomBytes(32).toString('hex');console.log('secret      ',s);console.log('secretSha256',c.createHash('sha256').update(s).digest('hex'))"
+
+npx -y -p network-ai@8.5.0 network-ai-server --port 3001 --agents-file agents.json
+```
+
+```json
+[
+  { "agentId": "researcher", "secretSha256": "<64 hex characters>", "tools": ["blackboard_read", "blackboard_write", "context_pack"] },
+  { "agentId": "reviewer", "secretSha256": "<64 hex characters>" }
+]
+```
+
+- Each client sends its own secret as the bearer token, also for `GET /tools`. A call with another `agent_id` is refused, and a missing one is filled in. `token_create` therefore issues tokens only for the caller. In `agent_spawn` and `agent_stop`, `agent_id` names the other agent, and the task or stop record says who asked (`requestedBy`).
+- Names have up to 64 letters, digits, `_`, or `-`.
+- `tools` limits what an agent can list and call. Without it the agent can use every tool, including `config_set`, `budget_reset`, and `agent_stop`, so set it for agents that should only work.
+- `--agents-file` replaces the shared secret; the server does not start with both. Keep the file where agents cannot write.
+- Over stdio, use `--stdio --agent researcher --agent-tools blackboard_read,blackboard_write`. This helps only if the agent cannot change the command that starts the server.
+- In TypeScript, pass `agents` instead of `secret` to `McpSseServer` or `McpStreamableServer`. Resources and prompts that you register there are open to every agent.
 
 ---
 

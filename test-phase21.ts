@@ -1,7 +1,8 @@
 /**
  * test-phase21.ts — edge boundaries: command rules matched per argument,
  * open-ended interpreter rules, git option injection, proof binding, files
- * reached through links, and the strict-mode blackboard and CORS defaults.
+ * reached through links, the strict-mode blackboard and CORS defaults, and
+ * fixed agent names for MCP connections.
  *
  * File-symlink cases need a privilege on Windows; directory cases use
  * junctions there and run everywhere.
@@ -21,6 +22,12 @@ import { FileJobStore, type JobRecord } from './lib/job-queue';
 import { AgentVCR } from './lib/agent-vcr';
 import { EnvironmentManager } from './lib/env-manager';
 import { LockedBlackboard } from './lib/locked-blackboard';
+import { createHash, randomBytes } from 'crypto';
+import type * as http from 'http';
+import { McpCombinedBridge, McpSseServer } from './lib/mcp-transport-sse';
+import { McpStreamableServer } from './lib/mcp-transport-http';
+import { ControlMcpTools } from './lib/mcp-tools-control';
+import { bindMcpIdentity, loadMcpAgents, mcpAgentIdentity, McpIdentityRegistry, type McpAgentCredential } from './lib/mcp-identity';
 
 let passed = 0;
 let failed = 0;
@@ -372,6 +379,142 @@ function testCors(): void {
   }
 }
 
+type Rpc = { result?: { tools?: { name: string }[]; content?: { text: string }[] }; error?: { message: string } };
+
+async function testMcpIdentity(): Promise<void> {
+  section('An MCP connection acts under one fixed agent name');
+  const secretOf = (): string => randomBytes(24).toString('hex');
+  const alice = secretOf();
+  const bob = secretOf();
+  const board = new Map<string, { value: unknown; by: string }>();
+  const calls: { tool: string; args: Record<string, unknown> }[] = [];
+  const bridge = new McpCombinedBridge('t');
+  const tool = (name: string) => ({ name, description: name, inputSchema: { type: 'object' as const, properties: {} } });
+  bridge.register({
+    getDefinitions: () => [tool('note'), tool('token_create'), tool('config_set')] as never,
+    call: async (name, args) => { calls.push({ tool: name, args }); return { ok: true, tool: name, data: args }; },
+  });
+  bridge.register(new ControlMcpTools({
+    config: {} as never,
+    blackboard: { write: (k: string, value: unknown, by: string) => { board.set(k, { value, by }); return {}; }, read: () => null } as never,
+  }));
+  const agents: McpAgentCredential[] = [
+    { agentId: 'alice', secret: alice },
+    { agentId: 'bob', secretSha256: createHash('sha256').update(bob).digest('hex'), tools: ['note'] },
+  ];
+
+  for (const [name, server] of [
+    ['McpSseServer', new McpSseServer(bridge, { port: 0, agents, heartbeatMs: 0 })],
+    ['McpStreamableServer', new McpStreamableServer(bridge, { port: 0, agents, heartbeatMs: 0 })],
+  ] as const) {
+    calls.length = 0;
+    board.clear();
+    await server.listen();
+    const port = ((server as unknown as { _server: http.Server })._server.address() as { port: number }).port;
+    const post = async (secret: string, method: string, params?: unknown, headers: Record<string, string> = {}): Promise<{ status: number; rpc: Rpc }> => {
+      const r = await fetch(`http://127.0.0.1:${port}/mcp`, { method: 'POST', headers: { Authorization: `Bearer ${secret}`, ...headers }, body: JSON.stringify({ jsonrpc: '2.0', id: 1, method, params }) });
+      const text = await r.text();
+      return { status: r.status, rpc: JSON.parse(text.startsWith('event:') ? text.slice(text.indexOf('data: ') + 6) : text) as Rpc };
+    };
+    const call = (secret: string, toolName: string, args?: unknown, headers?: Record<string, string>) => post(secret, 'tools/call', { name: toolName, arguments: args }, headers);
+    try {
+      await call(alice, 'note', { agent_id: 'alice', text: 'a' });
+      await call(alice, 'note', { text: 'b' });
+      await call(alice, 'note');
+      assert(calls.length === 3 && calls.every((c) => c.args['agent_id'] === 'alice'), `${name}: every call carries the name of the connection`, JSON.stringify(calls));
+      const refused = [
+        await call(alice, 'note', { agent_id: 'bob' }), await call(alice, 'note', { agent_id: ['alice'] }), await call(alice, 'note', { agent_id: 'Alice' }),
+        await call(alice, 'note', { agent_id: 'alice', agentId: 'bob' }), await call(alice, 'token_create', { agent_id: 'bob' }), await call(alice, 'note', [1]),
+        await call(alice, 'note', { agent_id: 'bob' }, { Accept: 'text/event-stream' }),
+      ];
+      assert(refused.every((r) => r.rpc.error !== undefined) && calls.length === 3, `${name}: another name never reaches a tool`, JSON.stringify(refused));
+
+      await call(alice, 'agent_spawn', { agent_id: 'carol', task_key: 'task:1', instruction: 'go', requested_by: 'bob', requestedBy: 'bob' });
+      await call(alice, 'agent_stop', { agent_id: 'carol' });
+      const task = JSON.parse(String(board.get('task:1')?.value ?? '{}')) as Record<string, unknown>;
+      const stop = JSON.parse(String(board.get('agent:stop:carol')?.value ?? '{}')) as Record<string, unknown>;
+      assert(task['agentId'] === 'carol' && task['requestedBy'] === 'alice' && stop['requestedBy'] === 'alice', `${name}: tools that act on another agent keep it and record the caller`, JSON.stringify([task, stop]));
+
+      const listed = (await post(bob, 'tools/list')).rpc.result?.tools?.map((t) => t.name);
+      const limited = await call(bob, 'config_set', { key: 'x' });
+      assert(JSON.stringify(listed) === '["note"]' && limited.rpc.error !== undefined && (await call(bob, 'note')).rpc.error === undefined && calls.at(-1)!.args['agent_id'] === 'bob', `${name}: an agent sees and calls only its own tools`, JSON.stringify([listed, limited]));
+      assert(((await post(alice, 'tools/list')).rpc.result?.tools?.length ?? 0) > 3, `${name}: without a tool list, all tools`);
+      const toolsPage = async (h: Record<string, string>) => fetch(`http://127.0.0.1:${port}/tools`, { headers: h });
+      assert((await toolsPage({})).status === 401 && ((await (await toolsPage({ Authorization: `Bearer ${bob}` })).json()) as { count: number }).count === 1, `${name}: GET /tools shows an agent its own tools`);
+      assert((await post(secretOf(), 'tools/list')).status === 401 && (await post(agents[1]!.secretSha256!, 'tools/list')).status === 401, `${name}: an unknown secret, or the hash of one, is refused`);
+
+      if (name === 'McpSseServer') {
+        const stop1 = new AbortController();
+        const seen: Record<string, string> = { alice: '', bob: '' };
+        const readers = await Promise.all(([['alice', alice], ['bob', bob]] as const).map(async ([who, s]) => {
+          const r = await fetch(`http://127.0.0.1:${port}/sse`, { headers: { Authorization: `Bearer ${s}` }, signal: stop1.signal });
+          // Wrapped, so that awaiting the connection does not await the end of the stream.
+          return { done: (async () => { for await (const chunk of r.body as unknown as AsyncIterable<Uint8Array>) seen[who] += Buffer.from(chunk).toString(); })().catch(() => undefined) };
+        }));
+        await call(alice, 'note', { text: 'for-alice-only' });
+        await call(bob, 'note', { text: 'for-bob-only' });
+        for (let i = 0; i < 100 && !(seen['alice']!.includes('for-alice-only') && seen['bob']!.includes('for-bob-only')); i++) await new Promise((r) => setTimeout(r, 20));
+        stop1.abort();
+        await Promise.all(readers.map((r) => r.done));
+        assert(seen['alice']!.includes('for-alice-only') && !seen['alice']!.includes('for-bob-only') && seen['bob']!.includes('for-bob-only') && !seen['bob']!.includes('for-alice-only'), 'call events go only to the agent that called', JSON.stringify(seen));
+      }
+    } finally { await server.close(); }
+  }
+
+  // Proofs are checked for the name of the connection, against the arguments as it sent them.
+  const checks: { agentId: string; args: Record<string, unknown>; proof: unknown }[] = [];
+  const gated = new McpCombinedBridge('g');
+  gated.register({ getDefinitions: () => [tool('agent_stop'), tool('note')] as never, call: async (name, args) => ({ ok: true, tool: name, data: args }) });
+  gated.useProofGate({ gateTools: () => undefined, requiresProof: () => true, check: async (c: { agentId: string; args: Record<string, unknown>; proof: unknown }) => { checks.push(c); return { allowed: true }; } } as never);
+  for (const server of [new McpSseServer(gated, { port: 0, agents, heartbeatMs: 0 }), new McpStreamableServer(gated, { port: 0, agents, heartbeatMs: 0 })]) {
+    await server.listen();
+    const port = ((server as unknown as { _server: http.Server })._server.address() as { port: number }).port;
+    for (const params of [{ name: 'agent_stop', arguments: { agent_id: 'carol', __proof: 'p' } }, { name: 'note', arguments: { text: 'x', __proof: 'p' } }]) {
+      await (await fetch(`http://127.0.0.1:${port}/mcp`, { method: 'POST', headers: { Authorization: `Bearer ${alice}` }, body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/call', params }) })).text();
+    }
+    await server.close();
+  }
+  assert(checks.length === 4 && checks.every((c) => c.agentId === 'alice' && c.proof === 'p') && JSON.stringify(checks.map((c) => c.args)) === JSON.stringify([{ agent_id: 'carol' }, { text: 'x' }, { agent_id: 'carol' }, { text: 'x' }]), 'a proof is checked for the fixed name and the arguments as sent', JSON.stringify(checks));
+  board.clear();
+  await bridge.handleRPC({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: 'agent_stop', arguments: { agent_id: 'carol', requested_by: 'bob' } } });
+  assert(!String(board.get('agent:stop:carol')?.value).includes('bob'), 'without a fixed name, a caller cannot claim one in the record');
+
+  const bad: (() => unknown)[] = [
+    () => new McpSseServer(bridge, { secret: secretOf(), agents }), () => new McpStreamableServer(bridge, { secret: secretOf(), agents }),
+    () => new McpSseServer(bridge, { agents: [] }), () => new McpIdentityRegistry([{ agentId: 'a', secret: 'short' }]),
+    () => new McpIdentityRegistry([{ agentId: 'a' }]), () => new McpIdentityRegistry([{ agentId: 'a', secret: alice, secretSha256: 'a'.repeat(64) }]),
+    () => new McpIdentityRegistry([{ agentId: 'a', secret: alice }, { agentId: 'a', secret: bob }]),
+    () => new McpIdentityRegistry([{ agentId: 'a', secret: alice }, { agentId: 'b', secretSha256: createHash('sha256').update(alice).digest('hex').toUpperCase() }]),
+    () => mcpAgentIdentity(''), () => mcpAgentIdentity('al.ice'), () => mcpAgentIdentity('a'.repeat(65)), () => mcpAgentIdentity('--stdio'), () => mcpAgentIdentity('a\nb'), () => mcpAgentIdentity('a', ['']), () => mcpAgentIdentity('a', 'note' as never),
+  ];
+  const slipped = bad.map((f, i) => (threw(f) instanceof TypeError ? -1 : i)).filter((i) => i >= 0);
+  assert(slipped.length === 0, 'unsafe settings are refused: both kinds of secret, weak or shared secrets, duplicate or invalid names', slipped.join());
+  const own = { jsonrpc: '2.0' as const, id: 1, method: 'tools/call', params: { name: 'note', arguments: { agent_id: '' } } };
+  const bound = bindMcpIdentity(own, mcpAgentIdentity('alice'));
+  assert('request' in bound && (bound.request.params as typeof own.params).arguments.agent_id === 'alice' && own.params.arguments.agent_id === '', 'the request of the caller is not changed');
+
+  const dir = tmp();
+  const file = path.join(dir, 'agents.json');
+  const hash = createHash('sha256').update(alice).digest('hex');
+  const load = (v: unknown): unknown => { fs.writeFileSync(file, JSON.stringify(v)); return loadMcpAgents(file); };
+  fs.writeFileSync(file, '\uFEFF' + JSON.stringify([{ agentId: 'alice', secretSha256: hash, tools: ['note'] }]));
+  assert(loadMcpAgents(file)[0]!.agentId === 'alice', 'an agents file is read, also with a byte order mark');
+  assert([[{ agentId: 'a', secret: alice }], [{ agentId: 'a', secretSha256: hash, tool: ['note'] }], [{ agentId: 'a', secretSha256: hash, tools: null }], {}, [null]].every((v) => threw(() => load(v)) !== null), 'a plain secret, a misspelled field, or a wrong shape in it is refused');
+
+  load([{ agentId: 'alice', secretSha256: hash }]);
+  const env: NodeJS.ProcessEnv = { ...process.env, NETWORK_AI_MCP_SECRET: '' };
+  const cli = (args: string[], input = '', over: NodeJS.ProcessEnv = {}) =>
+    spawnSync(process.execPath, ['-r', 'ts-node/register/transpile-only', path.join(__dirname, 'bin', 'mcp-server.ts'), ...args, '--no-audit'], { cwd: __dirname, encoding: 'utf8', timeout: 60_000, input, env: { ...env, ...over } });
+  const line = (args: Record<string, unknown>, name = 'budget_spend') => JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name, arguments: args } }) + '\n';
+  const stdio = cli(['--stdio', '--agent=alice', '--agent-tools', 'budget_spend, budget_status'], line({ agent_id: 'bob', tokens: 1 }) + line({}, 'config_get') + line({ tokens: 5 }));
+  const out = stdio.stdout.trim().split('\n').map((l) => { try { return JSON.parse(l) as Rpc; } catch { return {}; } });
+  assert(out.filter((r) => r.error).length === 2 && out.some((r) => r.result?.content?.[0]?.text.includes('"ok":true')), 'network-ai-server --stdio --agent holds the connection to one name and its tools', stdio.stdout + stdio.stderr.slice(-300));
+  const wrong = [cli(['--agent', 'alice']), cli(['--stdio', '--agents-file', file]), cli(['--stdio', '--agent']), cli(['--stdio', '--agent-tools', 'a']), cli(['--agents-file', file], '', { NETWORK_AI_MCP_SECRET: alice }),
+    cli([`--agents-file=${file}`], '', { NETWORK_AI_MCP_SECRET: alice }), cli(['--stdio', '--agent', 'alice', '--agent-tool', 'a']), cli(['--stdio', '--agent', 'alice', '--agent-tools=']), cli(['--secret', '--agents-file', file]),
+    cli(['--stdio', '--board', '--agent', 'alice']), cli(['--stdio', '-agent', 'alice']), cli(['--stdio', '--Agent', 'alice']), cli(['--stdio', '--agent', 'alice', '--agent', 'bob'])];
+  assert(wrong.every((r) => r.status === 1 && r.stderr.includes('ERROR')), 'the server does not start with settings that would leave the name open', wrong.map((r) => r.status).join());
+}
+
 function testProgramPath(): void {
   section('A program named without a path comes only from PATH');
   const windows = process.platform === 'win32';
@@ -458,6 +601,7 @@ async function main(): Promise<void> {
   await testStores(fileLinks);
   testBlackboard();
   testCors();
+  await testMcpIdentity();
   testProgramPath();
   for (const d of dirs) fs.rmSync(d, { recursive: true, force: true });
   process.stdout.write(`\n${passed} passed, ${failed} failed\n`);

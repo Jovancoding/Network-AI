@@ -45,6 +45,8 @@ import type { ProofGate } from './asi/proof-gate';
 import type { FormalProof } from './asi/types';
 import { isAsiEnforcing } from './asi/config';
 import { PACKAGE_VERSION } from './package-version';
+import { handleWithIdentity, McpIdentityRegistry } from './mcp-identity';
+import type { McpAgentCredential, McpAgentIdentity, McpCaller } from './mcp-identity';
 import { bearerToken, createHardenedServer, matchesSecret, parseJsonObject, parseRequestTarget, readRequestBody, RequestBodyTooLargeError, secretDigest } from './server-guards';
 
 // Lazy-loaded network modules — deferred so that importing this file does not
@@ -74,7 +76,8 @@ function requireHttps(): typeof import('node:https') {
  */
 export interface McpToolProvider {
   getDefinitions(): MCPToolDefinition[];
-  call(toolName: string, args: Record<string, unknown>): Promise<BlackboardToolResult>;
+  /** `caller` is set when the connection has a fixed identity */
+  call(toolName: string, args: Record<string, unknown>, caller?: McpCaller): Promise<BlackboardToolResult>;
 }
 
 // ============================================================================
@@ -139,9 +142,10 @@ export class McpCombinedBridge {
 
   /**
    * Handle a single JSON-RPC 2.0 request. Never rejects — errors are encoded
-   * in the response `error` field.
+   * in the response `error` field. The transport passes `caller` when the
+   * connection has a fixed identity; proofs are then checked for that agent.
    */
-  async handleRPC(request: McpJsonRpcRequest): Promise<McpJsonRpcResponse> {
+  async handleRPC(request: McpJsonRpcRequest, caller?: McpCaller): Promise<McpJsonRpcResponse> {
     if (!request || request.jsonrpc !== '2.0') {
       return this._error(null, McpErrorCode.InvalidRequest, 'Invalid JSON-RPC 2.0 request');
     }
@@ -194,10 +198,10 @@ export class McpCombinedBridge {
             proof = __proof as FormalProof;
           }
           if (this._proofGate?.requiresProof(toolName)) {
-            const denied = await this._checkProof(toolName, toolArgs, proof);
+            const denied = await this._checkProof(toolName, toolArgs, proof, caller);
             if (denied) return this._error(id, McpErrorCode.InvalidRequest, denied);
           }
-          const result = await provider.call(toolName, toolArgs);
+          const result = await provider.call(toolName, toolArgs, caller);
           return this._ok(id, {
             content: [{ type: 'text', text: JSON.stringify(result) }],
             isError: !result.ok,
@@ -221,8 +225,14 @@ export class McpCombinedBridge {
   }
 
   /** Returns the denial message, or `null` when the call may proceed. */
-  private async _checkProof(tool: string, args: Record<string, unknown>, proof: FormalProof | undefined): Promise<string | null> {
-    const agentId = typeof args['agentId'] === 'string' ? args['agentId'] : 'mcp-client';
+  private async _checkProof(tool: string, args: Record<string, unknown>, proof: FormalProof | undefined, caller?: McpCaller): Promise<string | null> {
+    let agentId = typeof args['agentId'] === 'string' ? args['agentId'] : 'mcp-client';
+    if (caller) {
+      agentId = caller.identity.agentId;
+      // The proof covers what the client sent, without a name that the server filled in.
+      const { __proof: _omit, ...sent } = caller.sentArguments;
+      args = sent;
+    }
     const decision = await this._proofGate!.check({ tool, args, agentId, proof });
     return decision.allowed ? null : `ASI strict mode: ${decision.violation ?? 'formal proof required'}`;
   }
@@ -279,6 +289,11 @@ export interface McpSseServerOptions {
    * Load from the `NETWORK_AI_MCP_SECRET` environment variable in production.
    */
   secret?: string;
+  /**
+   * One secret per agent, in place of `secret`. Each connection then acts under
+   * its own fixed name: a tool call with another `agent_id` is refused.
+   */
+  agents?: readonly McpAgentCredential[];
 }
 
 /**
@@ -293,15 +308,21 @@ export interface McpSseServerOptions {
  * No external packages required — built on Node.js `node:http`.
  */
 export class McpSseServer {
-  private readonly _bridge: { handleRPC(req: McpJsonRpcRequest): Promise<McpJsonRpcResponse>; name?: string; allDefinitions?: () => MCPToolDefinition[] };
-  private readonly _opts: Required<McpSseServerOptions>;
+  private readonly _bridge: { handleRPC(req: McpJsonRpcRequest, caller?: McpCaller): Promise<McpJsonRpcResponse>; name?: string; allDefinitions?: () => MCPToolDefinition[] };
+  private readonly _opts: Required<Omit<McpSseServerOptions, 'agents'>>;
+  private readonly _identities: McpIdentityRegistry | null;
   private _server!: http.Server;
-  private readonly _sseClients: Set<http.ServerResponse> = new Set();
+  /** Open streams, each with the agent it belongs to (`null` without identities) */
+  private readonly _sseClients: Map<http.ServerResponse, McpAgentIdentity | null> = new Map();
 
   constructor(
-    bridge: { handleRPC(req: McpJsonRpcRequest): Promise<McpJsonRpcResponse>; name?: string; allDefinitions?: () => MCPToolDefinition[] },
+    bridge: { handleRPC(req: McpJsonRpcRequest, caller?: McpCaller): Promise<McpJsonRpcResponse>; name?: string; allDefinitions?: () => MCPToolDefinition[] },
     options: McpSseServerOptions = {}
   ) {
+    if (options.agents !== undefined && options.secret) {
+      throw new TypeError('McpSseServer: use either agents or secret; with a shared secret a client could still choose any name');
+    }
+    this._identities = options.agents !== undefined ? new McpIdentityRegistry(options.agents) : null;
     this._bridge = bridge;
     this._opts = {
       port: options.port ?? 3001,
@@ -317,7 +338,7 @@ export class McpSseServer {
     // An empty secret would allow every unauthenticated request through
     // (CWE-306/CWE-862). Callers must supply a non-empty secret for SSE
     // mode; for local stdio use McpStdioTransport instead.
-    if (!this._opts.secret) {
+    if (!this._opts.secret && !this._identities) {
       return Promise.reject(new Error(
         'McpSseServer requires a non-empty secret. ' +
         'Set McpSseServerOptions.secret or the NETWORK_AI_MCP_SECRET env var. ' +
@@ -340,7 +361,7 @@ export class McpSseServer {
 
   /** Stop the server and close all SSE streams. */
   close(): Promise<void> {
-    for (const client of this._sseClients) {
+    for (const client of this._sseClients.keys()) {
       try { client.end(); } catch { /* ignore */ }
     }
     this._sseClients.clear();
@@ -365,8 +386,13 @@ export class McpSseServer {
    * Useful for pushing agent status updates, budget alerts, etc.
    */
   broadcast(eventName: string, data: unknown): void {
+    this._send(eventName, data, () => true);
+  }
+
+  private _send(eventName: string, data: unknown, to: (identity: McpAgentIdentity | null) => boolean): void {
     const msg = `event: ${eventName}\ndata: ${JSON.stringify(data)}\n\n`;
-    for (const client of this._sseClients) {
+    for (const [client, identity] of this._sseClients) {
+      if (!to(identity)) continue;
       try { client.write(msg); } catch { /* client disconnected */ }
     }
   }
@@ -381,9 +407,17 @@ export class McpSseServer {
    * (CWE-306 / CWE-862 — incomplete fix guard: empty secret must never grant access.)
    */
   private _isAuthorized(req: http.IncomingMessage): boolean {
+    if (this._identities) return this._identities.authenticate(req) !== null;
     if (!this._opts.secret) return false; // fail closed — no secret → deny all
     // Constant-time comparison of SHA-256 digests (GHSA-mv6j-6w7m-f6w2).
     return matchesSecret(bearerToken(req), secretDigest(this._opts.secret));
+  }
+
+  /** Who sent the request: an agent, or `identity: null` for the shared secret. `null` when it proves neither. */
+  private _authenticate(req: http.IncomingMessage): { identity: McpAgentIdentity | null } | null {
+    if (!this._identities) return this._isAuthorized(req) ? { identity: null } : null;
+    const identity = this._identities.authenticate(req);
+    return identity ? { identity } : null;
   }
 
   private _unauthorized(res: http.ServerResponse): void {
@@ -424,22 +458,24 @@ export class McpSseServer {
     }
 
     if (req.method === 'GET' && (path === '/sse' || path === '/')) {
-      if (!this._isAuthorized(req)) { this._unauthorized(res); return; }
-      this._handleSse(req, res);
+      const who = this._authenticate(req);
+      if (!who) { this._unauthorized(res); return; }
+      this._handleSse(req, res, who.identity);
     } else if (req.method === 'POST' && (path === '/mcp' || path === '/')) {
-      if (!this._isAuthorized(req)) { this._unauthorized(res); return; }
-      this._handlePost(req, res);
+      const who = this._authenticate(req);
+      if (!who) { this._unauthorized(res); return; }
+      this._handlePost(req, res, who.identity);
     } else if (req.method === 'GET' && path === '/health') {
       this._handleHealth(res);
     } else if (req.method === 'GET' && path === '/tools') {
-      this._handleTools(res);
+      this._handleTools(req, res);
     } else {
       res.writeHead(404, { 'Content-Type': 'application/json' });
       res.end(JSON.stringify({ error: 'Not found', endpoints: ['/', '/sse', '/mcp', '/health', '/tools'] }));
     }
   }
 
-  private _handleSse(req: http.IncomingMessage, res: http.ServerResponse): void {
+  private _handleSse(req: http.IncomingMessage, res: http.ServerResponse, identity: McpAgentIdentity | null): void {
     res.writeHead(200, {
       'Content-Type': 'text/event-stream',
       'Cache-Control': 'no-cache',
@@ -450,7 +486,7 @@ export class McpSseServer {
     // MCP SSE protocol: send endpoint URL so client knows where to POST
     res.write(`event: endpoint\ndata: /mcp\n\n`);
 
-    this._sseClients.add(res);
+    this._sseClients.set(res, identity);
 
     // Heartbeat keeps the connection alive through proxies/load balancers
     let heartbeat: ReturnType<typeof setInterval> | null = null;
@@ -466,18 +502,20 @@ export class McpSseServer {
     });
   }
 
-  private _handlePost(req: http.IncomingMessage, res: http.ServerResponse): void {
+  private _handlePost(req: http.IncomingMessage, res: http.ServerResponse, identity: McpAgentIdentity | null): void {
     // Shared size-capped reader and JSON-object parser (lib/server-guards.ts).
     void readRequestBody(req, 4 * 1024 * 1024).then(async (raw) => {
       try {
         const rpc = parseJsonObject(raw.toString('utf8')) as unknown as McpJsonRpcRequest;
-        const response = await this._bridge.handleRPC(rpc);
+        const response = await handleWithIdentity(rpc, identity, (r, caller) => this._bridge.handleRPC(r, caller));
         res.writeHead(200, { 'Content-Type': 'application/json' });
         res.end(JSON.stringify(response));
 
-        // Optionally broadcast the call as an event to SSE clients
+        // Tell the SSE clients about the call. With identities, only the caller's own
+        // streams: the arguments are not meant for other agents.
         if (this._sseClients.size > 0 && rpc.method === 'tools/call') {
-          this.broadcast('tool_called', { method: rpc.method, params: rpc.params, ts: Date.now() });
+          this._send('tool_called', { method: rpc.method, params: rpc.params, ts: Date.now() },
+            (to) => to?.agentId === identity?.agentId);
         }
       } catch (err) {
         const errMsg = err instanceof Error ? err.message : String(err);
@@ -513,8 +551,11 @@ export class McpSseServer {
     }));
   }
 
-  private _handleTools(res: http.ServerResponse): void {
-    const defs = this._bridge.allDefinitions?.() ?? [];
+  private _handleTools(req: http.IncomingMessage, res: http.ServerResponse): void {
+    // The list is public with a shared secret. With identities it depends on the agent.
+    const identity = this._identities?.authenticate(req);
+    if (this._identities && !identity) { this._unauthorized(res); return; }
+    const defs = (this._bridge.allDefinitions?.() ?? []).filter((d) => !identity?.tools || identity.tools.includes(d.name));
     res.writeHead(200, { 'Content-Type': 'application/json' });
     res.end(JSON.stringify({ tools: defs, count: defs.length }));
   }

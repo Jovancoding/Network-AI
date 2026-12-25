@@ -164,7 +164,7 @@ export function readJsonFile(file: string): unknown {
 
 /**
  * Load egress routes from a JSON array:
- * `[{ name, upstream, methods?, pathPrefixes?, credential?: { header, env, prefix? } }]`.
+ * `[{ name, upstream, methods?, pathPrefixes?, forwardHeaders?, credential?: { header, env, prefix? } }]`.
  * Each `credential.env` must name a set environment variable.
  */
 export function loadRoutes(file: string, env: NodeJS.ProcessEnv = process.env): EgressRoute[] {
@@ -173,12 +173,16 @@ export function loadRoutes(file: string, env: NodeJS.ProcessEnv = process.env): 
   return raw.map((entry: unknown, i): EgressRoute => {
     if (!entry || typeof entry !== 'object') throw new TypeError(`route ${i} must be an object`);
     const r = entry as Record<string, unknown>;
+    // A misspelled list would silently let every header through.
+    const misspelled = Object.keys(r).find((k) => k !== 'forwardHeaders' && /header|^forward/i.test(k));
+    if (misspelled !== undefined) throw new TypeError(`route ${i} has an unknown field "${misspelled.slice(0, 64)}"; did you mean forwardHeaders?${/claim/i.test(misspelled) ? ' (--allow-claim-headers is an option of the proxy command)' : ''}`);
     if (typeof r['name'] !== 'string' || typeof r['upstream'] !== 'string') throw new TypeError(`route ${i} needs string name and upstream`);
     const route: EgressRoute = {
       name: r['name'],
       upstream: r['upstream'],
       methods: stringList(r['methods'], `route ${i}.methods`),
       pathPrefixes: stringList(r['pathPrefixes'], `route ${i}.pathPrefixes`),
+      forwardHeaders: stringList(r['forwardHeaders'], `route ${i}.forwardHeaders`),
     };
     const fin = r['financial'];
     if (fin !== undefined) {

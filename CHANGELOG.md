@@ -8,7 +8,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
+- **One fixed name per MCP connection** (opt-in). With `agents` on `McpSseServer` and `McpStreamableServer`, or `--agents-file` on `network-ai-server`, every agent has its own secret, and calls under another `agent_id` are refused. In stdio mode use `--agent <name>`. Each agent can be limited to a list of tools.
+- **`forwardHeaders` on egress routes** (opt-in) lists the request headers of an agent that may be passed on. The proxy audit names the headers that are not listed, in `unlistedHeaders`.
 - **AI detector** (`network-ai detect`, `lib/ai-detector/`, [docs/ai-detector.md](docs/ai-detector.md)): a report, when you ask for one, of the AI tools on a Windows or Linux computer, programs connected to AI services, and programs that were added to startup. It only looks: it changes no program and no setting. An empty report means that nothing known was found, not that there is no AI. API: `detectAi()`, `formatDetectorReport()`.
+
+### Changed
+- **The egress proxy no longer passes on what an agent claims about itself.** This is on for everybody after the update. If a service of yours needs such a header, add a list to that route, for example `"forwardHeaders": ["X-Forwarded-User"]`. The list must name every header the service needs, because with it only `Accept` and `Content-Type` pass besides those. The proxy audit names dropped headers in `unlistedHeaders`. To turn the protection off for routes without a list, start the proxy with `perpetual proxy --allow-claim-headers`, or use `new EgressProxy({ allowClaimHeaders: true })`; agents cannot change this.
+  - Claims about the sender or address are not passed on: `Forwarded`, `Via`, `X-Forwarded-*`, `X-Original-*`, `X-Auth-Request-*`, `X-Rewrite-URL`, `X-Real-IP`, `X-Client-IP`, `X-Cluster-Client-IP`, `True-Client-IP`, `CF-Connecting-IP`, `Remote-User`, `X-Remote-User`, and `X-Remote-Addr`.
+  - A request with `X-HTTP-Method`, `X-HTTP-Method-Override`, or `X-Method-Override` gets a 400.
+- Headers named in `Connection` stay behind, and an agent can no longer add its own value to the credential header.
+- When the agent sends no `User-Agent`, the proxy sends `network-ai-egress-proxy`.
+- A routes file with an unknown field that contains `header` or starts with `forward` is refused, because it is probably a misspelled `forwardHeaders`.
+- `network-ai-server` accepts `--flag=value`, and does not start when an option is followed by another one instead of its value.
+- `agent_spawn` and `agent_stop` record the caller as `requestedBy` when the connection has a fixed name.
 
 ## [8.5.0] - 2026-12-25
 

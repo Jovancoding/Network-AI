@@ -829,7 +829,7 @@ program.command('doctor')
     check('mcp-secret', () => {
       const secret = process.env['NETWORK_AI_MCP_SECRET'];
       if (!secret) {
-        return { status: 'warn', detail: 'NETWORK_AI_MCP_SECRET not set; McpSseServer will refuse to start without a secret' };
+        return { status: 'warn', detail: 'NETWORK_AI_MCP_SECRET not set; McpSseServer will refuse to start without a secret, unless it uses --agents-file' };
       }
       return { status: 'pass', detail: 'NETWORK_AI_MCP_SECRET is set' };
     });
@@ -1518,8 +1518,9 @@ perpetualCmd.command('proxy')
   .option('--tls-terminated', 'acknowledge that a TLS terminator fronts the remote bind')
   .option('--agent-user <user>', 'OS user (name or uid) the agents run as; the proxy refuses to run as it')
   .option('--tripwires <manifest>', `decoy manifest from \`perpetual tripwires\`; hits are refused and reported with ${SENTRY_SECRET_ENV_PREFIX}PROXY`)
+  .option('--allow-claim-headers', 'turn off a protection: pass on headers in which an agent claims a sender, address, or other method (routes with forwardHeaders keep their list)')
   .option('--accept-risk <ids...>', 'start despite these failed posture checks (audited)')
-  .action((opts: { authorityPub: string[]; routes: string; authorityUrl: string[]; authorityThreshold: number; port: number; host: string; allowRemote?: boolean; tlsTerminated?: boolean; agentUser?: string; tripwires?: string; acceptRisk?: string[] }, cmd: Command) => {
+  .action((opts: { allowClaimHeaders?: boolean; authorityPub: string[]; routes: string; authorityUrl: string[]; authorityThreshold: number; port: number; host: string; allowRemote?: boolean; tlsTerminated?: boolean; agentUser?: string; tripwires?: string; acceptRisk?: string[] }, cmd: Command) => {
     const g = cmd.optsWithGlobals<{ data: string; json: boolean }>();
     const auditFile = path.join(resolveData(g), 'egress_audit.jsonl');
     const statusSecret = process.env[ROLE_SECRET_ENV.sentry];
@@ -1547,6 +1548,7 @@ perpetualCmd.command('proxy')
           return quorumActive(results.map((r) => (r.status === 'fulfilled' ? r.value : 'unknown'))) === 'active';
         },
         routes: loadRoutes(opts.routes),
+        ...(opts.allowClaimHeaders ? { allowClaimHeaders: true } : {}),
         tripwires,
         onTripwire: alerts
           ? () => {
@@ -1560,6 +1562,11 @@ perpetualCmd.command('proxy')
       server.on('listening', () => {
         const addr = server.address();
         const port = typeof addr === 'object' && addr ? addr.port : opts.port;
+        if (opts.allowClaimHeaders) {
+          const notice = 'claim headers from agents are passed on (--allow-claim-headers)';
+          appendJsonl(auditFile, { source: 'egress-proxy', at: Date.now(), outcome: 'control', reason: notice });
+          process.stdout.write(`egress proxy: ${notice}\n`);
+        }
         process.stdout.write(`egress proxy listening on http://${opts.host}:${port} (authorities ${opts.authorityUrl.join(', ')}, k=${opts.authorityThreshold}, audit ${auditFile})\n`);
       });
       process.on('SIGINT', () => { server.close(); process.exit(0); });

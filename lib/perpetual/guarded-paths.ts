@@ -57,7 +57,7 @@ export class GuardedPathError extends Error {
 export const DEFAULT_GUARDED_PATHS: readonly string[] = [
   'lib/perpetual/', 'lib/asi/', 'lib/defence/', 'lib/assurance/', 'lib/locked-blackboard.ts', 'lib/auth-guardian.ts', 'lib/agent-runtime.ts',
   'lib/agent-channel.ts', 'lib/claude-hooks.ts', 'lib/mcp-tool-consumer.ts', 'lib/pq-crypto.ts',
-  'lib/governance/', 'lib/legacy-shield/', 'lib/ai-detector/', 'lib/command-policy.ts', 'lib/program-path.ts', 'lib/safe-fs.ts', 'lib/plain-data.ts',
+  'lib/governance/', 'lib/legacy-shield/', 'lib/ai-detector/', 'lib/command-policy.ts', 'lib/program-path.ts', 'lib/mcp-identity.ts', 'lib/safe-fs.ts', 'lib/plain-data.ts',
   'lib/federated-budget.ts', 'lib/model-budget.ts', 'lib/model-gateway.ts', 'security.ts', 'index.ts',
   'bin/', 'dist/', 'node_modules/', '.git/', '.github/', 'package.json', 'package-lock.json',
   'data/perpetual/', 'data/audit_log.jsonl', 'data/perpetual_audit.jsonl', 'data/egress_audit.jsonl', 'data/SYSTEM_PAUSED',
