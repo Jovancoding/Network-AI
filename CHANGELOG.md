@@ -7,6 +7,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [8.6.0] - 2026-12-25
+
+### Before you update
+- **If you use the egress proxy (`EgressProxy`, `perpetual proxy`): it no longer passes on request headers in which an agent makes claims about itself**, such as `X-Forwarded-User`, `X-Real-IP`, or `Remote-User`. If a service of yours needs one, list it under `forwardHeaders` of that route. To turn this off, use `new EgressProxy({ allowClaimHeaders: true })` or `perpetual proxy --allow-claim-headers`. Details are under "Changed".
+
 ### Added
 - **One fixed name per MCP connection** (opt-in). With `agents` on `McpSseServer` and `McpStreamableServer`, or `--agents-file` on `network-ai-server`, every agent has its own secret, and calls under another `agent_id` are refused. In stdio mode use `--agent <name>`. Each agent can be limited to a list of tools.
 - **`forwardHeaders` on egress routes** (opt-in) lists the request headers of an agent that may be passed on. The proxy audit names the headers that are not listed, in `unlistedHeaders`.
