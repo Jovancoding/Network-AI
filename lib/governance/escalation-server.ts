@@ -38,7 +38,7 @@ export interface EscalationSecrets {
 /** Limits per caller and minute. */
 export interface EscalationServerOptions {
   secrets: EscalationSecrets;
-  /** Requests a monitor may send per minute (default 600); beyond it the monitor keeps them and tries again */
+  /** Requests a monitor may send per minute (default 600), and as many critical ones on top; beyond it the monitor keeps them and tries again */
   monitorPerMinute?: number;
   /** Requests an agent may send per minute (default 30) */
   agentPerMinute?: number;
@@ -90,13 +90,18 @@ export function escalationHandler(ledger: EscalationLedger, options: EscalationS
       return send(res, 404, { error: 'not found' });
     }
     if (req.method !== 'POST') return send(res, 405, { error: 'method not allowed' });
-    if (caller.role !== 'operator' && !allowed(`${caller.role}\0${caller.name}`, limits[caller.role])) return send(res, 429, { error: 'too many requests' });
+    const within = caller.role === 'operator' || allowed(`${caller.role}\0${caller.name}`, limits[caller.role]);
+    // A monitor over its limit still gets critical reports through, up to as many again, so that harmless ones cannot block them.
+    if (!within && caller.role !== 'monitor') return send(res, 429, { error: 'too many requests' });
     let body: Record<string, unknown>;
     try {
       body = parseJsonObject((await readRequestBody(req, MAX_BODY)).toString('utf8'));
     } catch (err) {
+      if (!within) return send(res, 429, { error: 'too many requests' });
       return send(res, err instanceof RequestBodyTooLargeError ? 413 : 400, { error: 'malformed request' });
     }
+    const urgent = body['severity'] === 'critical' && (target.path === '/v1/reports' || target.path === '/v1/raise');
+    if (!within && !(urgent && allowed(`critical\0${caller.name}`, limits.monitor))) return send(res, 429, { error: 'too many requests' });
     try {
       if (target.path === '/v1/directives') return caller.role === 'operator' ? send(res, 200, { directive: ledger.applyDirective(body) }) : send(res, 403, { error: 'forbidden' });
       if (caller.role === 'operator') return send(res, 403, { error: 'forbidden' });
@@ -299,8 +304,8 @@ export class EscalationClient {
       // Its report may be one of those that still wait.
       if (r.kind === 'refused' && r.reason === UNKNOWN_GROUP && [...this.waiting.values()].some((x) => x.route === 'reports')) r = { kind: 'later', reason: r.reason };
       if (r.kind === 'recorded') {
-        this.troubled = false;
         this.settle(id);
+        if (this.waiting.size === 0) this.troubled = false;
       } else if (r.kind === 'refused') {
         this.alarm('escalation.refused', `the escalation ledger refused a request: ${r.reason}`, q);
         try {
