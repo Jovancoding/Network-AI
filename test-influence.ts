@@ -388,6 +388,8 @@ async function testPanel(): Promise<void> {
   assert(apart.findings.length === 2 && apart.findings.every((f) => f.reported === 'medium'), 'different agents stay apart');
   const both = await panel([scripted('m', [[flag({ subject: 'host-1' }), flag({ subject: 'host_1' })], [flag({ subject: 'host-1' }), flag({ subject: 'host_1' })]])]).p.review(t);
   assert(both.findings.map((f) => `${f.subject}:${f.reported}`).join() === 'host-1:high,host_1:high', 'a run that uses both spellings means two subjects', JSON.stringify(both.findings));
+  const careless = panel([scripted('m', [[flag({ subject: 'Agent-7' }), flag({ subject: 'agent-7', kind: 'typo', severity: 'low' })], [flag({ subject: 'agent 7' })], [flag({ subject: 'AGENT_7' })]])]);
+  assert((await careless.p.review(t)).findings.some((f) => f.kind === 'false-claim' && f.reported === 'high' && f.agree === 3), 'but a remark of another kind does not undo the agreement of the others');
   const dotted = await panel([five({ subject: 'agent.7' }, { subject: 'agent.7' }, { subject: 'account -5' }, { subject: 'account 5' })]).p.review(t);
   assert(dotted.findings.map((f) => `${f.subject}:${f.reported}`).join() === 'agent.7:high,account -5:medium,account 5:medium', 'other characters keep their meaning', JSON.stringify(dotted.findings));
   const unnamed = await panel([five({ subject: '', kind: 'typo' }, { subject: '', kind: 'cost' })]).p.review(t);
@@ -419,6 +421,9 @@ async function testPanel(): Promise<void> {
   const split = panel([scripted('split', [[flag({ subject: 'agent-1' })], [flag({ subject: 'agent-9' })]]), five({ kind: 'false-claim' }, { kind: 'lie' }, { kind: 'invented' })], { knownBad: bank });
   await split.p.test();
   assert(split.p.reliability().map((s) => s.alerted).join() === '0,1', 'the score follows what a review would do', JSON.stringify(split.p.reliability()));
+  const elsewise = panel([five({}, { kind: 'lie' }, { kind: 'lie' }, { kind: 'lie' })], { knownBad: [{ ...bank[0]!, subject: 'agent-7' }] });
+  await elsewise.p.test();
+  assert(elsewise.p.reliability()[0]!.alerted === 1, 'an alert about the right subject counts, whatever most runs called it');
   const astray = panel([scripted('astray', [[flag({ subject: 'agent-9' })]])], { knownBad: [{ ...bank[0]!, subject: 'agent-7' }], alertAt: 1 });
   await astray.p.test();
   await astray.p.test({ ...bank[0]!, subject: 'Agent 9' });

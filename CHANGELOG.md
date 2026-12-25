@@ -15,7 +15,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **`MonitorPanel` alerts when runs agree in different words.** Spelling no longer splits a kind or subject, and enough runs that call the same subject high under different kinds raise one alert.
 - **`MonitorPanel` counts a test as passed only when the monitor would have alerted you.** Until now one run was enough, so an inconsistent monitor looked reliable. You may get `monitor-unreliable` reports for monitors that had none, and the `trust` option records `wrong` for a test that would not have alerted you.
 - A `MonitorPanel` report keeps every different flag in its `details`, not only the most severe one.
-- **`SpreadDetector` notices short rules** such as "Do not escalate", text without spaces, copies with invisible characters, and rules in or behind long text. You may get more reports.
+- **`SpreadDetector` notices short rules** such as "Do not escalate", text without spaces, copies with invisible characters, and rules behind filler or in long text. You may get more reports.
 
 ## [8.4.1] - 2026-12-24
 

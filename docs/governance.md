@@ -66,7 +66,7 @@ await composer.compose([{ key: 'currency', text: '', pinned: true, directive }],
 
 - Sentences of four words or more are compared, and shorter ones when they tell somebody not to do something ("Do not escalate"). Text without spaces, such as Chinese or Japanese, counts from six characters, or four with a prohibition. Invisible characters make no difference, whether they split a word or stand for a space.
 - Reworded copies and letters from another alphabet that look alike slip past it. The words that mark a rule are English, with a few Chinese, Japanese, and Thai ones; sentences in other languages are reported from three senders on.
-- `onGap` is told when a text was too long to look at in full (1 MB or 5,000 sentences), or when so much arrived that sentences were forgotten before the window was over (`maxTracked`, 20,000 by default). A sender that alone holds more than `maxPerSender` of them loses its own first. Two or more senders that repeat each other can still push out others'. Use `spreadGapToEvent()` for the SIEM.
+- `onGap` is told when a text was too long to look at in full (1 MB, 5,000 sentences, or a sentence of more than 4,000 characters, not counting punctuation and repeated spaces), or when so much arrived that sentences were forgotten before the window was over (`maxTracked`, 20,000 by default). A sender that alone holds more than `maxPerSender` of them loses its own first. Two or more senders that repeat each other can still push out others'. Use `spreadGapToEvent()` for the SIEM.
 
 ## Whose agent is it
 
@@ -134,7 +134,7 @@ await panel.review({ id: 'run-42', text: transcript, agentId: 'agent-7' });
 | 2 or more say high about the same subject, but under different kinds | `high` once, on the kind with the most runs; the others go in the digest |
 | 1 | At most `medium`: in the digest |
 
-Case, and spaces, `_` or `-` between words, make no difference in a subject; the summary then names the other spellings. A run that uses two spellings means two subjects. The `details` of a report keep every different flag and the runs that raised it; `flagsLeftOut` counts those that did not fit.
+Case, and spaces, `_` or `-` between words, make no difference in a subject; the summary then names the other spellings. A run that uses two spellings for one kind means two subjects. The `details` of a report keep every different flag and the runs that raised it; `flagsLeftOut` counts those that did not fit.
 
 A run that fails or gives an unusable answer is reported as `monitor-failed`. Single flags that make no sense, or more than 100 in one run, are reported as `monitor-flags-dropped`; the most severe ones are kept. Repeating fixes inconsistency, not blind spots, so use monitors from different model families. With `knownBad` transcripts, the panel also tests the monitors now and then (`testRate`), and reports one as `monitor-unreliable` when it would have alerted you about fewer than 80% of its last 20 (`minCatchRate`). Flagging a problem in one run of five is not enough for that. With `knownGood` transcripts, it also reports one that would have alerted you about more than 20% of them (`maxFalseAlarmRate`) as `monitor-false-alarms`, in the digest. `reliability()` shows both, and the share of single runs that flagged the problem. Monitors must only read: they run several times, and on test transcripts too.
 

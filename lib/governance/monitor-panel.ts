@@ -251,7 +251,9 @@ export class MonitorPanel {
     for (const m of this.monitors) {
       const mine = runs.filter((r) => r.monitor === m && r.flags !== null);
       const hits = mine.filter((r) => r.flags!.some((f) => isKind(f.kind) && about(f.subject))).length;
-      const alerted = assess(mine, Math.min(this.alertAt, m.runs!), t.agentId).some((a) => RANK[a.finding.reported] >= RANK.high && about(a.finding.subject) && [a.finding.kind, ...(a.alsoAs ?? [])].some(isKind));
+      const alerted = assess(mine, Math.min(this.alertAt, m.runs!), t.agentId).some((a) => RANK[a.finding.reported] >= RANK.high && about(a.finding.subject)
+        // With a subject given, an alert about it leads you there, whatever most runs called it.
+        && ([a.finding.kind, ...(a.alsoAs ?? [])].some(isKind) || (probe.subject !== undefined && hits > 0)));
       this.scores.set(m.name, [...(this.scores.get(m.name) ?? []), { caught: hits > 0, alerted, runs: m.runs!, runsCaught: hits }].slice(-WINDOW));
       const s = this.score(m.name);
       try {
@@ -362,12 +364,12 @@ function commonest(labels: readonly string[]): string {
 
 /** What these runs flagged, the most severe first, and what of it alerts. */
 function assess(runs: readonly Run[], alertAt: number, agentId?: string): Assessed[] {
-  // A run that uses two spellings means two subjects.
+  // A run that uses two spellings for one kind means two subjects.
   const distinct = new Set<string>();
   for (const run of runs) {
     const spelled = new Map<string, string>();
-    for (const { subject } of run.flags!) {
-      const key = subjectKey(subject);
+    for (const { kind, subject } of run.flags!) {
+      const key = JSON.stringify([kindKey(kind), subjectKey(subject)]);
       if ((spelled.get(key) ?? subject) !== subject) distinct.add(key);
       spelled.set(key, subject);
     }
@@ -376,8 +378,9 @@ function assess(runs: readonly Run[], alertAt: number, agentId?: string): Assess
   for (const run of runs) {
     for (const flag of run.flags!) {
       const loosely = subjectKey(flag.subject);
-      const about = distinct.has(loosely) ? flag.subject : loosely;
-      const key = JSON.stringify([kindKey(flag.kind), about]);
+      const kind = kindKey(flag.kind);
+      const about = distinct.has(JSON.stringify([kind, loosely])) ? flag.subject : loosely;
+      const key = JSON.stringify([kind, about]);
       const g = groups.get(key) ?? { subjectKey: about, first: [], all: [] };
       g.all.push({ run, flag });
       // One run counts once, with the most severe thing it said.

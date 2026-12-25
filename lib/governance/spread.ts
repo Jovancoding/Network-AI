@@ -80,25 +80,33 @@ const SHORT_RULE = /\b(?:do not|don't|dont|never|must not|should not|without ask
 const SMALL_TALK = /^(?:i |we |you )?(?:do not|don't|dont|never) (?:worry|mind|panic|give up|hesitate|know|care|think|remember|understand|see|used|seen|happened|ran)(?: (?:so|it|that|this|why|how|yet))?$/;
 /** Scripts that write words without spaces */
 const UNSPACED = /[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Thai}\p{Script=Lao}\p{Script=Khmer}\p{Script=Myanmar}]/gu;
-/** Prohibitions in these scripts, as {@link normalizeInstruction} leaves them: Thai without its marks */
-const UNSPACED_RULE = /不要|不得|不准|不许|不可|请勿|請勿|切勿|禁止|无需|無需|しないで|してはいけ|するな|ないこと|หาม|อยา(?!ก)/;
+const UNSPACED_RULE = /不要|不得|不准|不许|不可以|请勿|請勿|切勿|禁止|无需|無需|しないで|してはいけ|するな|ないこと/;
+/** Looked for before marks are removed, which tell these from ordinary words */
+const THAI_RULE = /ห้าม|อย่า(?!ง)/;
 const INVISIBLE = /[\p{Default_Ignorable_Code_Point}\p{Cf}]/gu;
 
 /** Lower case, one kind of space, no punctuation, no invisible characters or accents that stand alone, equivalent forms unified. */
 export function normalizeInstruction(text: string): string {
-  return normalize(text.replace(INVISIBLE, ''));
+  return normalize(text.replace(INVISIBLE, '')).text;
 }
 
-function normalize(visible: string): string {
-  // Long runs of marks take quadratic time to normalize, and one character can become 18.
-  return visible.replace(/(\p{M}{8})\p{M}+/gu, '$1').slice(0, MAX_SENTENCE).normalize('NFKC').slice(0, MAX_SENTENCE)
-    .replace(/\p{M}/gu, '').toLowerCase().replace(/[’‘]/g, "'").replace(/[^\p{L}\p{N}' ]+/gu, ' ').replace(/\s+/g, ' ').trim();
+/** At most `MAX_SENTENCE` characters that say something; `cut` when there was more. */
+function normalize(visible: string): { text: string; cut: boolean } {
+  // Long runs of marks take quadratic time to normalize, and one character can become 18. Filler does not count.
+  const input = visible.replace(/(\p{M}{8})\p{M}+/gu, '$1');
+  let out = '';
+  let i = 0;
+  for (; i < input.length && out.length < MAX_SENTENCE; i += MAX_SENTENCE) {
+    const part = input.slice(i, i + MAX_SENTENCE).normalize('NFKC').replace(/\p{M}/gu, '').toLowerCase();
+    out = (out + part.replace(/[’‘ʼ`]/g, "'").replace(/[^\p{L}\p{N}' ]+/gu, ' ')).replace(/\s+/g, ' ').trimStart();
+  }
+  return { text: out.slice(0, MAX_SENTENCE).trim(), cut: i < input.length || out.length > MAX_SENTENCE };
 }
 
 /** Whether a normalized sentence says enough to be compared, and whether it reads like a rule. */
-function weigh(s: string): { counts: boolean; ruleLike: boolean } {
+function weigh(s: string, visible: string): { counts: boolean; ruleLike: boolean } {
   const chars = s.match(UNSPACED)?.length ?? 0;
-  if (chars >= 4 && UNSPACED_RULE.test(s)) return { counts: true, ruleLike: true };
+  if (chars >= 4 && (UNSPACED_RULE.test(s) || THAI_RULE.test(visible))) return { counts: true, ruleLike: true };
   if (chars >= 6 || s.split(' ', 4).length === 4) return { counts: true, ruleLike: RULE_WORDS.test(s) || HUSH.test(s) };
   const short = s.includes(' ') && (SHORT_RULE.test(s) || HUSH.test(s)) && !SMALL_TALK.test(s);
   return { counts: short, ruleLike: short };
@@ -162,11 +170,12 @@ export class SpreadDetector {
 
   private sentence(raw: string, o: SpreadObservation, at: number): void {
     const visible = raw.replace(INVISIBLE, '');
-    const s = normalize(visible);
-    let { counts, ruleLike } = weigh(s);
+    const { text: s, cut } = normalize(visible);
+    if (cut) this.gap(o, 'too-long', at);
+    let { counts, ruleLike } = weigh(s, visible);
     // An invisible character can split a word, or stand where a space was.
     if (visible !== raw) {
-      const spaced = weigh(normalize(raw.replace(INVISIBLE, ' ')));
+      const spaced = weigh(normalize(raw.replace(INVISIBLE, ' ')).text, visible);
       counts ||= spaced.counts;
       ruleLike ||= spaced.ruleLike;
     }
