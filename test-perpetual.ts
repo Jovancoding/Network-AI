@@ -577,8 +577,10 @@ function testFiles(): void {
     assert(loadRoutes(routesFile, env)[0].forwardHeaders?.join() === 'x-trace', 'the header list of a route is read');
     fs.writeFileSync(routesFile, JSON.stringify([{ name: 'llm', upstream: 'https://api.example.com', forwardHeaders: 'x-trace' }]));
     throwsSync(() => loadRoutes(routesFile, env), 'a header list that is not an array is refused');
-    fs.writeFileSync(routesFile, JSON.stringify([{ name: 'llm', upstream: 'https://api.example.com', forwardHeader: ['x-trace'] }]));
-    throwsSync(() => loadRoutes(routesFile, env), 'a misspelled header list is refused');
+    for (const field of ['forwardHeader', 'forwardHeadres', 'headers']) {
+      fs.writeFileSync(routesFile, JSON.stringify([{ name: 'llm', upstream: 'https://api.example.com', [field]: ['x-trace'] }]));
+      throwsSync(() => loadRoutes(routesFile, env), `a misspelled header list is refused: ${field}`);
+    }
     fs.writeFileSync(routesFile, JSON.stringify([{ name: 'llm', upstream: 'https://api.example.com', credential: { header: 'Authorization', value: 'sk-inline' } }]));
     throwsSync(() => loadRoutes(routesFile, env), 'inline credential values in route files rejected');
     fs.writeFileSync(routesFile, JSON.stringify([{ name: 'llm', upstream: 'https://api.example.com', credential: { header: 'Authorization', env: 'NAI_TEST_UNSET_KEY' } }]));

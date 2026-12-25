@@ -87,17 +87,23 @@ const VALUE_FLAGS: ReadonlySet<string> = new Set([
 /** Flags that decide who may do what: a missing value must stop the server, not be guessed */
 const IDENTITY_FLAGS: ReadonlySet<string> = new Set(['--secret', '--agent', '--agent-tools', '--agents-file']);
 
-/** Split `--flag=value`, and refuse identity flags that are misspelled or have no value. */
+/**
+ * Split `--flag=value`. Refuse a flag that would swallow the next one as its
+ * value, and identity flags that are misspelled, repeated, or have no value.
+ */
 function normalizeArgs(argv: readonly string[]): string[] {
   const out: string[] = [];
+  const seen = new Set<string>();
   for (let i = 0; i < argv.length; i++) {
     const arg = argv[i]!;
     const eq = arg.indexOf('=');
     const flag = arg.startsWith('--') && eq > 0 ? arg.slice(0, eq) : arg;
-    if (flag.startsWith('--agent') && !IDENTITY_FLAGS.has(flag)) throw new Error(`unknown option ${flag}`);
+    if (/^-+agent/i.test(flag) && !IDENTITY_FLAGS.has(flag)) throw new Error(`unknown option ${flag}`);
     if (!VALUE_FLAGS.has(flag)) { out.push(arg); continue; }
     const value = flag === arg ? argv[++i] : arg.slice(eq + 1);
-    if (IDENTITY_FLAGS.has(flag) && (value === undefined || (flag === arg && value.startsWith('--')))) throw new Error(`${flag} needs a value`);
+    if ((value === undefined && IDENTITY_FLAGS.has(flag)) || (flag === arg && value?.startsWith('--'))) throw new Error(`${flag} needs a value`);
+    if (IDENTITY_FLAGS.has(flag) && seen.has(flag)) throw new Error(`${flag} is given twice`);
+    seen.add(flag);
     out.push(flag);
     if (value !== undefined) out.push(value);
   }

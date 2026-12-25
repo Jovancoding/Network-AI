@@ -16,8 +16,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - Claims about the sender or address are not passed on: `Forwarded`, `Via`, `X-Forwarded-*`, `X-Original-*`, `X-Auth-Request-*`, `X-Rewrite-URL`, `X-Real-IP`, `X-Client-IP`, `X-Cluster-Client-IP`, `True-Client-IP`, `CF-Connecting-IP`, `Remote-User`, `X-Remote-User`, and `X-Remote-Addr`.
   - A request with `X-HTTP-Method`, `X-HTTP-Method-Override`, or `X-Method-Override` gets a 400.
 - Headers named in `Connection` stay behind, and an agent can no longer add its own value to the credential header.
-- A routes file with a misspelled `forwardHeaders` is refused.
-- `network-ai-server` accepts `--flag=value`, and `--secret` without a value stops it.
+- When the agent sends no `User-Agent`, the proxy sends `network-ai-egress-proxy`.
+- A routes file with an unknown field that contains `header` or starts with `forward` is refused, because it is probably a misspelled `forwardHeaders`.
+- `network-ai-server` accepts `--flag=value`, and does not start when an option is followed by another one instead of its value.
 - `agent_spawn` and `agent_stop` record the caller as `requestedBy` when the connection has a fixed name.
 
 ## [8.5.0] - 2026-12-25

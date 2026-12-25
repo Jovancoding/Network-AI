@@ -493,7 +493,7 @@ npx -y -p network-ai@8.5.0 network-ai-server --port 3001 --agents-file agents.js
 ]
 ```
 
-- Each client sends its own secret as the bearer token. A call with another `agent_id` is refused, and a missing one is filled in. `token_create` therefore issues tokens only for the caller. In `agent_spawn` and `agent_stop`, `agent_id` names the other agent, and the task or stop record says who asked (`requestedBy`).
+- Each client sends its own secret as the bearer token, also for `GET /tools`. A call with another `agent_id` is refused, and a missing one is filled in. `token_create` therefore issues tokens only for the caller. In `agent_spawn` and `agent_stop`, `agent_id` names the other agent, and the task or stop record says who asked (`requestedBy`).
 - Names have up to 64 letters, digits, `_`, or `-`.
 - `tools` limits what an agent can list and call. Without it the agent can use every tool, including `config_set`, `budget_reset`, and `agent_stop`, so set it for agents that should only work.
 - `--agents-file` replaces the shared secret; the server does not start with both. Keep the file where agents cannot write.

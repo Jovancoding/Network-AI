@@ -118,7 +118,9 @@ export class McpIdentityRegistry {
  * use, must match too. Tools that act on another agent (`agent_spawn`,
  * `agent_stop`) keep their target; they learn the caller from {@link McpCaller}.
  *
- * @returns the request to pass on, or the error response to send back
+ * @returns the request to pass on, or the error response to send back. Give
+ * `caller` to `McpCombinedBridge.handleRPC` as its second argument, or proofs
+ * are not checked for this agent.
  */
 export function bindMcpIdentity(
   request: McpJsonRpcRequest,

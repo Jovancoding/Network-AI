@@ -510,7 +510,8 @@ async function testMcpIdentity(): Promise<void> {
   const out = stdio.stdout.trim().split('\n').map((l) => { try { return JSON.parse(l) as Rpc; } catch { return {}; } });
   assert(out.filter((r) => r.error).length === 2 && out.some((r) => r.result?.content?.[0]?.text.includes('"ok":true')), 'network-ai-server --stdio --agent holds the connection to one name and its tools', stdio.stdout + stdio.stderr.slice(-300));
   const wrong = [cli(['--agent', 'alice']), cli(['--stdio', '--agents-file', file]), cli(['--stdio', '--agent']), cli(['--stdio', '--agent-tools', 'a']), cli(['--agents-file', file], '', { NETWORK_AI_MCP_SECRET: alice }),
-    cli([`--agents-file=${file}`], '', { NETWORK_AI_MCP_SECRET: alice }), cli(['--stdio', '--agent', 'alice', '--agent-tool', 'a']), cli(['--stdio', '--agent', 'alice', '--agent-tools=']), cli(['--secret', '--agents-file', file])];
+    cli([`--agents-file=${file}`], '', { NETWORK_AI_MCP_SECRET: alice }), cli(['--stdio', '--agent', 'alice', '--agent-tool', 'a']), cli(['--stdio', '--agent', 'alice', '--agent-tools=']), cli(['--secret', '--agents-file', file]),
+    cli(['--stdio', '--board', '--agent', 'alice']), cli(['--stdio', '-agent', 'alice']), cli(['--stdio', '--Agent', 'alice']), cli(['--stdio', '--agent', 'alice', '--agent', 'bob'])];
   assert(wrong.every((r) => r.status === 1 && r.stderr.includes('ERROR')), 'the server does not start with settings that would leave the name open', wrong.map((r) => r.status).join());
 }
 
