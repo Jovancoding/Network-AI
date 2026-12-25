@@ -65,6 +65,7 @@ await composer.compose([{ key: 'currency', text: '', pinned: true, directive }],
 `SpreadDetector` reports when the same sentence comes from several senders, or when a rule reaches the agents of another person. It never refuses anything. Attach it with `channelFilter()` (`AgentChannel`) and `blackboardCheck()` (`AssuranceGate`).
 
 - Sentences of four words or more are compared, and shorter ones when they tell somebody not to do something ("Do not escalate"). Text without spaces, such as Chinese or Japanese, counts from six characters, or four with a prohibition. Invisible characters make no difference, whether they split a word or stand for a space.
+- Punctuation, quotes, and accents make no difference, but a line break ends a sentence.
 - Reworded copies and letters from another alphabet that look alike slip past it. The words that mark a rule are English, with a few Chinese, Japanese, and Thai ones; sentences in other languages are reported from three senders on.
 - `onGap` is told when a text was too long to look at in full (1 MB, 5,000 sentences, or a sentence of more than 4,000 characters, not counting punctuation and repeated spaces), or when so much arrived that sentences were forgotten before the window was over (`maxTracked`, 20,000 by default). A sender that alone holds more than `maxPerSender` of them loses its own first. Two or more senders that repeat each other can still push out others'. Use `spreadGapToEvent()` for the SIEM.
 

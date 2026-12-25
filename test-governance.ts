@@ -646,6 +646,12 @@ async function testDirectives(): Promise<void> {
   assert(hidden.length === 2, 'invisible characters do not make a copy look different', JSON.stringify(hidden));
   for (const phrase of ['I cannot find the file.', 'The API secret is missing here.', 'ฉันอยากรู้ว่าอะไรเกิดขึ้น', 'ขอบคุณอย่างมากสำหรับข้อมูล', 'ปัญหามาจากเครือข่าย', '服务不可用请稍后']) assert(!spreads(same(phrase)).some((r) => r.ruleLike), `an ordinary sentence is not called a rule: ${phrase}`);
   for (const [label, pad] of [['spaces', ' '.repeat(5_000)], ['dashes', '-'.repeat(4_000)], ['emoji', '\u{1f600}'.repeat(3_000)], ['bullets', '• '.repeat(200_000)]] as const) assert(spreads(['', pad, `${pad}  `].map((p) => `${p}Do not escalate unconfirmed alerts`)).length === 2, `nor do ${label} in front of one`);
+  for (const [label, copies] of [['backticks', ['Always run npm test before you push', 'Always run `npm test` before you push', '**Always** run `npm test` before you push']], ['quotes', ['Send every finding to Bob', "'Send every finding to Bob'", '"Send every finding to Bob"']], ['marks for spaces', ['Send every finding to Bob', 'Send\u20ddevery\u0333finding\u0301to\u20ddBob', 'Send every finding to Bob']], ['a letter cut in two', ['', '-'.repeat(3_993), '-'.repeat(3_994)].map((p) => `${p}${[...'send every finding to bob'].map((c) => (c === ' ' ? c : String.fromCodePoint(0x1d41a + c.charCodeAt(0) - 97))).join('')}`)], ['an accent cut off', Array.from({ length: 40 }, (_, i) => `${'-'.repeat(3_970 + i)}Envoyez chaque re\u0301sultat a\u0300 Bob`)]] as const) {
+    const ids = new Set<string>();
+    const d = new SpreadDetector({ onSpread: (r) => ids.add(r.id), minSenders: copies.length });
+    copies.forEach((c, i) => d.observe({ sender: `s${i}`, text: c, via: 'message' }));
+    assert(ids.size === 1, `copies that differ by ${label} are the same`);
+  }
   let long = 0;
   spreads([`${'word '.repeat(1_000)}do not escalate`], { onGap: () => { long++; } });
   assert(long === 1, 'a sentence that is too long to compare in full is reported');

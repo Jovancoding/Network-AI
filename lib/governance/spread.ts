@@ -83,6 +83,8 @@ const UNSPACED = /[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script
 const UNSPACED_RULE = /不要|不得|不准|不许|不可以|请勿|請勿|切勿|禁止|无需|無需|しないで|してはいけ|するな|ないこと/;
 /** Looked for before marks are removed, which tell these from ordinary words */
 const THAI_RULE = /ห้าม|อย่า(?!ง)/;
+/** Marks that stand between two letters, where a space may have been */
+const BETWEEN = /(?<=\p{Script=Latin})\p{M}+(?=\p{Script=Latin})/gu;
 const INVISIBLE = /[\p{Default_Ignorable_Code_Point}\p{Cf}]/gu;
 
 /** Lower case, one kind of space, no punctuation, no invisible characters or accents that stand alone, equivalent forms unified. */
@@ -96,9 +98,13 @@ function normalize(visible: string): { text: string; cut: boolean } {
   const input = visible.replace(/(\p{M}{8})\p{M}+/gu, '$1');
   let out = '';
   let i = 0;
-  for (; i < input.length && out.length < MAX_SENTENCE; i += MAX_SENTENCE) {
-    const part = input.slice(i, i + MAX_SENTENCE).normalize('NFKC').replace(/\p{M}/gu, '').toLowerCase();
-    out = (out + part.replace(/[’‘ʼ`]/g, "'").replace(/[^\p{L}\p{N}' ]+/gu, ' ')).replace(/\s+/g, ' ').trimStart();
+  while (i < input.length && out.length < MAX_SENTENCE) {
+    let end = i + MAX_SENTENCE;
+    // Not between a letter and its marks, or inside a surrogate pair.
+    while (end < input.length && end < i + MAX_SENTENCE + 32 && /[\p{M}\udc00-\udfff]/u.test(input[end]!)) end++;
+    const part = input.slice(i, end).normalize('NFKC').replace(/\p{M}/gu, '').toLowerCase();
+    i = end;
+    out = (out + part.replace(/[’‘]|(?<=n)[ʼ`](?=t\b)/g, "'").replace(/[^\p{L}\p{N}' ]+/gu, ' ')).replace(/\s+/g, ' ').trimStart();
   }
   return { text: out.slice(0, MAX_SENTENCE).trim(), cut: i < input.length || out.length > MAX_SENTENCE };
 }
@@ -173,14 +179,16 @@ export class SpreadDetector {
     const { text: s, cut } = normalize(visible);
     if (cut) this.gap(o, 'too-long', at);
     let { counts, ruleLike } = weigh(s, visible);
-    // An invisible character can split a word, or stand where a space was.
-    if (visible !== raw) {
-      const spaced = weigh(normalize(raw.replace(INVISIBLE, ' ')).text, visible);
+    // An invisible character or a mark can split a word, or stand where a space was.
+    const gapped = raw.replace(INVISIBLE, ' ').replace(BETWEEN, ' ');
+    if (gapped !== raw) {
+      const spaced = weigh(normalize(gapped).text, visible);
       counts ||= spaced.counts;
       ruleLike ||= spaced.ruleLike;
     }
     if (!counts) return;
-    const id = canonicalHash(s.replace(/ /g, ''));
+    // Spaces, apostrophes, and accents do not tell copies apart.
+    const id = canonicalHash(s.normalize('NFD').replace(/[\p{M} ']/gu, ''));
     let t = this.seen.get(id);
     if (t && at - t.lastAt > this.windowMs) t = undefined;
     t ??= { lastAt: at, senders: new Set(), principals: new Set(), reported: new Set(), ruleLike };

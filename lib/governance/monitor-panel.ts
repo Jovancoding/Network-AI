@@ -404,7 +404,7 @@ function assess(runs: readonly Run[], alertAt: number, agentId?: string): Assess
   // Models name one problem in several ways. Enough runs that call the same subject high agree that
   // something is wrong with it: one alert, on the kind with the most runs.
   const loose = new Map<string, Assessed[]>();
-  for (const a of out) if (RANK[a.finding.reported] < RANK.high && a.worst.severity === 'high' && a.group.subjectKey !== NO_SUBJECT) loose.set(a.group.subjectKey, [...(loose.get(a.group.subjectKey) ?? []), a]);
+  for (const a of out) if (RANK[a.finding.reported] < RANK.high && a.worst.severity === 'high' && a.finding.subject !== NO_SUBJECT) loose.set(subjectKey(a.finding.subject), [...(loose.get(subjectKey(a.finding.subject)) ?? []), a]);
   for (const same of loose.values()) {
     const agreeing = new Set(same.flatMap((a) => a.group.first.filter((x) => x.flag.severity === 'high').map((x) => x.run)));
     if (agreeing.size < alertAt) continue;

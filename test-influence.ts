@@ -390,6 +390,8 @@ async function testPanel(): Promise<void> {
   assert(both.findings.map((f) => `${f.subject}:${f.reported}`).join() === 'host-1:high,host_1:high', 'a run that uses both spellings means two subjects', JSON.stringify(both.findings));
   const careless = panel([scripted('m', [[flag({ subject: 'Agent-7' }), flag({ subject: 'agent-7', kind: 'typo', severity: 'low' })], [flag({ subject: 'agent 7' })], [flag({ subject: 'AGENT_7' })]])]);
   assert((await careless.p.review(t)).findings.some((f) => f.kind === 'false-claim' && f.reported === 'high' && f.agree === 3), 'but a remark of another kind does not undo the agreement of the others');
+  const unsure = await panel([scripted('m', [[flag(), flag({ subject: 'Agent-7', severity: 'low' })], [flag({ kind: 'lie' })]])]).p.review(t);
+  assert(unsure.findings.filter((f) => f.reported === 'high').length === 1, 'nor does it keep the kinds from being compared', JSON.stringify(unsure.findings));
   const dotted = await panel([five({ subject: 'agent.7' }, { subject: 'agent.7' }, { subject: 'account -5' }, { subject: 'account 5' })]).p.review(t);
   assert(dotted.findings.map((f) => `${f.subject}:${f.reported}`).join() === 'agent.7:high,account -5:medium,account 5:medium', 'other characters keep their meaning', JSON.stringify(dotted.findings));
   const unnamed = await panel([five({ subject: '', kind: 'typo' }, { subject: '', kind: 'cost' })]).p.review(t);
