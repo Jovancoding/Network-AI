@@ -116,6 +116,7 @@ Every log entry uses the same outer structure:
 | `expires_at` | ISO 8601 UTC | Token expiry (default: 5 minutes from grant) |
 | `restrictions` | string[] | Resource-type-specific restrictions applied |
 | `granted_at` | ISO 8601 UTC | Same as envelope `timestamp` |
+| `warning` | string, optional | Trust and risk alone would not have been enough; `NETWORK_AI_JUSTIFICATION_MODE=lower-only` refuses such a request |
 
 ---
 

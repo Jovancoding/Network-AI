@@ -339,6 +339,29 @@ function testConfinedReadsDeletesAndLinks(python: string): void {
   }
 }
 
+function testJustificationMode(python: string): void {
+  section('check_permission.py: the justification can lower the score, not raise it');
+  const ask = (mode: string) => `import os\nos.environ["NETWORK_AI_JUSTIFICATION_MODE"] = "${mode}"\nres["r"] = m.evaluate_permission("strategy_advisor", "FILE_EXPORT", "Need the specific quarterly sales figures for the annual board report, ticket 42", None, True)\nres["log"] = m.AUDIT_LOG.read_text(encoding="utf-8")`;
+  const run = (mode: string) => {
+    let r: { out: Record<string, unknown>; raw: string } = { out: {}, raw: '' };
+    withScriptsProject((root) => { fs.mkdirSync(path.join(root, 'data')); r = runScriptPy(python, root, 'check_permission.py', 'data/x', ask(mode)); });
+    return { g: (r.out['r'] ?? {}) as { granted?: boolean; warning?: string; reason?: string; scores?: { justification: number; trust: number; risk: number; weighted: number } }, log: String(r.out['log'] ?? ''), raw: r.raw.slice(0, 400) };
+  };
+  const warn = run('');
+  assert(warn.g.granted === true && /justification/.test(warn.g.warning ?? ''), 'default: still granted, with a warning', warn.raw);
+  assert(/"permission_granted".*"warning"/.test(warn.log), 'the audit entry carries the warning', warn.log.slice(0, 400));
+  withScriptsProject((root) => {
+    const r = spawnSync(python, [path.join(root, 'scripts', 'check_permission.py'), '--agent', 'strategy_advisor', '--resource', 'FILE_EXPORT', '--confirm-high-risk', '--justification', 'Need the specific quarterly sales figures for the annual board report, ticket 42'], { encoding: 'utf8', timeout: 60_000, env: { ...process.env, NETWORK_AI_ENV: '', NETWORK_AI_JUSTIFICATION_MODE: '', PYTHONIOENCODING: 'utf-8' } });
+    assert(/WARNING: Granted only because of the justification/.test(r.stdout ?? ''), 'the text output shows the warning', `${r.stdout}${r.stderr}`.slice(0, 400));
+  });
+  const strict = run('lower-only');
+  assert(strict.g.granted === false && /below threshold/.test(strict.g.reason ?? ''), 'lower-only: refused', strict.raw);
+  const w = warn.g.scores, s = strict.g.scores;
+  assert(w !== undefined && Math.abs(w.weighted - (w.justification * 0.4 + w.trust * 0.3 + (1 - w.risk) * 0.3)) < 1e-9 && s?.weighted === 0.45, 'the formulas: 40/30/30, and trust with risk alone, rounded', JSON.stringify([w, s]));
+  const typo = run('lower_only');
+  assert(typo.g.granted === false && /must be/.test(typo.g.reason ?? ''), 'a misspelled mode is refused', typo.raw);
+}
+
 function testRedirectedDataDirectory(python: string): void {
   section('All skill scripts: a redirected data/ directory is refused (ClawHub "write helper follows a symlinked data directory")');
   const linkType = process.platform === 'win32' ? 'junction' : 'dir';
@@ -386,6 +409,7 @@ function main(): void {
     testSharedFile(python);
     testPendingPaths(python);
     testRedirectedDataDirectory(python);
+    testJustificationMode(python);
     testConfinedReadsDeletesAndLinks(python);
   }
   process.stdout.write(`\n${passed} passed, ${failed} failed\n`);

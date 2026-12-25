@@ -29,7 +29,7 @@ import type { IAgentAdapter, AgentPayload, AgentContext, AdapterConfig } from '.
 
 // Extracted modules (Phase 1.1 — split god-file)
 import { SharedBlackboard } from './lib/shared-blackboard';
-import { AuthGuardian } from './lib/auth-guardian';
+import { AuthGuardian, type JustificationMode } from './lib/auth-guardian';
 import { ExplainabilityTracer } from './lib/explainability';
 import type { DecisionCard, DecisionFactor } from './lib/explainability';
 import { OrchestratorEventBus } from './lib/event-bus';
@@ -137,6 +137,8 @@ export class SwarmOrchestrator implements OpenClawSkill {
       validationConfig?: Partial<ValidationConfig>;
       qualityThreshold?: number;
       aiReviewCallback?: AIReviewCallback;
+      /** How an agent's justification counts in the permission score (see {@link AuthGuardian}) */
+      justificationMode?: JustificationMode;
     }
   ) {
     if (workspacePath !== undefined && typeof workspacePath !== 'string') {
@@ -150,6 +152,7 @@ export class SwarmOrchestrator implements OpenClawSkill {
     this.authGuardian = new AuthGuardian({
       trustLevels: options?.trustLevels,
       resourceProfiles: options?.resourceProfiles,
+      justificationMode: options?.justificationMode,
     });
     this.adapters = adapterRegistry ?? new AdapterRegistry();
     this.taskDecomposer = new TaskDecomposer(this.blackboard, this.authGuardian, this.adapters, { systemToken: this.systemToken });
@@ -1086,6 +1089,7 @@ export default SwarmOrchestrator;
 // Named exports for direct usage (re-exported from extracted modules)
 export { SharedBlackboard } from './lib/shared-blackboard';
 export { AuthGuardian } from './lib/auth-guardian';
+export type { JustificationMode } from './lib/auth-guardian';
 export { TaskDecomposer } from './lib/task-decomposer';
 export { ExplainabilityTracer } from './lib/explainability';
 export type { DecisionCard, DecisionFactor } from './lib/explainability';
@@ -1664,12 +1668,13 @@ export function createSwarmOrchestrator(config?: Partial<typeof CONFIG> & {
   validationConfig?: Partial<ValidationConfig>;
   qualityThreshold?: number;
   aiReviewCallback?: AIReviewCallback;
+  justificationMode?: JustificationMode;
 }): SwarmOrchestrator {
   if (config !== undefined && (typeof config !== 'object' || config === null || Array.isArray(config))) {
     throw new ValidationError('config must be a plain object');
   }
   if (config) {
-    const { adapters: adapterList, adapterRegistry, trustLevels, resourceProfiles, validationConfig, qualityThreshold, aiReviewCallback, ...rest } = config;
+    const { adapters: adapterList, adapterRegistry, trustLevels, resourceProfiles, validationConfig, qualityThreshold, aiReviewCallback, justificationMode, ...rest } = config;
     Object.assign(CONFIG, rest);
 
     const registry = adapterRegistry ?? new AdapterRegistry();
@@ -1679,6 +1684,7 @@ export function createSwarmOrchestrator(config?: Partial<typeof CONFIG> & {
       validationConfig,
       qualityThreshold,
       aiReviewCallback,
+      justificationMode,
     });
 
     // Initialize adapters if provided
