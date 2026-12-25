@@ -164,7 +164,7 @@ export function readJsonFile(file: string): unknown {
 
 /**
  * Load egress routes from a JSON array:
- * `[{ name, upstream, methods?, pathPrefixes?, forwardHeaders?, credential?: { header, env, prefix? } }]`.
+ * `[{ name, upstream, methods?, pathPrefixes?, forwardHeaders?, record?, credential?: { header, env, prefix? } }]`.
  * Each `credential.env` must name a set environment variable.
  */
 export function loadRoutes(file: string, env: NodeJS.ProcessEnv = process.env): EgressRoute[] {
@@ -176,6 +176,9 @@ export function loadRoutes(file: string, env: NodeJS.ProcessEnv = process.env): 
     // A misspelled list would silently let every header through.
     const misspelled = Object.keys(r).find((k) => k !== 'forwardHeaders' && /header|^forward/i.test(k));
     if (misspelled !== undefined) throw new TypeError(`route ${i} has an unknown field "${misspelled.slice(0, 64)}"; did you mean forwardHeaders?${/claim/i.test(misspelled) ? ' (--allow-claim-headers is an option of the proxy command)' : ''}`);
+    const notRecord = Object.keys(r).find((k) => k !== 'record' && /record/i.test(k));
+    if (notRecord !== undefined) throw new TypeError(`route ${i} has an unknown field "${notRecord.slice(0, 64)}"; did you mean record?`);
+    if (r['record'] !== undefined && typeof r['record'] !== 'boolean') throw new TypeError(`route ${i}.record must be true or false`);
     if (typeof r['name'] !== 'string' || typeof r['upstream'] !== 'string') throw new TypeError(`route ${i} needs string name and upstream`);
     const route: EgressRoute = {
       name: r['name'],
@@ -183,6 +186,7 @@ export function loadRoutes(file: string, env: NodeJS.ProcessEnv = process.env): 
       methods: stringList(r['methods'], `route ${i}.methods`),
       pathPrefixes: stringList(r['pathPrefixes'], `route ${i}.pathPrefixes`),
       forwardHeaders: stringList(r['forwardHeaders'], `route ${i}.forwardHeaders`),
+      ...(r['record'] === true ? { record: true } : {}),
     };
     const fin = r['financial'];
     if (fin !== undefined) {

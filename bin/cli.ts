@@ -26,6 +26,9 @@ import { isLoopbackHost } from '../lib/http-guards';
 import {
   AuditTail,
   EgressProxy,
+  FileConversationLog,
+  listConversationLogs,
+  readConversationLog,
   GuardedMatcher,
   HttpLeaseTransport,
   HttpSentryControl,
@@ -1506,6 +1509,88 @@ perpetualCmd.command('authority')
     }
   });
 
+const CONVERSATION_KEY_ENV = 'NETWORK_AI_CONVERSATION_KEY';
+
+function conversationKey(): string {
+  const key = process.env[CONVERSATION_KEY_ENV];
+  if (!key) die(`${CONVERSATION_KEY_ENV} is not set (at least 32 characters, e.g. from: openssl rand -hex 32)`);
+  return key;
+}
+
+/** A size in GiB; "500MB" or "1,5" must not become another number. */
+function parseGib(option: string): (value: string) => number {
+  return (value) => {
+    const bytes = /^\d+(\.\d+)?$/.test(value) ? Math.floor(Number(value) * 1024 ** 3) : 0;
+    if (!Number.isSafeInteger(bytes) || bytes < 1) die(`${option} needs a number of GiB above 0, such as 0.5: ${value}`);
+    return bytes;
+  };
+}
+
+perpetualCmd.command('conversations')
+  .description(`Check and print recorded conversations (needs ${CONVERSATION_KEY_ENV}); exit 1 when something is damaged or missing`)
+  .requiredOption('--dir <dir>', 'directory given to `perpetual proxy --conversation-dir`')
+  .option('--run <id>', 'print the entries of this run; without it, one line per file')
+  .option('--audit <file>', 'proxy audit log (egress_audit.jsonl); reports entries it names that are not in the files')
+  .option('--since <date>', 'do not report entries from before this date as missing, e.g. because you deleted older files')
+  .action((opts: { dir: string; run?: string; audit?: string; since?: string }) => {
+    try {
+      const key = conversationKey();
+      const since = opts.since === undefined ? 0 : Date.parse(opts.since);
+      if (Number.isNaN(since)) die(`invalid date: ${opts.since}`);
+      // The text comes from agents and models: never send control characters to the terminal.
+      const show = (value: unknown) => process.stdout.write(JSON.stringify(value).replace(/[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/gu, (c) => c.split('').map((u) => `\\u${u.charCodeAt(0).toString(16).padStart(4, '0')}`).join('')) + '\n');
+      // The audit first: a running proxy writes an entry before it names it there.
+      const audit = opts.audit ? fs.readFileSync(opts.audit, 'utf8').split('\n') : [];
+      const known = new Set<string>();
+      const keys = new Map<string, Buffer>();
+      const ends: { missing: string; runId: string; at: number; before: string }[] = [];
+      let bad = false;
+      let found = opts.run === undefined;
+      for (const file of listConversationLogs(opts.dir)) {
+        try {
+          let log: ReturnType<typeof readConversationLog> | undefined;
+          try { log = readConversationLog(file, key, keys); } catch { /* read again below */ }
+          // The proxy may be writing this file right now.
+          if (!log || log.brokenAt !== null) log = readConversationLog(file, key, keys);
+          if (log.after && log.after.at >= since) ends.push({ missing: log.after.hash, runId: log.runId, at: log.after.at, before: path.basename(file) });
+          for (const h of log.hashes) known.add(h);
+          const renamed = path.basename(file) !== log.name;
+          const damaged = renamed || log.brokenAt !== null;
+          if (damaged) bad = true;
+          // Damage counts for every run, so it is shown with --run too.
+          if (opts.run === undefined || damaged) show({ file: path.basename(file), runId: log.runId, startedAt: new Date(log.startedAt).toISOString(), entries: log.entries.length, brokenAt: log.brokenAt, ...(renamed ? { error: `copied or renamed; written as ${log.name}` } : {}) });
+          if (opts.run !== undefined && log.runId !== opts.run) continue;
+          found = true;
+          if (opts.run !== undefined) for (const e of log.entries) show(e);
+        } catch (err) {
+          bad = true;
+          show({ file: path.basename(file), error: err instanceof Error ? err.message : String(err) });
+        }
+      }
+      if (!found) {
+        bad = true;
+        show({ error: 'no file for this run' });
+      }
+      for (const end of ends) {
+        if (known.has(end.missing) || (opts.run !== undefined && end.runId !== opts.run)) continue;
+        bad = true;
+        show(end);
+      }
+      for (const line of audit) {
+        if (!line.includes('"recordHash"')) continue;
+        let event: { recordHash?: unknown; runId?: unknown; at?: unknown };
+        try { event = JSON.parse(line) as typeof event; } catch { bad = true; show({ error: 'damaged audit line' }); continue; }
+        if (typeof event.recordHash !== 'string' || known.has(event.recordHash) || (opts.run !== undefined && event.runId !== opts.run)) continue;
+        if (typeof event.at === 'number' && event.at < since) continue;
+        bad = true;
+        show({ missing: event.recordHash, runId: event.runId, at: event.at });
+      }
+      process.exitCode = bad ? 1 : 0;
+    } catch (err) {
+      die(err instanceof Error ? err.message : String(err));
+    }
+  });
+
 perpetualCmd.command('proxy')
   .description(`Run the lease-gated egress proxy (revocation checks use ${ROLE_SECRET_ENV.sentry})`)
   .requiredOption('--authority-pub <files...>', 'authority public key(s) (.pub); several for k-of-n')
@@ -1518,9 +1603,12 @@ perpetualCmd.command('proxy')
   .option('--tls-terminated', 'acknowledge that a TLS terminator fronts the remote bind')
   .option('--agent-user <user>', 'OS user (name or uid) the agents run as; the proxy refuses to run as it')
   .option('--tripwires <manifest>', `decoy manifest from \`perpetual tripwires\`; hits are refused and reported with ${SENTRY_SECRET_ENV_PREFIX}PROXY`)
+  .option('--conversation-dir <dir>', `store the requests and answers of routes with "record": true here, encrypted with ${CONVERSATION_KEY_ENV}`)
+  .option('--conversation-gib <n>', 'refuse recorded requests when --conversation-dir holds this much (default 10)', parseGib('--conversation-gib'))
+  .option('--conversation-run-gib <n>', 'the same for one run (default 1)', parseGib('--conversation-run-gib'))
   .option('--allow-claim-headers', 'turn off a protection: pass on headers in which an agent claims a sender, address, or other method (routes with forwardHeaders keep their list)')
   .option('--accept-risk <ids...>', 'start despite these failed posture checks (audited)')
-  .action((opts: { allowClaimHeaders?: boolean; authorityPub: string[]; routes: string; authorityUrl: string[]; authorityThreshold: number; port: number; host: string; allowRemote?: boolean; tlsTerminated?: boolean; agentUser?: string; tripwires?: string; acceptRisk?: string[] }, cmd: Command) => {
+  .action((opts: { allowClaimHeaders?: boolean; conversationDir?: string; conversationGib?: number; conversationRunGib?: number; authorityPub: string[]; routes: string; authorityUrl: string[]; authorityThreshold: number; port: number; host: string; allowRemote?: boolean; tlsTerminated?: boolean; agentUser?: string; tripwires?: string; acceptRisk?: string[] }, cmd: Command) => {
     const g = cmd.optsWithGlobals<{ data: string; json: boolean }>();
     const auditFile = path.join(resolveData(g), 'egress_audit.jsonl');
     const statusSecret = process.env[ROLE_SECRET_ENV.sentry];
@@ -1531,7 +1619,7 @@ perpetualCmd.command('proxy')
       postureGate('egress-proxy', {
         role: 'proxy',
         agentUser: opts.agentUser,
-        secrets: { sentry: statusSecret, 'sentry:proxy': proxySecret },
+        secrets: { sentry: statusSecret, 'sentry:proxy': proxySecret, ...(opts.conversationDir ? { conversation: conversationKey() } : {}) },
         bind: { host: opts.host, allowRemote: opts.allowRemote === true, tlsTerminated: opts.tlsTerminated === true },
         authorityThreshold: opts.authorityThreshold,
       }, opts.acceptRisk ?? [], auditFile);
@@ -1539,6 +1627,18 @@ perpetualCmd.command('proxy')
       const tripwires = opts.tripwires ? loadTripwires(opts.tripwires) : undefined;
       const alerts = tripwires && proxySecret ? opts.authorityUrl.map((u) => new HttpSentryControl(u, proxySecret)) : undefined;
       const keys = opts.authorityPub.map((f) => readPublicKey(f));
+      const routes = loadRoutes(opts.routes);
+      if (routes.some((r) => r.record) !== (opts.conversationDir !== undefined)) die('--conversation-dir and routes with "record": true go together; only one of them is set');
+      if (!opts.conversationDir && (opts.conversationGib ?? opts.conversationRunGib) !== undefined) die('--conversation-gib and --conversation-run-gib need --conversation-dir');
+      const recorder = opts.conversationDir ? new FileConversationLog({
+        dir: opts.conversationDir, key: conversationKey(),
+        ...(opts.conversationGib !== undefined ? { maxTotalBytes: opts.conversationGib } : {}),
+        ...(opts.conversationRunGib !== undefined ? { maxRunBytes: opts.conversationRunGib } : {}),
+        onWarning: (message) => {
+          process.stderr.write(`egress proxy: ${message}\n`);
+          appendJsonl(auditFile, { source: 'egress-proxy', at: Date.now(), outcome: 'control', reason: message });
+        },
+      }) : undefined;
       const proxy = new EgressProxy({
         ...(keys.length === 1 && opts.authorityThreshold === 1 ? { authorityPublicKey: keys[0] } : { authorityPublicKeys: keys, authorityThreshold: opts.authorityThreshold }),
         // Stopping needs one authority: any "inactive" (or no answer at all) refuses.
@@ -1547,7 +1647,8 @@ perpetualCmd.command('proxy')
           const results = await Promise.allSettled(transports.map((t) => t.leaseStatus(leaseId, runId)));
           return quorumActive(results.map((r) => (r.status === 'fulfilled' ? r.value : 'unknown'))) === 'active';
         },
-        routes: loadRoutes(opts.routes),
+        routes,
+        ...(recorder ? { recorder } : {}),
         ...(opts.allowClaimHeaders ? { allowClaimHeaders: true } : {}),
         tripwires,
         onTripwire: alerts

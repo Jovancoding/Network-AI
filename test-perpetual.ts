@@ -16,11 +16,14 @@ import * as os from 'os';
 import * as path from 'path';
 import * as http from 'http';
 import { randomBytes } from 'crypto';
-import { spawn, type ChildProcess } from 'child_process';
+import { spawn, spawnSync, type ChildProcess } from 'child_process';
 import type { AddressInfo } from 'net';
 import {
   BudgetBalancer,
   EgressProxy,
+  FileConversationLog,
+  listConversationLogs,
+  readConversationLog,
   GuardedPaths,
   HttpLeaseTransport,
   LeaseAuthority,
@@ -47,7 +50,7 @@ import {
   pcrExtend,
   signKeyRotation,
 } from './lib/perpetual';
-import type { EgressEvent, EgressRoute, Heartbeat, LeaseAuthorityOptions, LeaseDecision, LeaseTransport, RenewalPolicy, SignedBudgetPolicy, SignedGuardedApproval, SignedLease, SignedPolicy } from './lib/perpetual';
+import type { ConversationEntry, ConversationRecorder, EgressEvent, EgressRoute, Heartbeat, LeaseAuthorityOptions, LeaseDecision, LeaseTransport, RenewalPolicy, SignedBudgetPolicy, SignedGuardedApproval, SignedLease, SignedPolicy } from './lib/perpetual';
 import { AgentRuntime } from './lib/agent-runtime';
 import { GovernedModelGateway } from './lib/model-gateway';
 import { LockedBlackboard } from './lib/locked-blackboard';
@@ -564,9 +567,10 @@ async function testProxyHeaders(): Promise<void> {
       fs.writeFileSync(path.join(dir, 'a.pub'), exportPublicKeyPem(real.authority.publicKey));
       fs.writeFileSync(path.join(dir, 'routes.json'), JSON.stringify([{ name: 'llm', upstream: upstreamBase }]));
       const realLease = encodeLeaseHeader(real.authority.issue('run-cli').lease!);
+      const conversationKey = randomBytes(32).toString('hex');
       const viaCli = async (...flags: string[]): Promise<string> => {
         const child = spawn(process.execPath, ['-r', 'ts-node/register', CLI, '--data', dir, 'perpetual', 'proxy', '--authority-pub', path.join(dir, 'a.pub'), '--routes', path.join(dir, 'routes.json'), '--authority-url', statusUrl, '--port', '0', ...flags],
-          { env: { ...process.env, TS_NODE_TRANSPILE_ONLY: 'true', [ROLE_SECRET_ENV.sentry]: randomBytes(32).toString('hex') }, stdio: ['ignore', 'pipe', 'pipe'] });
+          { env: { ...process.env, TS_NODE_TRANSPILE_ONLY: 'true', [ROLE_SECRET_ENV.sentry]: randomBytes(32).toString('hex'), NETWORK_AI_CONVERSATION_KEY: conversationKey }, stdio: ['ignore', 'pipe', 'pipe'] });
         let out = '';
         try {
           const url = await new Promise<string>((resolve, reject) => {
@@ -588,12 +592,247 @@ async function testProxyHeaders(): Promise<void> {
       const turnedOff = await viaCli('--allow-claim-headers');
       assert(on === '200 undefined 400', 'perpetual proxy: the protection is on by default', on);
       assert(turnedOff === '200 root 200', 'perpetual proxy --allow-claim-headers turns it off', turnedOff);
+
+      const refusals = await Promise.all([viaCli('--conversation-gib', '500MB'), viaCli('--conversation-run-gib', '0,5'), viaCli('--conversation-gib', '1')]);
+      assert(refusals[0]!.includes('--conversation-gib needs a number') && refusals[1]!.includes('--conversation-run-gib needs a number') && refusals[2]!.includes('need --conversation-dir'), 'perpetual proxy: a size that is no number, or has no use, is refused by name', refusals.join(' | '));
+      fs.writeFileSync(path.join(dir, 'routes.json'), JSON.stringify([{ name: 'llm', upstream: upstreamBase, record: true }]));
+      const recording = ['--conversation-dir', path.join(dir, 'conversations')];
+      const roomy = await viaCli(...recording);
+      const smallLog = await viaCli(...recording, '--conversation-gib', '0.0000002');
+      const smallRun = await viaCli(...recording, '--conversation-run-gib', '0.0000002');
+      const why = fs.readFileSync(path.join(dir, 'egress_audit.jsonl'), 'utf8').split('\n').filter((l) => l.includes('no room left')).map((l) => (JSON.parse(l) as EgressEvent).reason ?? '');
+      assert(roomy.startsWith('200') && smallLog.startsWith('503') && smallRun.startsWith('503') && /maxTotalBytes/.test(why[0] ?? '') && /maxRunBytes/.test(why.at(-1) ?? ''), 'perpetual proxy: both limits of the conversation log work', [roomy, smallLog, smallRun, ...why].join(' | '));
       assert(fs.readFileSync(path.join(dir, 'egress_audit.jsonl'), 'utf8').split('claim headers from agents are passed on').length === 2, 'and the audit says so');
     } finally {
       await new Promise<void>((r) => status2.close(() => r()));
       fs.rmSync(dir, { recursive: true, force: true });
     }
   } finally { await new Promise<void>((r) => upstream.close(() => r())); }
+}
+
+async function testRecordedConversations(): Promise<void> {
+  section('Egress proxy: recorded conversations');
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'nai-conv-'));
+  const logs = path.join(dir, 'log');
+  const key = randomBytes(32).toString('hex'), apiKey = randomBytes(24).toString('hex');
+  let hits = 0;
+  const upstream = http.createServer((req, res) => {
+    hits++;
+    if (req.url === '/v1/echo') { res.setHeader('Content-Type', 'application/x-ndjson'); res.setHeader('X-Answer', `in a header ${String(req.headers['x-api-key'])}`); res.end(Buffer.concat([Buffer.from([0xff]), Buffer.from(`${String(req.headers['x-api-key'])} ${Buffer.from(String(req.headers['x-api-key'])).toString('base64')}`)])); return; }
+    if (req.url === '/v1/big') { res.end(Buffer.alloc(3000, 0x61)); return; }
+    if (req.url === '/v1/drop') { req.socket.destroy(); return; }
+    if (req.url === '/v1/half') { res.writeHead(200, { 'Content-Length': '100' }); res.write('part'); setTimeout(() => res.destroy(), 20); return; }
+    if (req.url === '/v1/bytes') { res.setHeader('Content-Type', 'application/octet-stream'); res.end(Buffer.from([0xff, 0xfe, 0])); return; }
+    res.setHeader('Content-Type', 'application/json');
+    res.end(JSON.stringify({ answer: 'hello', echo: req.headers['x-api-key'] }));
+  });
+  const upstreamBase = await listen(upstream);
+  const { clock, authority } = setup();
+  const lease = encodeLeaseHeader(authority.issue('run-cv').lease!);
+  const events: EgressEvent[] = [];
+  const make = (recorder: ConversationRecorder | undefined, record: unknown = true, financial?: EgressRoute['financial']) => new EgressProxy({
+    authorityPublicKey: authority.publicKey, isLeaseActive: async () => true, now: () => clock.wall, onEvent: (e) => { events.push(e); }, recorder, maxResponseBytes: 2000,
+    routes: [{ name: 'llm', upstream: upstreamBase, credential: { header: 'X-Api-Key', value: () => apiKey }, record: record as boolean, ...(financial ? { financial } : {}) }],
+  });
+  const send = async (proxy: EgressProxy, url: string, body?: string, extra: Record<string, string> = {}): Promise<{ status: number; text: string }> => {
+    const server = http.createServer(proxy.httpHandler());
+    const base = await listen(server);
+    try {
+      const r = await fetch(`${base}/llm${url}`, { method: body === undefined ? 'GET' : 'POST', body, headers: { 'X-Network-AI-Lease': lease, 'Content-Type': 'application/json', ...extra } });
+      return { status: r.status, text: await r.text() };
+    } finally { await new Promise<void>((r) => server.close(() => r())); }
+  };
+  try {
+    const recorder = new FileConversationLog({ dir: logs, key });
+    const proxy = make(recorder);
+    const question = JSON.stringify({ messages: ['a private question \u010d'] });
+    const ok = await send(proxy, '/v1/chat?a=1', question);
+    const file = listConversationLogs(logs)[0]!;
+    const log = readConversationLog(file, key);
+    const [q, a] = log.entries;
+    assert(ok.status === 200 && log.brokenAt === null && log.runId === 'run-cv' && log.entries.length === 2, 'request and answer are stored', JSON.stringify(log));
+    assert(q?.kind === 'request' && q.body === question && q.path === '/v1/chat?a=1' && q.method === 'POST' && a?.kind === 'response' && a.body === ok.text && a.status === 200 && a.exchangeId === q.exchangeId, 'both are complete and belong together', JSON.stringify([q, a]));
+    assert(!JSON.stringify(log).includes(apiKey), 'the injected credential is not stored');
+    assert(!fs.readFileSync(file, 'utf8').includes('private question'), 'the file is encrypted');
+    assert(events.at(-1)?.recordHash === log.hashes[1], 'the audit names the last entry');
+    if (process.platform !== 'win32') assert((fs.statSync(file).mode & 0o777) === 0o600, 'the file is 0600');
+
+    await send(proxy, '/v1/bytes');
+    const lost = [await send(proxy, '/v1/drop'), await send(proxy, '/v1/half')];
+    const more = readConversationLog(file, key);
+    assert(more.entries[3]?.bodyEncoding === 'base64' && Buffer.from(more.entries[3].body ?? '', 'base64').equals(Buffer.from([0xff, 0xfe, 0])), 'an answer that is not text is stored exactly');
+    assert(lost.every((r) => r.status === 502) && more.entries.filter((e) => e.kind === 'failure').length === 2 && more.entries.length === 8, 'a request without an answer is stored too', JSON.stringify(more.entries.map((e) => e.kind)));
+
+    const dropped = events.filter((e) => e.reason === 'upstream unreachable');
+    assert(dropped.length === 1 && more.hashes.includes(dropped[0]?.recordHash ?? ''), 'the audit names the entry of a request without an answer, once', JSON.stringify(dropped));
+    const big = await send(proxy, '/v1/big');
+    assert(big.status === 502 && readConversationLog(file, key).entries.at(-1)?.reason === 'upstream response too large', 'an answer that is too large is noted');
+    const get = await (async () => {
+      const server = http.createServer(proxy.httpHandler());
+      const base = new URL(await listen(server));
+      try {
+        return await new Promise<number>((resolve, reject) => {
+          const r = http.request({ host: base.hostname, port: base.port, method: 'GET', path: '/llm/v1/chat', headers: { 'X-Network-AI-Lease': lease, 'Content-Length': '6' } }, (x) => { x.resume(); x.on('end', () => resolve(x.statusCode ?? 0)); });
+          r.on('error', reject);
+          r.end('unsent');
+        });
+      } finally { await new Promise<void>((r) => server.close(() => r())); }
+    })();
+    assert(get === 200 && readConversationLog(file, key).entries.at(-2)?.body === '', 'the body of a GET is not sent on, so it is not recorded as sent');
+    const echo = await send(proxy, '/v1/echo', '{}', { 'X-Note': 'prompt in a header' });
+    const [eq, ea] = readConversationLog(file, key).entries.slice(-2);
+    const eb = Buffer.from(ea?.body ?? '', 'base64');
+    assert(eq?.headers?.['x-note'] === 'prompt in a header' && ea?.headers?.['x-answer'] === 'in a header [REDACTED]' && !Object.keys(eq.headers).some((h) => /api-key|lease/i.test(h)), 'headers are stored, without the credential and the lease', JSON.stringify([eq, ea]));
+    assert(eb[0] === 0xff && eb.toString('latin1').slice(1) === '[REDACTED] [REDACTED]' && !echo.text.includes(apiKey), 'the credential is removed from answers of any type', eb.toString('latin1'));
+
+    const lines = fs.readFileSync(file, 'utf8').split('\n');
+    const damage = (name: string, l: string[]) => { const f = path.join(dir, name); fs.writeFileSync(f, l.join('\n')); return readConversationLog(f, key); };
+    assert(damage('swap', [lines[0]!, lines[2]!, lines[1]!, '']).brokenAt === 2, 'entries in another order are noticed');
+    assert(damage('gap', [lines[0]!, lines[1]!, ...lines.slice(3)]).brokenAt === 3, 'a removed entry is noticed');
+    const flipped = Buffer.from(lines[2]!, 'base64'); flipped[40] ^= 1;
+    assert(damage('flip', [lines[0]!, lines[1]!, flipped.toString('base64'), ...lines.slice(3)]).brokenAt === 3, 'a changed entry is noticed');
+    const head = JSON.parse(lines[0]!) as { runId: string };
+    assert(damage('head', [JSON.stringify({ ...head, runId: 'other' }), ...lines.slice(1)]).brokenAt === 2, 'a changed run name is noticed');
+    assert(damage('alone', [lines[0]!, '']).brokenAt === 2 && damage('alone2', [lines[0]!]).brokenAt === 2, 'a file cut back to its first line is noticed');
+    const torn = damage('torn', [lines[0]!, lines[1]!, lines[2]!.slice(0, 50)]);
+    assert(torn.brokenAt === 3 && torn.entries.length === 1, 'half a line at the end is noticed, and what comes before it is readable');
+    throwsSync(() => readConversationLog(file, randomBytes(32).toString('hex')), 'another key opens nothing, and is reported as such');
+
+    await send(make(new FileConversationLog({ dir: logs, key })), '/v1/chat', '{}');
+    assert(listConversationLogs(logs).length === 2 && listConversationLogs(logs).every((f) => readConversationLog(f, key).brokenAt === null), 'after a restart the run continues in a new file');
+
+    const before = hits;
+    const full = await send(make(new FileConversationLog({ dir: logs, key, maxTotalBytes: 100 })), '/v1/chat', '{}');
+    assert(full.status === 503 && hits === before, 'a request that cannot be stored is not forwarded');
+    let calls = 0;
+    const second = await send(make({ record: async () => { if (++calls > 1) throw new Error('disk'); return 'h1'; } }), '/v1/chat', '{}');
+    assert(second.status === 502 && !second.text.includes('hello') && events.at(-1)?.recordHash === 'h1', 'an answer that cannot be stored is not returned', JSON.stringify(second));
+    assert(events.at(-1)?.reason?.endsWith(': disk') === true && events.at(-1)?.status === 502 && !second.text.includes('disk'), 'the audit says why, the agent does not learn it', JSON.stringify(events.at(-1)));
+    calls = 0;
+    const third = await send(make({ record: async () => { if (++calls > 1) throw new Error('disk'); return 'h1'; } }), '/v1/big');
+    assert(third.status === 502 && events.at(-1)?.reason === 'upstream response too large: disk' && !third.text.includes('disk'), 'also when a failure cannot be stored', JSON.stringify(events.at(-1)));
+    assert((await send(make(undefined, false), '/v1/chat', '{}')).status === 200 && events.at(-1)?.recordHash === undefined, 'other routes are not recorded');
+    const paid = make({ record: (() => { let n = 0; return () => { if (++n === 1) throw new Error('disk'); return 'h1'; }; })() }, true, { amountField: 'usd', maxPerRequestUsd: 5, maxPerRunUsd: 5 });
+    const pay = [await send(paid, '/v1/chat', '{"usd":5}'), await send(paid, '/v1/chat', '{"usd":5}'), await send(paid, '/v1/chat', '{"usd":5}')].map((r) => r.status);
+    assert(pay.join() === '503,200,403', 'a request that was not forwarded does not count as spent', pay.join());
+
+    const small = path.join(dir, 'small');
+    const entry = (runId: string, body: string): ConversationEntry => ({ at: 1, kind: 'request', exchangeId: 'x', runId, leaseId: 'l', route: 'llm', body, bodyEncoding: 'utf8' });
+    const fails = (fn: () => unknown) => { try { fn(); return false; } catch { return true; } };
+    const warnings: string[] = [];
+    const bounded = new FileConversationLog({ dir: small, key, maxTotalBytes: 20_000, maxRunBytes: 9_000, maxFileBytes: 2_000, onWarning: (m) => { warnings.push(m); } });
+    let kept = 0;
+    while (kept < 100 && !fails(() => bounded.record(entry('run-a', 'x'.repeat(700))))) kept++;
+    const files = listConversationLogs(small);
+    assert(kept >= 5 && kept < 9 && files.length >= 2 && files.map((f) => readConversationLog(f, key)).every((l) => l.brokenAt === null && l.entries.length > 0), 'a run goes on in a new file, up to its own limit', `${kept} ${files.length}`);
+    for (let i = 0; i < 20; i++) fails(() => bounded.record(entry('run-a', 'x'.repeat(700))));
+    assert(listConversationLogs(small).length === files.length, 'refused entries leave no files behind');
+    assert(!fails(() => bounded.record(entry('run-b', 'x'))) && warnings.length === 1, 'another run still has room');
+    while (!fails(() => bounded.record(entry('run-c', 'x'.repeat(700)))));
+    while (!fails(() => bounded.record(entry('run-d', 'x'.repeat(700)))));
+    assert(warnings.filter((w) => /^the conversation log uses more than 80%/.test(w)).length === 1 && warnings.filter((w) => w.includes('"run-a"')).length === 1, 'a warning comes before the log or a run is full', JSON.stringify(warnings));
+    assert(listConversationLogs(small).reduce((n, f) => n + fs.statSync(f).size, 0) <= 20_000, 'the limit holds');
+    assert(fails(() => new FileConversationLog({ dir: small, key, maxTotalBytes: 20_000, maxRunBytes: 9_000 }).record(entry('run-a', 'x'.repeat(700)))), 'and also after a restart');
+    if (process.platform !== 'win32') {
+      fs.mkdirSync(path.join(dir, 'open')); fs.chmodSync(path.join(dir, 'open'), 0o755);
+      throwsSync(() => new FileConversationLog({ dir: path.join(dir, 'open'), key }), 'a directory that others can open is refused');
+    }
+
+    throwsSync(() => make(undefined), 'a recorded route without a recorder is refused');
+    throwsSync(() => make(recorder, 'yes'), 'record must be a boolean');
+    throwsSync(() => new FileConversationLog({ dir: logs, key: 'short' }), 'a short key is refused');
+
+    const audit = path.join(dir, 'audit.jsonl');
+    const cli = (...args: string[]) => spawnSync(process.execPath, ['-r', 'ts-node/register/transpile-only', path.join(__dirname, 'bin', 'cli.ts'), 'perpetual', 'conversations', '--dir', logs, ...args], { encoding: 'utf8', cwd: __dirname, timeout: 60_000, env: { ...process.env, NETWORK_AI_CONVERSATION_KEY: key } });
+    fs.writeFileSync(audit, events.filter((e) => e.recordHash && e.recordHash !== 'h1').map((e) => JSON.stringify(e)).join('\n') + '\n');
+    const good = cli('--audit', audit, '--run', 'run-cv');
+    assert(good.status === 0 && good.stdout.includes('a private question'), 'the command prints a run and finds every entry of the audit', good.stdout.slice(0, 300) + good.stderr.slice(0, 300));
+    // A file names the end of the one before it, so that its last request cannot be cut off.
+    const chained = path.join(dir, 'chained');
+    const long = new FileConversationLog({ dir: chained, key, maxFileBytes: 2_000 });
+    for (let i = 0; i < 6; i++) long.record({ ...entry('run-a', 'x'.repeat(700)), at: 1_000 + i });
+    const parts = listConversationLogs(chained).map((f) => ({ f, l: readConversationLog(f, key) })).sort((a, b) => (a.l.entries[0]?.at ?? 0) - (b.l.entries[0]?.at ?? 0));
+    const chain = (...args: string[]) => spawnSync(process.execPath, ['-r', 'ts-node/register', CLI, 'perpetual', 'conversations', '--dir', chained, ...args], { encoding: 'utf8', env: { ...process.env, TS_NODE_TRANSPILE_ONLY: 'true', NETWORK_AI_CONVERSATION_KEY: key } });
+    assert(parts.length === 3 && parts.every((p) => p.l.entries.length === 2) && parts.every((p, i) => p.l.after?.hash === parts[i - 1]?.l.hashes.at(-1)) && chain().status === 0, 'files of one run are linked');
+    const whole = fs.readFileSync(parts[0]!.f, 'utf8');
+    const middle = fs.readFileSync(parts[1]!.f, 'utf8');
+    fs.unlinkSync(parts[1]!.f);
+    const gone = chain('--run', 'run-a');
+    long.record({ ...entry('run-b', 'x'), at: 1_010 });
+    const other = chain('--run', 'run-b');
+    assert(gone.status === 1 && gone.stdout.includes(parts[1]!.l.hashes.at(-1)!) && other.status === 0, 'a missing file in the middle is found, and reported for its own run only', gone.stdout.slice(0, 300) + other.stdout.slice(0, 300));
+    fs.writeFileSync(parts[1]!.f, middle);
+    const copy = path.join(chained, `copy${path.basename(parts[0]!.f)}`);
+    fs.writeFileSync(copy, whole);
+    const copied = chain('--run', 'run-a');
+    assert(copied.status === 1 && copied.stdout.includes('copied or renamed'), 'a copied or renamed file is reported', copied.stdout.slice(0, 300));
+    fs.writeFileSync(copy, whole.split('\n')[0]! + '\n');
+    const elsewhere = chain('--run', 'run-b');
+    assert(elsewhere.status === 1 && elsewhere.stdout.includes(path.basename(copy)), 'with --run, damage in another file is shown', elsewhere.stdout.slice(0, 300));
+    fs.unlinkSync(copy);
+    fs.writeFileSync(parts[0]!.f, whole.split('\n').slice(0, -2).join('\n') + '\n');
+    const cutEnd = chain();
+    assert(cutEnd.status === 1 && cutEnd.stdout.includes('"missing"') && chain('--since', '2020-01-01').status === 0, 'a cut end of an earlier file is found, also without the audit', cutEnd.stdout.slice(0, 300) + cutEnd.stderr.slice(0, 300));
+
+    // A write that fails halfway, as on a full disk.
+    const shaky = path.join(dir, 'shaky');
+    const diskLog = new FileConversationLog({ dir: shaky, key });
+    const nodeFs = require('node:fs') as { writeSync: (...a: unknown[]) => number };
+    const realWrite = nodeFs.writeSync;
+    const failing = (fn: () => void) => {
+      let calls = 0;
+      nodeFs.writeSync = (fd, data) => { if (calls++ > 0) throw new Error('ENOSPC'); return realWrite(fd, data, 0, 30); };
+      try { fn(); } finally { nodeFs.writeSync = realWrite; }
+    };
+    failing(() => { assert(fails(() => diskLog.record(entry('run-a', 'x'))), 'a failed write is reported'); });
+    assert(listConversationLogs(shaky).length === 0, 'and leaves no new file behind');
+    diskLog.record(entry('run-a', 'one'));
+    failing(() => { fails(() => diskLog.record(entry('run-a', 'two'))); });
+    diskLog.record(entry('run-a', 'three'));
+    const healed = listConversationLogs(shaky).map((f) => readConversationLog(f, key));
+    assert(healed.every((l) => l.brokenAt === null) && healed.flatMap((l) => l.entries.map((e) => e.body)).sort().join() === 'one,three', 'and no half line in an old one', JSON.stringify(healed.map((l) => l.brokenAt)));
+
+    // When the half line cannot be taken back either, recording goes on in another file.
+    const fsAll = nodeFs as unknown as { ftruncateSync: unknown };
+    const realTruncate = fsAll.ftruncateSync;
+    fsAll.ftruncateSync = () => { throw new Error('EIO'); };
+    try { failing(() => { fails(() => diskLog.record(entry('run-a', 'four'))); }); } finally { fsAll.ftruncateSync = realTruncate; }
+    diskLog.record(entry('run-a', 'five'));
+    const hurt = listConversationLogs(shaky).map((f) => readConversationLog(f, key));
+    assert(hurt.filter((l) => l.brokenAt !== null).length === 1 && hurt.flatMap((l) => l.entries.map((e) => e.body)).sort().join() === 'five,one,three', 'a half line that stays is reported, and later entries are readable', JSON.stringify(hurt.map((l) => l.brokenAt)));
+
+    const again: string[] = [];
+    const freed = path.join(dir, 'freed');
+    const warner = new FileConversationLog({ dir: freed, key, maxTotalBytes: 6_000, onWarning: (m) => { again.push(m); } });
+    const realNow = Date.now;
+    try {
+      while (!fails(() => warner.record(entry('run-a', 'x'.repeat(300)))));
+      for (const f of listConversationLogs(freed)) fs.unlinkSync(f);
+      Date.now = () => realNow() + 120_000;
+      while (!fails(() => warner.record(entry('run-b', 'x'.repeat(300)))));
+    } finally { Date.now = realNow; }
+    assert(again.length === 2, 'the warning comes again after space was made', JSON.stringify(again));
+
+    const missing = cli('--run', 'run-zz');
+    assert(missing.status === 1 && missing.stdout.includes('no file for this run'), 'an unknown run is reported');
+    // Without the last lines up to and including the request that got no answer.
+    fs.writeFileSync(file, lines.slice(0, 5).join('\n') + '\n');
+    const cut = cli('--audit', audit);
+    assert(cut.status === 1 && cut.stdout.includes(dropped[0]?.recordHash ?? '-'), 'a cut end is found with the audit, also a request without an answer', cut.stdout.slice(0, 300) + cut.stderr.slice(0, 300));
+    const later = cli('--audit', audit, '--since', '2999-01-01');
+    assert(later.status === 0, 'events before --since are skipped', later.stdout.slice(0, 300) + later.stderr.slice(0, 300));
+    new FileConversationLog({ dir: logs, key }).record({ ...entry('run-esc', 'a\u009bb\u061cc\u202ed'), at: 1 });
+    const esc = cli('--run', 'run-esc');
+    assert(/a\\u009bb\\u061cc\\u202ed/.test(esc.stdout), 'control characters are escaped', esc.stdout.slice(0, 300));
+    fs.writeFileSync(file, lines.slice(0, 5).join('\n') + '\nhalf');
+    const half = cli();
+    assert(half.status === 1 && half.stdout.includes('"brokenAt":6'), 'a damaged file is reported', half.stdout.slice(0, 300));
+    fs.writeFileSync(file, 'x');
+    assert(cli().status === 1, 'an unreadable file is reported');
+  } finally {
+    await new Promise<void>((r) => upstream.close(() => r()));
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
 }
 
 // ---------------------------------------------------------------------------
@@ -627,6 +866,12 @@ function testFiles(): void {
     assert(loadRoutes(routesFile, env)[0].forwardHeaders?.join() === 'x-trace', 'the header list of a route is read');
     fs.writeFileSync(routesFile, JSON.stringify([{ name: 'llm', upstream: 'https://api.example.com', forwardHeaders: 'x-trace' }]));
     throwsSync(() => loadRoutes(routesFile, env), 'a header list that is not an array is refused');
+    fs.writeFileSync(routesFile, JSON.stringify([{ name: 'llm', upstream: 'https://api.example.com', record: true }]));
+    assert(loadRoutes(routesFile, env)[0].record === true, 'the record setting of a route is read');
+    for (const wrong of [{ record: 'true' }, { recorded: true }, { Record: true }]) {
+      fs.writeFileSync(routesFile, JSON.stringify([{ name: 'llm', upstream: 'https://api.example.com', ...wrong }]));
+      throwsSync(() => loadRoutes(routesFile, env), `a wrong record setting is refused: ${JSON.stringify(wrong)}`);
+    }
     for (const field of ['forwardHeader', 'forwardHeadres', 'headers']) {
       fs.writeFileSync(routesFile, JSON.stringify([{ name: 'llm', upstream: 'https://api.example.com', [field]: ['x-trace'] }]));
       throwsSync(() => loadRoutes(routesFile, env), `a misspelled header list is refused: ${field}`);
@@ -918,6 +1163,7 @@ async function main(): Promise<void> {
   await testHttp();
   await testProxy();
   await testProxyHeaders();
+  await testRecordedConversations();
   testFiles();
   await testCli();
 

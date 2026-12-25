@@ -79,6 +79,8 @@ export type { Checkpoint, CheckpointScope, SignedCheckpoint } from './checkpoint
 export type { AlertLevel, TightenDelta, AuthorityEvent, LeaseAuthorityOptions, AuthoritySecrets } from './lease-authority';
 export { LeaseGuard, HttpLeaseTransport, QuorumLeaseTransport, verifyLeaseWith } from './lease-guard';
 export type { LeaseTransport, CosignTransport, HaltTrigger, LeaseGuardOptions } from './lease-guard';
+export { FileConversationLog, listConversationLogs, readConversationLog } from './conversation-log';
+export type { ConversationEntry, ConversationEnd, ConversationFile, ConversationRecorder, FileConversationLogOptions } from './conversation-log';
 export { EgressProxy, encodeLeaseHeader, LEASE_HEADER_MAX_BYTES } from './egress-proxy';
 export type { EgressRoute, EgressEvent, EgressProxyOptions } from './egress-proxy';
 export { writeKeyPair, writeSplitKeyPair, readPublicKey, readKeyPair, readBounded, readJsonFile, loadRoutes, readRoleSecrets, ROLE_SECRET_ENV, SENTRY_SECRET_ENV_PREFIX } from './files';

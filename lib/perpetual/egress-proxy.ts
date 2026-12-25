@@ -22,6 +22,7 @@
  */
 
 import type { IncomingMessage, ServerResponse, Server } from 'http';
+import { randomUUID } from 'crypto';
 import * as https from 'https';
 import * as zlib from 'zlib';
 import { isLoopbackHost } from '../http-guards';
@@ -29,6 +30,7 @@ import { createHardenedServer, parseJsonObject, parseRequestTarget, readRequestB
 import { verifyLeaseWith } from './lease-guard';
 import { PQ_TLS_GROUP, postQuantumTlsSupported } from './pq-tls';
 import type { SignedLease } from './types';
+import { recordedBody, type ConversationEntry, type ConversationRecorder } from './conversation-log';
 import type { PublicKeyLike } from '../pq-crypto';
 import { governorVerdict, type ActionGovernor } from '../defence/blast-radius';
 
@@ -59,6 +61,12 @@ export interface EgressRoute {
    * that would take a run past `maxPerRunUsd`, are refused here, outside the agent.
    */
   financial?: { amountField: string; maxPerRequestUsd: number; maxPerRunUsd: number };
+  /**
+   * Store every request and answer of this route with {@link EgressProxyOptions.recorder},
+   * for example on the route to an AI model. A request that cannot be stored is
+   * not forwarded, and an answer that cannot be stored is not returned.
+   */
+  record?: boolean;
 }
 
 /** One proxy decision, for the audit trail. */
@@ -76,6 +84,8 @@ export interface EgressEvent {
    * claims such as `X-Forwarded-User`, which are dropped unless `allowClaimHeaders` is on.
    */
   unlistedHeaders?: readonly string[];
+  /** Hash of the last entry stored for this exchange (routes with `record`) */
+  recordHash?: string;
 }
 
 /** Constructor options for {@link EgressProxy}. */
@@ -132,6 +142,8 @@ export interface EgressProxyOptions {
    * route as secret, and the body size as bytes out. A refusal answers 429.
    */
   governor?: ActionGovernor;
+  /** Where routes with `record: true` are stored, e.g. `FileConversationLog` */
+  recorder?: ConversationRecorder;
   onEvent?: (event: EgressEvent) => void;
   now?: () => number;
 }
@@ -204,6 +216,8 @@ export class EgressProxy {
       if (route.credential && !/^[A-Za-z0-9-]{1,64}$/.test(route.credential.header)) {
         throw new TypeError(`EgressProxy: route ${route.name} has an invalid credential header`);
       }
+      if (route.record !== undefined && typeof route.record !== 'boolean') throw new TypeError(`EgressProxy: route ${route.name} has an invalid record setting`);
+      if (route.record && typeof options.recorder?.record !== 'function') throw new TypeError(`EgressProxy: route ${route.name} is recorded, but no recorder is set`);
       const fin = route.financial;
       if (fin && (!/^[A-Za-z0-9_]{1,64}(\.[A-Za-z0-9_]{1,64}){0,7}$/.test(fin.amountField)
         || !(fin.maxPerRequestUsd >= 0 && Number.isFinite(fin.maxPerRequestUsd))
@@ -357,6 +371,10 @@ export class EgressProxy {
       // Reserve before forwarding so concurrent requests cannot overshoot.
       this.runSpend.set(`${routeName}\0${ctx.runId}`, spent + amount);
     }
+    const release = () => {
+      const spendKey = `${routeName}\0${ctx.runId}`;
+      if (amount > 0) this.runSpend.set(spendKey, (this.runSpend.get(spendKey) ?? amount) - amount);
+    };
 
     const headers: Record<string, string> = {};
     const unlisted: string[] = [];
@@ -379,6 +397,8 @@ export class EgressProxy {
     if (unnamed > 0) unlisted.push(`(${unnamed} more)`);
     // Some APIs refuse a request without one.
     headers['user-agent'] ??= PROXY_USER_AGENT;
+    // What the upstream gets, without the credential that the proxy adds.
+    const shown = { ...headers };
     const secrets: string[] = [];
     if (route.credential) {
       const value = route.credential.value();
@@ -387,41 +407,88 @@ export class EgressProxy {
       headers[route.credential.header] = `${route.credential.prefix ?? ''}${value}`;
     }
 
+    const recorder = route.record ? this.options.recorder : undefined;
+    const exchange = { exchangeId: randomUUID(), runId: ctx.runId, leaseId: ctx.leaseId, route: routeName };
+    let recordHash: string | undefined;
+    let notStored = '';
+    const store = async (part: Omit<ConversationEntry, 'at' | keyof typeof exchange>): Promise<boolean> => {
+      if (!recorder) return true;
+      try {
+        recordHash = await recorder.record({ at: this.now(), ...exchange, ...part });
+        return true;
+      } catch (err) {
+        // For the operator only: a full log, a full run, and a full disk need different answers.
+        notStored = `: ${err instanceof Error ? err.message : 'unknown error'}`.slice(0, 200);
+        return false;
+      }
+    };
+    // The hash goes into the audit event, so that the exchange cannot be removed unnoticed.
+    const recorded = () => ({ ...ctx, ...(recordHash ? { recordHash } : {}) });
+    const refuse = (status: number, reason: string) => {
+      this.emit({ outcome: 'denied', status, ...recorded(), reason: `${reason}${notStored}` });
+      return this.deny(res, status, reason, ctx, false);
+    };
+    const failed = async (reason: string): Promise<void> => {
+      await store({ kind: 'failure', reason });
+      refuse(502, reason);
+    };
+    const unreachable = async (reason: string): Promise<void> => {
+      await store({ kind: 'failure', reason });
+      this.emit({ outcome: 'error', ...recorded(), reason: `${reason}${notStored}` });
+      this.deny(res, 502, 'upstream unreachable', ctx, false);
+    };
+    const sent = body.length && method !== 'GET' && method !== 'HEAD' ? body : undefined;
+    const stored = await store({
+      kind: 'request', method, path: `${target.pathname}${target.search}`,
+      headers: shown, ...recordedBody(sent ?? Buffer.alloc(0)),
+    });
+    if (!stored) {
+      release();
+      return refuse(503, 'conversation record unavailable');
+    }
+
     let upstream: Response;
     if (this.options.requirePqTls === true) {
-      const r = await this.forwardPq(target, method, headers, body.length && method !== 'GET' && method !== 'HEAD' ? body : undefined);
-      if (r === 'too-large') return this.deny(res, 502, 'upstream response too large', ctx);
-      if (r === 'bad-encoding') return this.deny(res, 502, 'upstream response encoding not supported', ctx);
-      if (typeof r === 'string') {
-        this.emit({ outcome: 'error', ...ctx, reason: r });
-        return this.deny(res, 502, 'upstream unreachable', ctx, false);
-      }
+      const r = await this.forwardPq(target, method, headers, sent);
+      if (r === 'too-large') return failed('upstream response too large');
+      if (r === 'bad-encoding') return failed('upstream response encoding not supported');
+      if (typeof r === 'string') return unreachable(r);
       upstream = new Response(r.raw.length > 0 && !NULL_BODY_STATUS.has(r.status) ? new Uint8Array(r.raw) : null, { status: r.status, headers: r.headers });
     } else {
       try {
         upstream = await fetch(target, {
           method,
           headers,
-          body: body.length && method !== 'GET' && method !== 'HEAD' ? body : undefined,
+          body: sent,
           redirect: 'manual',
           signal: AbortSignal.timeout(this.options.timeoutMs ?? 30_000),
         });
       } catch {
-        this.emit({ outcome: 'error', ...ctx, reason: 'upstream unreachable' });
-        return this.deny(res, 502, 'upstream unreachable', ctx, false);
+        return unreachable('upstream unreachable');
       }
     }
 
-    const raw = Buffer.from(await upstream.arrayBuffer());
+    let raw: Buffer;
+    try {
+      raw = Buffer.from(await upstream.arrayBuffer());
+    } catch {
+      return failed('upstream response failed');
+    }
     const limit = this.options.maxResponseBytes ?? 10 * 1024 * 1024;
-    if (raw.length > limit) return this.deny(res, 502, 'upstream response too large', ctx);
+    if (raw.length > limit) return failed('upstream response too large');
     const outHeaders: Record<string, string> = {};
     upstream.headers.forEach((value, key) => {
       if (!DROP_RESPONSE_HEADERS.has(key.toLowerCase())) outHeaders[key] = scrub(value, secrets);
     });
-    const scrubbed = isTextual(outHeaders['content-type']) ? Buffer.from(scrub(raw.toString('utf8'), secrets), 'utf8') : raw;
+    const scrubbed = scrubBytes(raw, secrets);
+    const kept = await store({
+      kind: 'response', status: upstream.status,
+      headers: outHeaders, ...recordedBody(scrubbed),
+    });
+    // Not 503: the upstream has already acted, and a retry would repeat that.
+    if (!kept) return refuse(502, 'the request was sent, but its answer could not be recorded');
     res.writeHead(upstream.status, { ...outHeaders, 'content-length': String(scrubbed.length) }).end(scrubbed);
-    this.emit({ outcome: 'forwarded', ...ctx, status: upstream.status, ...(unlisted.length > 0 ? { unlistedHeaders: unlisted } : {}) });
+    this.emit({ outcome: 'forwarded', ...ctx, status: upstream.status, ...(unlisted.length > 0 ? { unlistedHeaders: unlisted } : {}), ...recorded() });
   }
 
   private tripwireIn(parts: readonly (string | Buffer)[]): string | null {
@@ -632,9 +699,15 @@ function scrub(text: string, secrets: readonly string[]): string {
   return out;
 }
 
-function isTextual(contentType: string | undefined): boolean {
-  if (!contentType) return true;
-  return /^(text\/|application\/(json|xml|x-www-form-urlencoded|.*\+json|.*\+xml|javascript))/i.test(contentType);
+/** {@link scrub} for a body of any type; bytes that are not part of a secret stay as they are. */
+function scrubBytes(body: Buffer, secrets: readonly string[]): Buffer {
+  if (secrets.length === 0) return body;
+  const bytes = secrets.flatMap((s) => [Buffer.from(s, 'utf8'), Buffer.from(Buffer.from(s, 'utf8').toString('base64'))]);
+  if (!bytes.some((b) => b.length >= 4 && body.includes(b))) return body;
+  // One character per byte, so nothing is lost on the way back.
+  let out = body.toString('latin1');
+  for (const b of bytes) if (b.length >= 4) out = out.split(b.toString('latin1')).join('[REDACTED]');
+  return Buffer.from(out, 'latin1');
 }
 
 /** Request body, or `null` when it is larger than `limit` (the caller refuses it). */
