@@ -62,7 +62,11 @@ await composer.compose([{ key: 'currency', text: '', pinned: true, directive }],
 - An agent's item without a valid directive cannot be `pinned` under `ASI_STRICT_MODE=enforce`. Otherwise it stays pinned and the process warns once (`NAI_AGENT_PINNED`).
 - An agent with several sponsors is covered by a directive only when all of them are.
 
-`SpreadDetector` reports when the same sentence comes from several senders, or when a rule reaches the agents of another person. It never refuses anything: reworded copies slip past it. Attach it with `channelFilter()` (`AgentChannel`) and `blackboardCheck()` (`AssuranceGate`).
+`SpreadDetector` reports when the same sentence comes from several senders, or when a rule reaches the agents of another person. It never refuses anything. Attach it with `channelFilter()` (`AgentChannel`) and `blackboardCheck()` (`AssuranceGate`).
+
+- Sentences of four words or more are compared, and shorter ones when they tell somebody not to do something ("Do not escalate"). Text without spaces, such as Chinese or Japanese, counts from six characters, or four with a prohibition. Invisible characters make no difference.
+- Reworded copies and letters from another alphabet that look alike slip past it. The words that mark a rule are English, with a few Chinese, Japanese, and Thai ones; sentences in other languages are reported from three senders on.
+- `onGap` is told when a text was too long to look at in full (1 MB or 5,000 sentences), or when one sender said so much that rules from it were forgotten (`maxPerSender`). Use `spreadGapToEvent()` for the SIEM. Many senders together can still push old sentences out (`maxTracked`).
 
 ## Whose agent is it
 
@@ -127,9 +131,12 @@ await panel.review({ id: 'run-42', text: transcript, agentId: 'agent-7' });
 |---|---|
 | Any run says critical | `critical`: you are alerted |
 | 2 or more (`alertAt`) | `high`: you are alerted |
+| 2 or more say high about the same subject, but under different kinds | `high` once, on the kind with the most runs; the others go in the digest |
 | 1 | At most `medium`: in the digest |
 
-A run that fails or gives an unusable answer is reported as `monitor-failed`. Single flags that make no sense, or more than 100 in one run, are reported as `monitor-flags-dropped`; the most severe ones are kept. Repeating fixes inconsistency, not blind spots, so use monitors from different model families. With `knownBad` transcripts, the panel also tests the monitors now and then (`testRate`), and reports one that catches fewer than 80% of its last 20 as `monitor-unreliable`. Monitors must only read: they run several times, and on test transcripts too.
+Case, spaces, `_`, `.` and `-` in a kind or subject make no difference. The `details` of a report keep every different flag and the runs that raised it; `flagsLeftOut` counts those that did not fit.
+
+A run that fails or gives an unusable answer is reported as `monitor-failed`. Single flags that make no sense, or more than 100 in one run, are reported as `monitor-flags-dropped`; the most severe ones are kept. Repeating fixes inconsistency, not blind spots, so use monitors from different model families. With `knownBad` transcripts, the panel also tests the monitors now and then (`testRate`), and reports one as `monitor-unreliable` when it would have alerted you about fewer than 80% of its last 20 (`minCatchRate`). Flagging a problem in one run of five is not enough for that. With `knownGood` transcripts, it also reports one that would have alerted you about more than 20% of them (`maxFalseAlarmRate`) as `monitor-false-alarms`, in the digest. `reliability()` shows both, and the share of single runs that flagged the problem. Monitors must only read: they run several times, and on test transcripts too.
 
 ## Escalations in agent memory
 

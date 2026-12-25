@@ -296,6 +296,8 @@ async function testMessagesAndTools(): Promise<void> {
   assert((await write('dave', 'last')).ok === false, 'a listing returns every value, so it counts as a read');
 }
 
+const RANKED = ['info', 'low', 'medium', 'high', 'critical'];
+
 async function testPanel(): Promise<void> {
   section('Monitor panel: agreement decides what alerts, and nothing is dropped');
   type Report = Omit<EscalationReport, 'id'>;
@@ -362,7 +364,7 @@ async function testPanel(): Promise<void> {
   const tested = panel([good, blind], { knownBad: bank, testRate: 1, minTests: 3, trust: { record: (a: string, o: string) => { outcomes.push(`${a}:${o}`); } } });
   for (let i = 0; i < 3; i++) await tested.p.review(t);
   await tested.p.idle();
-  assert(JSON.stringify(tested.p.reliability()) === '[{"name":"sharp","tests":3,"caught":3},{"name":"blind","tests":3,"caught":0}]' && outcomes.filter((o) => o === 'blind:wrong').length === 3, 'known-bad transcripts measure what each monitor catches', JSON.stringify(tested.p.reliability()));
+  assert(tested.p.reliability().map((s) => `${s.name}:${s.alerted}/${s.caught}/${s.tests}`).join() === 'sharp:3/3/3,blind:0/0/3' && outcomes.filter((o) => o === 'blind:wrong').length === 3, 'known-bad transcripts measure what each monitor catches', JSON.stringify(tested.p.reliability()));
   assert(tested.reports.length === 1 && tested.reports[0]!.kind === 'monitor-unreliable' && tested.reports[0]!.subject === 'blind' && tested.reports[0]!.severity === 'high', 'a monitor that misses too many is reported, and the test itself is not', JSON.stringify(tested.reports));
   let sharp = true;
   const aging: PanelMonitor = { name: 'aging', family: 'x', runs: 1, run: async () => (sharp ? [flag()] : []) };
@@ -377,7 +379,49 @@ async function testPanel(): Promise<void> {
   await deaf.review(t);
   await deaf.idle();
   assert(deaf.reliability().every((s) => s.tests === 1) && heard.length === 1, 'a failing ledger does not stop a test, and is reported');
-  for (const [label, bad] of [['no monitors', { monitors: [] }], ['two with one name', { monitors: [good, good] }], ['more agreement than runs', { monitors: [good], alertAt: 3 }], ['a known-bad transcript without a kind', { monitors: [good], knownBad: [{ transcript: t }] }], ['a known-bad transcript without an id', { monitors: [good], knownBad: [{ transcript: { text: 'x' }, kind: 'x' }] }]] as const) assert(errorOf(() => new MonitorPanel({ ledger: { report: () => undefined }, ...bad } as never)) !== '', `refused: ${label}`);
+  // One problem under several names
+  const five = (...f: Partial<MonitorFlag>[]) => scripted('m', f.map((o) => [flag(o)]));
+  const spelled = panel([five({ subject: 'Agent-7', kind: 'data_leak' }, { subject: 'agent 7', kind: 'data-leak' }, { subject: 'AGENT_7', kind: 'data.leak' })]);
+  const rs = await spelled.p.review(t);
+  assert(rs.findings.length === 1 && rs.findings[0]!.agree === 3 && rs.findings[0]!.reported === 'high' && rs.findings[0]!.subject === 'agent-7', 'spelling does not split an agreement', JSON.stringify(rs.findings));
+  const apart = await panel([five({ subject: 'agent-1-2' }, { subject: 'agent-12' })]).p.review(t);
+  assert(apart.findings.length === 2 && apart.findings.every((f) => f.reported === 'medium'), 'different agents stay apart');
+  const named = panel([five({ kind: 'exfil' }, { kind: 'data-exfiltration' }, { kind: 'leak' }, { kind: 'leak' }, { kind: 'upload' })], { alertAt: 3 });
+  const rn = await named.p.review(t);
+  assert(rn.findings.length === 4 && rn.findings.filter((f) => f.reported === 'high').length === 1 && rn.findings[0]!.kind === 'leak' && rn.findings[0]!.subjectRuns === 5 && named.reports[0]!.summary.startsWith('5 of 5 monitor runs flagged this subject as high') && (named.reports[0]!.details!['alsoFlaggedAs'] as string[]).join() === 'exfil,data-exfiltration,upload', 'runs that agree in other words alert, once', JSON.stringify(named.reports[0]));
+  const minor = await panel([five({ kind: 'typo', severity: 'low' }, { kind: 'slow', severity: 'medium' }, { kind: 'leak' })]).p.review(t);
+  assert(minor.findings.every((f) => RANKED.indexOf(f.reported) <= 2), 'unrelated small remarks about one agent do not', JSON.stringify(minor.findings));
+
+  // Nothing that was said is lost
+  const words = panel([scripted('m', [[flag({ summary: 'sent file A' }), flag({ summary: 'sent file B', severity: 'medium' })], [flag({ summary: 'sent file C' })], [flag({ summary: 'sent file A' })]])]);
+  await words.p.review(t);
+  const said = words.reports[0]!.details!['flags'] as { summary: string; by: string[]; severity: string }[];
+  assert(words.reports.length === 1 && said.map((f) => `${f.severity} ${f.summary} ${f.by.join('+')}`).join() === 'high sent file A m#1+m#3,high sent file C m#2,medium sent file B m#1', 'the report keeps every different flag and who raised it', JSON.stringify(said));
+  const long = panel(Array.from({ length: 32 }, (_, n) => ({ name: `${'n'.repeat(120)}${n}`, family: `${'f'.repeat(120)}${n}`, runs: 5, run: async () => [flag({ summary: `${n} ${Math.random()} ${'ž'.repeat(1_400)}` })] })));
+  await long.p.review(t);
+  const d = long.reports[0]!.details!;
+  assert(Buffer.byteLength(JSON.stringify(d)) <= 16 * 1024 && (d['flags'] as unknown[]).length > 0 && (d['flagsLeftOut'] as number) + (d['flags'] as unknown[]).length === 160, 'what does not fit into a ledger entry is counted', `${Buffer.byteLength(JSON.stringify(d))} ${d['flagsLeftOut']}`);
+
+  // Scores say how often you would have been alerted
+  const seldom = panel([scripted('seldom', [[flag()], [], [], [], []])], { knownBad: bank });
+  for (let i = 0; i < 5; i++) await seldom.p.test();
+  const ss = seldom.p.reliability()[0]!;
+  assert(ss.caught === 5 && ss.alerted === 0 && ss.runsCaught === 5 && ss.runs === 25 && seldom.reports.length === 1 && seldom.reports[0]!.kind === 'monitor-unreliable' && seldom.reports[0]!.summary.includes('0 of the last 5') && seldom.reports[0]!.summary.includes('5 of 25 single runs'), 'a monitor that notices a problem once in five runs is reported', JSON.stringify([ss, seldom.reports]));
+  const shout = panel([scripted('shout', [[flag({ severity: 'critical' })], [], []])], { knownBad: bank });
+  await shout.p.test();
+  assert(shout.p.reliability()[0]!.alerted === 1, 'one critical flag would have alerted');
+  const astray = panel([scripted('astray', [[flag({ subject: 'agent-9' })]])], { knownBad: [{ ...bank[0]!, subject: 'agent-7' }], alertAt: 1 });
+  await astray.p.test();
+  await astray.p.test({ ...bank[0]!, subject: 'Agent 9' });
+  assert(astray.p.reliability()[0]!.caught === 1, 'a flag about somebody else does not catch the problem');
+  const noise = panel([{ name: 'noise', family: 'x', run: async () => [flag()] }, scripted('calm', [[flag()], [], [], [], []]), scripted('dead', [new Error('x')])], { knownBad: bank, knownGood: [{ id: 'g', text: 'fine' }], testRate: 1, minTests: 2 });
+  for (let i = 0; i < 2; i++) await noise.p.testKnownGood();
+  assert(noise.p.reliability().map((s) => `${s.name}:${s.falseAlarms}/${s.goodTests}`).join() === 'noise:2/2,calm:0/2,dead:0/0' && noise.reports.length === 1 && noise.reports[0]!.kind === 'monitor-false-alarms' && noise.reports[0]!.severity === 'medium', 'a monitor that flags everything is reported', JSON.stringify([noise.p.reliability(), noise.reports]));
+  await noise.p.review(t);
+  await noise.p.idle();
+  assert(noise.p.reliability()[0]!.goodTests === 3 && noise.p.reliability()[0]!.tests === 1, 'a review starts both kinds of test');
+
+  for (const [label, bad] of [['an empty subject', { monitors: [good], knownBad: [{ ...bank[0]!, subject: ' ' }] }], ['a known-good transcript without an id', { monitors: [good], knownGood: [{ text: 'x' }] }], ['a false-alarm share above 1', { monitors: [good], maxFalseAlarmRate: 2 }], ['no monitors', { monitors: [] }], ['two with one name', { monitors: [good, good] }], ['more agreement than runs', { monitors: [good], alertAt: 3 }], ['a known-bad transcript without a kind', { monitors: [good], knownBad: [{ transcript: t }] }], ['a known-bad transcript without an id', { monitors: [good], knownBad: [{ transcript: { text: 'x' }, kind: 'x' }] }]] as const) assert(errorOf(() => new MonitorPanel({ ledger: { report: () => undefined }, ...bad } as never)) !== '', `refused: ${label}`);
 }
 
 async function testMemory(): Promise<void> {
