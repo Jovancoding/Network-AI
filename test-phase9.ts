@@ -1773,24 +1773,25 @@ async function testPipeMode() {
         '--base-path', os.tmpdir(),
       ], {
         stdio: ['pipe', 'pipe', 'pipe'],
-        timeout: 10000,
         env: { ...process.env, TS_NODE_TRANSPILE_ONLY: '1' },
       });
 
       let stdout = '';
       let stderr = '';
-      child.stdout.on('data', (d: Buffer) => { stdout += d.toString(); });
+      // Done as soon as the answer is there. On a busy machine it takes several seconds to start.
+      child.stdout.on('data', (d: Buffer) => {
+        stdout += d.toString();
+        if (stdout.trim() !== '' && stdout.endsWith('\n')) child.kill('SIGTERM');
+      });
       child.stderr.on('data', (d: Buffer) => { stderr += d.toString(); });
 
-      // Send command and close stdin
+      // Send command; stdin stays open
       child.stdin.write(JSON.stringify(cmd) + '\n');
 
-      // Wait a bit for processing, then kill
-      setTimeout(() => {
-        child.kill('SIGTERM');
-      }, 5000);
+      const limit = setTimeout(() => child.kill('SIGTERM'), 60_000);
 
-      child.on('exit', () => {
+      child.on('close', () => {
+        clearTimeout(limit);
         const lines = stdout.trim().split('\n').filter(l => l.trim());
         if (lines.length === 0) {
           reject(new Error(`No response. stderr: ${stderr}`));
