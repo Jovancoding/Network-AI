@@ -48,7 +48,8 @@ export interface EgressRoute {
    * Request headers of the agent that may be passed on, besides `Accept` and
    * `Content-Type`. `[]` passes only those two. Without this list, other
    * headers pass too, and {@link EgressEvent.unlistedHeaders} names them.
-   * The lease, cookies, `Authorization`, and connection headers never pass.
+   * Claims such as `X-Forwarded-User` pass only when listed. The lease,
+   * cookies, `Authorization`, and connection headers never pass.
    */
   forwardHeaders?: readonly string[];
   /**
@@ -139,15 +140,21 @@ const BASIC_REQUEST_HEADERS = new Set(['accept', 'content-type']);
 /** Sent by most HTTP clients; not worth reporting */
 const CLIENT_NOISE_HEADERS = new Set(['user-agent', 'accept-language', 'accept-encoding', 'sec-fetch-mode', 'cache-control', 'pragma']);
 /**
- * Claims about who sent the request, and headers that make some servers use
- * another method or path than the one checked here. Passed on only when the
- * route lists them.
+ * Claims about who sent the request or which address it was sent to; some
+ * servers believe them. Passed on only when the route lists them.
  */
 const CLAIM_REQUEST_HEADERS = new Set([
-  'forwarded', 'x-forwarded-for', 'x-forwarded-host', 'x-forwarded-proto', 'x-forwarded-port', 'x-forwarded-user', 'x-forwarded-email',
-  'x-forwarded-prefix', 'x-forwarded-uri', 'x-forwarded-method', 'x-forwarded-server', 'x-real-ip', 'x-client-ip', 'x-remote-user', 'x-remote-addr', 'via',
-  'x-http-method', 'x-http-method-override', 'x-method-override', 'x-original-url', 'x-original-method', 'x-rewrite-url',
+  'forwarded', 'via', 'x-real-ip', 'x-client-ip', 'x-cluster-client-ip', 'true-client-ip', 'cf-connecting-ip',
+  'remote-user', 'x-remote-user', 'x-remote-addr', 'x-rewrite-url',
 ]);
+const CLAIM_REQUEST_PREFIXES = ['x-forwarded-', 'x-original-', 'x-auth-request-'] as const;
+/** Ask the server for another method than the one checked here. Dropping one would change what the request does, so it is refused. */
+const METHOD_REQUEST_HEADERS = new Set(['x-http-method', 'x-http-method-override', 'x-method-override']);
+/** Many servers read `X_Api_Key` as `X-Api-Key`, so both are compared in one spelling */
+const canonicalHeader = (name: string): string => name.toLowerCase().replace(/_/g, '-');
+const isClaimHeader = (canonical: string): boolean =>
+  CLAIM_REQUEST_HEADERS.has(canonical) || CLAIM_REQUEST_PREFIXES.some((p) => canonical.startsWith(p));
+const PROXY_USER_AGENT = 'network-ai-egress-proxy';
 const HEADER_NAME = /^[A-Za-z0-9!#$%&'*+.^_`|~-]{1,128}$/;
 const DROP_RESPONSE_HEADERS = new Set(['set-cookie', 'connection', 'keep-alive', 'transfer-encoding', 'content-length', 'content-encoding']);
 /** Statuses whose response must not carry a body */
@@ -197,7 +204,8 @@ export class EgressProxy {
           throw new TypeError(`EgressProxy: route ${route.name} has invalid forwardHeaders`);
         }
         allowed = new Set([...BASIC_REQUEST_HEADERS, ...list.map((h) => h.toLowerCase())]);
-        const never = [...allowed].find((h) => DROP_REQUEST_HEADERS.has(h) || h === route.credential?.header.toLowerCase());
+        const reserved = new Set([...DROP_REQUEST_HEADERS, ...(route.credential ? [canonicalHeader(route.credential.header)] : [])]);
+        const never = list.find((h) => reserved.has(canonicalHeader(h)));
         if (never !== undefined) throw new TypeError(`EgressProxy: route ${route.name} cannot forward the agent's ${never} header`);
       }
       this.routes.set(route.name, { ...route, base, ...(allowed ? { allowed } : {}) });
@@ -303,6 +311,8 @@ export class EgressProxy {
 
     const method = (req.method ?? 'GET').toUpperCase();
     if (!(route.methods ?? ['GET', 'POST']).includes(method)) return this.deny(res, 405, 'method not allowed', ctx);
+    const methodHeader = Object.keys(req.headers).find((h) => METHOD_REQUEST_HEADERS.has(canonicalHeader(h)) && !route.allowed?.has(h));
+    if (methodHeader !== undefined) return this.deny(res, 400, `header ${canonicalHeader(methodHeader)} not allowed`, ctx);
     if (rest.some((seg) => seg === '..' || seg === '.' || decodeURIComponent(seg).includes('/'))) return this.deny(res, 400, 'invalid path', ctx);
     const upstreamPath = `${route.base.pathname.replace(/\/$/, '')}/${rest.join('/')}`;
     if (route.pathPrefixes && !route.pathPrefixes.some((p) => upstreamPath.startsWith(p))) return this.deny(res, 403, 'path not allowed', ctx);
@@ -339,16 +349,23 @@ export class EgressProxy {
     const unlisted: string[] = [];
     // A header named in Connection is meant for this hop only (RFC 9110, 7.6.1).
     const hopOnly = new Set(String(req.headers['connection'] ?? '').toLowerCase().split(',').map((h) => h.trim()));
-    const credentialHeader = route.credential?.header.toLowerCase();
-    for (const [name, value] of Object.entries(req.headers)) {
-      const key = name.toLowerCase();
+    const reserved = new Set([...DROP_REQUEST_HEADERS, ...(route.credential ? [canonicalHeader(route.credential.header)] : [])]);
+    let unnamed = 0;
+    for (const [key, value] of Object.entries(req.headers)) {
+      const canonical = canonicalHeader(key);
       // The agent never supplies the credential header, in any spelling.
-      if (DROP_REQUEST_HEADERS.has(key) || hopOnly.has(key) || key === credentialHeader || value === undefined) continue;
+      if (reserved.has(canonical) || hopOnly.has(key) || value === undefined) continue;
       const listed = route.allowed ? route.allowed.has(key) : BASIC_REQUEST_HEADERS.has(key);
-      if (!listed && !CLIENT_NOISE_HEADERS.has(key) && unlisted.length < 32) unlisted.push(key.slice(0, 64));
-      if (!listed && (route.allowed || CLAIM_REQUEST_HEADERS.has(key))) continue;
+      if (!listed && !CLIENT_NOISE_HEADERS.has(key)) {
+        if (unlisted.length < 100) unlisted.push(key.slice(0, 64));
+        else unnamed++;
+      }
+      if (!listed && (route.allowed || isClaimHeader(canonical))) continue;
       headers[key] = Array.isArray(value) ? value.join(', ') : value;
     }
+    if (unnamed > 0) unlisted.push(`(${unnamed} more)`);
+    // Some APIs refuse a request without one.
+    headers['user-agent'] ??= PROXY_USER_AGENT;
     const secrets: string[] = [];
     if (route.credential) {
       const value = route.credential.value();

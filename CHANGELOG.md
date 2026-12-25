@@ -12,7 +12,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **`forwardHeaders` on egress routes** (opt-in) lists the request headers of an agent that may be passed on. Without a list the proxy audit names the headers that passed, in `unlistedHeaders`.
 
 ### Changed
-- `EgressProxy` no longer passes on headers with claims about the sender (`Forwarded`, `X-Forwarded-*`, `X-Real-IP`, and similar) or that ask for another method or path (`X-HTTP-Method-Override`, `X-Original-URL`, and similar), unless the route lists them. Headers named in `Connection` stay behind, and an agent can no longer add its own value to the credential header.
+- `EgressProxy` treats some request headers of the agent differently, unless the route lists them in `forwardHeaders`:
+  - Claims about the sender or address are not passed on: `Forwarded`, `Via`, `X-Forwarded-*`, `X-Original-*`, `X-Auth-Request-*`, `X-Rewrite-URL`, `X-Real-IP`, `X-Client-IP`, `X-Cluster-Client-IP`, `True-Client-IP`, `CF-Connecting-IP`, `Remote-User`, `X-Remote-User`, and `X-Remote-Addr`.
+  - A request with `X-HTTP-Method`, `X-HTTP-Method-Override`, or `X-Method-Override` gets a 400.
+- Headers named in `Connection` stay behind, and an agent can no longer add its own value to the credential header.
+- A routes file with a misspelled `forwardHeaders` is refused.
+- `network-ai-server` accepts `--flag=value`, and `--secret` without a value stops it.
 - `agent_spawn` and `agent_stop` record the caller as `requestedBy` when the connection has a fixed name.
 
 ## [8.5.0] - 2026-12-25

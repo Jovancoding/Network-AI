@@ -429,7 +429,7 @@ async function testMcpIdentity(): Promise<void> {
       ];
       assert(refused.every((r) => r.rpc.error !== undefined) && calls.length === 3, `${name}: another name never reaches a tool`, JSON.stringify(refused));
 
-      await call(alice, 'agent_spawn', { agent_id: 'carol', task_key: 'task:1', instruction: 'go', requested_by: 'bob' });
+      await call(alice, 'agent_spawn', { agent_id: 'carol', task_key: 'task:1', instruction: 'go', requested_by: 'bob', requestedBy: 'bob' });
       await call(alice, 'agent_stop', { agent_id: 'carol' });
       const task = JSON.parse(String(board.get('task:1')?.value ?? '{}')) as Record<string, unknown>;
       const stop = JSON.parse(String(board.get('agent:stop:carol')?.value ?? '{}')) as Record<string, unknown>;
@@ -439,6 +439,8 @@ async function testMcpIdentity(): Promise<void> {
       const limited = await call(bob, 'config_set', { key: 'x' });
       assert(JSON.stringify(listed) === '["note"]' && limited.rpc.error !== undefined && (await call(bob, 'note')).rpc.error === undefined && calls.at(-1)!.args['agent_id'] === 'bob', `${name}: an agent sees and calls only its own tools`, JSON.stringify([listed, limited]));
       assert(((await post(alice, 'tools/list')).rpc.result?.tools?.length ?? 0) > 3, `${name}: without a tool list, all tools`);
+      const toolsPage = async (h: Record<string, string>) => fetch(`http://127.0.0.1:${port}/tools`, { headers: h });
+      assert((await toolsPage({})).status === 401 && ((await (await toolsPage({ Authorization: `Bearer ${bob}` })).json()) as { count: number }).count === 1, `${name}: GET /tools shows an agent its own tools`);
       assert((await post(secretOf(), 'tools/list')).status === 401 && (await post(agents[1]!.secretSha256!, 'tools/list')).status === 401, `${name}: an unknown secret, or the hash of one, is refused`);
 
       if (name === 'McpSseServer') {
@@ -459,13 +461,31 @@ async function testMcpIdentity(): Promise<void> {
     } finally { await server.close(); }
   }
 
+  // Proofs are checked for the name of the connection, against the arguments as it sent them.
+  const checks: { agentId: string; args: Record<string, unknown>; proof: unknown }[] = [];
+  const gated = new McpCombinedBridge('g');
+  gated.register({ getDefinitions: () => [tool('agent_stop'), tool('note')] as never, call: async (name, args) => ({ ok: true, tool: name, data: args }) });
+  gated.useProofGate({ gateTools: () => undefined, requiresProof: () => true, check: async (c: { agentId: string; args: Record<string, unknown>; proof: unknown }) => { checks.push(c); return { allowed: true }; } } as never);
+  for (const server of [new McpSseServer(gated, { port: 0, agents, heartbeatMs: 0 }), new McpStreamableServer(gated, { port: 0, agents, heartbeatMs: 0 })]) {
+    await server.listen();
+    const port = ((server as unknown as { _server: http.Server })._server.address() as { port: number }).port;
+    for (const params of [{ name: 'agent_stop', arguments: { agent_id: 'carol', __proof: 'p' } }, { name: 'note', arguments: { text: 'x', __proof: 'p' } }]) {
+      await (await fetch(`http://127.0.0.1:${port}/mcp`, { method: 'POST', headers: { Authorization: `Bearer ${alice}` }, body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/call', params }) })).text();
+    }
+    await server.close();
+  }
+  assert(checks.length === 4 && checks.every((c) => c.agentId === 'alice' && c.proof === 'p') && JSON.stringify(checks.map((c) => c.args)) === JSON.stringify([{ agent_id: 'carol' }, { text: 'x' }, { agent_id: 'carol' }, { text: 'x' }]), 'a proof is checked for the fixed name and the arguments as sent', JSON.stringify(checks));
+  board.clear();
+  await bridge.handleRPC({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: 'agent_stop', arguments: { agent_id: 'carol', requested_by: 'bob' } } });
+  assert(!String(board.get('agent:stop:carol')?.value).includes('bob'), 'without a fixed name, a caller cannot claim one in the record');
+
   const bad: (() => unknown)[] = [
     () => new McpSseServer(bridge, { secret: secretOf(), agents }), () => new McpStreamableServer(bridge, { secret: secretOf(), agents }),
     () => new McpSseServer(bridge, { agents: [] }), () => new McpIdentityRegistry([{ agentId: 'a', secret: 'short' }]),
     () => new McpIdentityRegistry([{ agentId: 'a' }]), () => new McpIdentityRegistry([{ agentId: 'a', secret: alice, secretSha256: 'a'.repeat(64) }]),
     () => new McpIdentityRegistry([{ agentId: 'a', secret: alice }, { agentId: 'a', secret: bob }]),
     () => new McpIdentityRegistry([{ agentId: 'a', secret: alice }, { agentId: 'b', secretSha256: createHash('sha256').update(alice).digest('hex').toUpperCase() }]),
-    () => mcpAgentIdentity(''), () => mcpAgentIdentity('--stdio'), () => mcpAgentIdentity('a\nb'), () => mcpAgentIdentity('a', ['']), () => mcpAgentIdentity('a', 'note' as never),
+    () => mcpAgentIdentity(''), () => mcpAgentIdentity('al.ice'), () => mcpAgentIdentity('a'.repeat(65)), () => mcpAgentIdentity('--stdio'), () => mcpAgentIdentity('a\nb'), () => mcpAgentIdentity('a', ['']), () => mcpAgentIdentity('a', 'note' as never),
   ];
   const slipped = bad.map((f, i) => (threw(f) instanceof TypeError ? -1 : i)).filter((i) => i >= 0);
   assert(slipped.length === 0, 'unsafe settings are refused: both kinds of secret, weak or shared secrets, duplicate or invalid names', slipped.join());
@@ -486,10 +506,11 @@ async function testMcpIdentity(): Promise<void> {
   const cli = (args: string[], input = '', over: NodeJS.ProcessEnv = {}) =>
     spawnSync(process.execPath, ['-r', 'ts-node/register/transpile-only', path.join(__dirname, 'bin', 'mcp-server.ts'), ...args, '--no-audit'], { cwd: __dirname, encoding: 'utf8', timeout: 60_000, input, env: { ...env, ...over } });
   const line = (args: Record<string, unknown>, name = 'budget_spend') => JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name, arguments: args } }) + '\n';
-  const stdio = cli(['--stdio', '--agent', 'alice', '--agent-tools', 'budget_spend, budget_status'], line({ agent_id: 'bob', tokens: 1 }) + line({}, 'config_get') + line({ tokens: 5 }));
+  const stdio = cli(['--stdio', '--agent=alice', '--agent-tools', 'budget_spend, budget_status'], line({ agent_id: 'bob', tokens: 1 }) + line({}, 'config_get') + line({ tokens: 5 }));
   const out = stdio.stdout.trim().split('\n').map((l) => { try { return JSON.parse(l) as Rpc; } catch { return {}; } });
   assert(out.filter((r) => r.error).length === 2 && out.some((r) => r.result?.content?.[0]?.text.includes('"ok":true')), 'network-ai-server --stdio --agent holds the connection to one name and its tools', stdio.stdout + stdio.stderr.slice(-300));
-  const wrong = [cli(['--agent', 'alice']), cli(['--stdio', '--agents-file', file]), cli(['--stdio', '--agent']), cli(['--stdio', '--agent-tools', 'a']), cli(['--agents-file', file], '', { NETWORK_AI_MCP_SECRET: alice })];
+  const wrong = [cli(['--agent', 'alice']), cli(['--stdio', '--agents-file', file]), cli(['--stdio', '--agent']), cli(['--stdio', '--agent-tools', 'a']), cli(['--agents-file', file], '', { NETWORK_AI_MCP_SECRET: alice }),
+    cli([`--agents-file=${file}`], '', { NETWORK_AI_MCP_SECRET: alice }), cli(['--stdio', '--agent', 'alice', '--agent-tool', 'a']), cli(['--stdio', '--agent', 'alice', '--agent-tools=']), cli(['--secret', '--agents-file', file])];
   assert(wrong.every((r) => r.status === 1 && r.stderr.includes('ERROR')), 'the server does not start with settings that would leave the name open', wrong.map((r) => r.status).join());
 }
 

@@ -477,7 +477,7 @@ Each tool takes an `agent_id` parameter, recorded as the source agent of every w
 
 Options: `--no-budget`, `--no-token`, `--no-control`, `--ceiling <n>`, `--board <name>`, `--audit-log <path>`.
 
-**One fixed name per agent.** With a shared secret, a client can use any `agent_id`. If several agents use the server, give each its own secret, and the server decides the name:
+**One fixed name per agent** (from 8.6). With a shared secret, a client can use any `agent_id`. If several agents use the server, give each its own secret, and the server decides the name:
 
 ```bash
 # Make a secret for one agent, and the hash that goes into the file
@@ -493,7 +493,8 @@ npx -y -p network-ai@8.5.0 network-ai-server --port 3001 --agents-file agents.js
 ]
 ```
 
-- Each client sends its own secret as the bearer token. A call with another `agent_id` is refused, and a missing one is filled in. `token_create` therefore issues tokens only for the caller.
+- Each client sends its own secret as the bearer token. A call with another `agent_id` is refused, and a missing one is filled in. `token_create` therefore issues tokens only for the caller. In `agent_spawn` and `agent_stop`, `agent_id` names the other agent, and the task or stop record says who asked (`requestedBy`).
+- Names have up to 64 letters, digits, `_`, or `-`.
 - `tools` limits what an agent can list and call. Without it the agent can use every tool, including `config_set`, `budget_reset`, and `agent_stop`, so set it for agents that should only work.
 - `--agents-file` replaces the shared secret; the server does not start with both. Keep the file where agents cannot write.
 - Over stdio, use `--stdio --agent researcher --agent-tools blackboard_read,blackboard_write`. This helps only if the agent cannot change the command that starts the server.

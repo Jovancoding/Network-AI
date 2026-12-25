@@ -32,18 +32,29 @@ export interface McpAgentCredential extends McpAgentIdentity {
   secretSha256?: string;
 }
 
-const AGENT_NAME = /^[A-Za-z0-9][A-Za-z0-9_.:@-]{0,127}$/;
+/** What the permission checks and the audit log keep of a name; anything more could make two names look the same there */
+const AGENT_NAME = /^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$/;
 const TOOL_NAME = /^[A-Za-z0-9_.:/-]{1,128}$/;
 const MAX_AGENTS = 1000;
 const MAX_FILE_BYTES = 1024 * 1024;
 
-/** Tools whose `agent_id` names the agent acted on. The caller is recorded in `requested_by` instead. */
+/**
+ * Who sent a tool call, as the transport established it. Travels beside the
+ * arguments, which the client writes, so a client cannot make it up.
+ */
+export interface McpCaller {
+  identity: McpAgentIdentity;
+  /** Arguments as the client sent them; a proof is bound to these */
+  sentArguments: Record<string, unknown>;
+}
+
+/** Tools whose `agent_id` names the agent acted on, not the caller */
 const TARGET_TOOLS: ReadonlySet<string> = new Set(['agent_spawn', 'agent_stop']);
 
 /** Check a name and tool list, and return a frozen copy. Throws `TypeError` on invalid input. */
 export function mcpAgentIdentity(agentId: string, tools?: readonly string[]): McpAgentIdentity {
   if (typeof agentId !== 'string' || !AGENT_NAME.test(agentId)) {
-    throw new TypeError('MCP identity: agentId must be 1-128 letters, digits, or _ . : @ - and start with a letter or digit');
+    throw new TypeError('MCP identity: agentId must be 1-64 letters, digits, _ or - and start with a letter or digit');
   }
   if (tools === undefined) return Object.freeze({ agentId });
   if (!Array.isArray(tools) || tools.length > 1000 || !tools.every((t) => typeof t === 'string' && TOOL_NAME.test(t))) {
@@ -105,14 +116,14 @@ export class McpIdentityRegistry {
  * Tie a JSON-RPC request to `identity`. In `tools/call`, a missing `agent_id`
  * is filled in and another agent's name is refused; `agentId`, which proofs
  * use, must match too. Tools that act on another agent (`agent_spawn`,
- * `agent_stop`) keep their target and get the caller in `requested_by`.
+ * `agent_stop`) keep their target; they learn the caller from {@link McpCaller}.
  *
  * @returns the request to pass on, or the error response to send back
  */
 export function bindMcpIdentity(
   request: McpJsonRpcRequest,
   identity: McpAgentIdentity,
-): { request: McpJsonRpcRequest } | { response: McpJsonRpcResponse } {
+): { request: McpJsonRpcRequest; caller?: McpCaller } | { response: McpJsonRpcResponse } {
   if (!request || request.method !== 'tools/call') return { request };
   const refuse = (message: string): { response: McpJsonRpcResponse } =>
     ({ response: { jsonrpc: '2.0', id: request.id ?? null, error: { code: McpErrorCode.InvalidParams, message } } });
@@ -128,13 +139,14 @@ export function bindMcpIdentity(
   const other = (v: unknown): boolean => v !== undefined && v !== null && v !== '' && v !== identity.agentId;
   const wrongName = `This connection is "${identity.agentId}" and cannot act under another name`;
   if (other(args['agentId'])) return refuse(wrongName);
-  if (TARGET_TOOLS.has(tool)) {
-    args['requested_by'] = identity.agentId;
-  } else {
+  if (!TARGET_TOOLS.has(tool)) {
     if (other(args['agent_id'])) return refuse(wrongName);
     args['agent_id'] = identity.agentId;
   }
-  return { request: { ...request, params: { ...params, arguments: args } } };
+  return {
+    request: { ...request, params: { ...params, arguments: args } },
+    caller: { identity, sentArguments: given as Record<string, unknown> },
+  };
 }
 
 /** Leave out of a `tools/list` response the tools that `identity` may not use. */
@@ -149,12 +161,12 @@ export function filterMcpToolList(request: McpJsonRpcRequest, response: McpJsonR
 export async function handleWithIdentity(
   request: McpJsonRpcRequest,
   identity: McpAgentIdentity | null,
-  handle: (request: McpJsonRpcRequest) => Promise<McpJsonRpcResponse>,
+  handle: (request: McpJsonRpcRequest, caller?: McpCaller) => Promise<McpJsonRpcResponse>,
 ): Promise<McpJsonRpcResponse> {
   if (!identity) return handle(request);
   const bound = bindMcpIdentity(request, identity);
   if ('response' in bound) return bound.response;
-  return filterMcpToolList(bound.request, await handle(bound.request), identity);
+  return filterMcpToolList(bound.request, await handle(bound.request, bound.caller), identity);
 }
 
 /**

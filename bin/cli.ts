@@ -828,7 +828,7 @@ program.command('doctor')
     check('mcp-secret', () => {
       const secret = process.env['NETWORK_AI_MCP_SECRET'];
       if (!secret) {
-        return { status: 'warn', detail: 'NETWORK_AI_MCP_SECRET not set; McpSseServer will refuse to start without a secret' };
+        return { status: 'warn', detail: 'NETWORK_AI_MCP_SECRET not set; McpSseServer will refuse to start without a secret, unless it uses --agents-file' };
       }
       return { status: 'pass', detail: 'NETWORK_AI_MCP_SECRET is set' };
     });

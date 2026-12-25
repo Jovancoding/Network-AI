@@ -46,7 +46,7 @@ import type { FormalProof } from './asi/types';
 import { isAsiEnforcing } from './asi/config';
 import { PACKAGE_VERSION } from './package-version';
 import { handleWithIdentity, McpIdentityRegistry } from './mcp-identity';
-import type { McpAgentCredential, McpAgentIdentity } from './mcp-identity';
+import type { McpAgentCredential, McpAgentIdentity, McpCaller } from './mcp-identity';
 import { bearerToken, createHardenedServer, matchesSecret, parseJsonObject, parseRequestTarget, readRequestBody, RequestBodyTooLargeError, secretDigest } from './server-guards';
 
 // Lazy-loaded network modules — deferred so that importing this file does not
@@ -76,7 +76,8 @@ function requireHttps(): typeof import('node:https') {
  */
 export interface McpToolProvider {
   getDefinitions(): MCPToolDefinition[];
-  call(toolName: string, args: Record<string, unknown>): Promise<BlackboardToolResult>;
+  /** `caller` is set when the connection has a fixed identity */
+  call(toolName: string, args: Record<string, unknown>, caller?: McpCaller): Promise<BlackboardToolResult>;
 }
 
 // ============================================================================
@@ -141,9 +142,10 @@ export class McpCombinedBridge {
 
   /**
    * Handle a single JSON-RPC 2.0 request. Never rejects — errors are encoded
-   * in the response `error` field.
+   * in the response `error` field. The transport passes `caller` when the
+   * connection has a fixed identity; proofs are then checked for that agent.
    */
-  async handleRPC(request: McpJsonRpcRequest): Promise<McpJsonRpcResponse> {
+  async handleRPC(request: McpJsonRpcRequest, caller?: McpCaller): Promise<McpJsonRpcResponse> {
     if (!request || request.jsonrpc !== '2.0') {
       return this._error(null, McpErrorCode.InvalidRequest, 'Invalid JSON-RPC 2.0 request');
     }
@@ -196,10 +198,10 @@ export class McpCombinedBridge {
             proof = __proof as FormalProof;
           }
           if (this._proofGate?.requiresProof(toolName)) {
-            const denied = await this._checkProof(toolName, toolArgs, proof);
+            const denied = await this._checkProof(toolName, toolArgs, proof, caller);
             if (denied) return this._error(id, McpErrorCode.InvalidRequest, denied);
           }
-          const result = await provider.call(toolName, toolArgs);
+          const result = await provider.call(toolName, toolArgs, caller);
           return this._ok(id, {
             content: [{ type: 'text', text: JSON.stringify(result) }],
             isError: !result.ok,
@@ -223,8 +225,14 @@ export class McpCombinedBridge {
   }
 
   /** Returns the denial message, or `null` when the call may proceed. */
-  private async _checkProof(tool: string, args: Record<string, unknown>, proof: FormalProof | undefined): Promise<string | null> {
-    const agentId = typeof args['agentId'] === 'string' ? args['agentId'] : 'mcp-client';
+  private async _checkProof(tool: string, args: Record<string, unknown>, proof: FormalProof | undefined, caller?: McpCaller): Promise<string | null> {
+    let agentId = typeof args['agentId'] === 'string' ? args['agentId'] : 'mcp-client';
+    if (caller) {
+      agentId = caller.identity.agentId;
+      // The proof covers what the client sent, without a name that the server filled in.
+      const { __proof: _omit, ...sent } = caller.sentArguments;
+      args = sent;
+    }
     const decision = await this._proofGate!.check({ tool, args, agentId, proof });
     return decision.allowed ? null : `ASI strict mode: ${decision.violation ?? 'formal proof required'}`;
   }
@@ -300,7 +308,7 @@ export interface McpSseServerOptions {
  * No external packages required — built on Node.js `node:http`.
  */
 export class McpSseServer {
-  private readonly _bridge: { handleRPC(req: McpJsonRpcRequest): Promise<McpJsonRpcResponse>; name?: string; allDefinitions?: () => MCPToolDefinition[] };
+  private readonly _bridge: { handleRPC(req: McpJsonRpcRequest, caller?: McpCaller): Promise<McpJsonRpcResponse>; name?: string; allDefinitions?: () => MCPToolDefinition[] };
   private readonly _opts: Required<Omit<McpSseServerOptions, 'agents'>>;
   private readonly _identities: McpIdentityRegistry | null;
   private _server!: http.Server;
@@ -308,7 +316,7 @@ export class McpSseServer {
   private readonly _sseClients: Map<http.ServerResponse, McpAgentIdentity | null> = new Map();
 
   constructor(
-    bridge: { handleRPC(req: McpJsonRpcRequest): Promise<McpJsonRpcResponse>; name?: string; allDefinitions?: () => MCPToolDefinition[] },
+    bridge: { handleRPC(req: McpJsonRpcRequest, caller?: McpCaller): Promise<McpJsonRpcResponse>; name?: string; allDefinitions?: () => MCPToolDefinition[] },
     options: McpSseServerOptions = {}
   ) {
     if (options.agents !== undefined && options.secret) {
@@ -405,6 +413,13 @@ export class McpSseServer {
     return matchesSecret(bearerToken(req), secretDigest(this._opts.secret));
   }
 
+  /** Who sent the request: an agent, or `identity: null` for the shared secret. `null` when it proves neither. */
+  private _authenticate(req: http.IncomingMessage): { identity: McpAgentIdentity | null } | null {
+    if (!this._identities) return this._isAuthorized(req) ? { identity: null } : null;
+    const identity = this._identities.authenticate(req);
+    return identity ? { identity } : null;
+  }
+
   private _unauthorized(res: http.ServerResponse): void {
     res.writeHead(401, { 'Content-Type': 'application/json', 'WWW-Authenticate': 'Bearer realm="network-ai"' });
     res.end(JSON.stringify({ error: 'Unauthorized', message: 'Provide Authorization: Bearer <secret>' }));
@@ -443,15 +458,20 @@ export class McpSseServer {
     }
 
     if (req.method === 'GET' && (path === '/sse' || path === '/')) {
-      if (!this._isAuthorized(req)) { this._unauthorized(res); return; }
-      this._handleSse(req, res, this._identities?.authenticate(req) ?? null);
+      const who = this._authenticate(req);
+      if (!who) { this._unauthorized(res); return; }
+      this._handleSse(req, res, who.identity);
     } else if (req.method === 'POST' && (path === '/mcp' || path === '/')) {
-      if (!this._isAuthorized(req)) { this._unauthorized(res); return; }
-      this._handlePost(req, res, this._identities?.authenticate(req) ?? null);
+      const who = this._authenticate(req);
+      if (!who) { this._unauthorized(res); return; }
+      this._handlePost(req, res, who.identity);
     } else if (req.method === 'GET' && path === '/health') {
       this._handleHealth(res);
     } else if (req.method === 'GET' && path === '/tools') {
-      this._handleTools(res);
+      // The list is public with a shared secret. With identities it depends on the agent.
+      const who = this._identities ? this._authenticate(req) : { identity: null };
+      if (!who) { this._unauthorized(res); return; }
+      this._handleTools(res, who.identity);
     } else {
       res.writeHead(404, { 'Content-Type': 'application/json' });
       res.end(JSON.stringify({ error: 'Not found', endpoints: ['/', '/sse', '/mcp', '/health', '/tools'] }));
@@ -490,7 +510,7 @@ export class McpSseServer {
     void readRequestBody(req, 4 * 1024 * 1024).then(async (raw) => {
       try {
         const rpc = parseJsonObject(raw.toString('utf8')) as unknown as McpJsonRpcRequest;
-        const response = await handleWithIdentity(rpc, identity, (r) => this._bridge.handleRPC(r));
+        const response = await handleWithIdentity(rpc, identity, (r, caller) => this._bridge.handleRPC(r, caller));
         res.writeHead(200, { 'Content-Type': 'application/json' });
         res.end(JSON.stringify(response));
 
@@ -534,8 +554,8 @@ export class McpSseServer {
     }));
   }
 
-  private _handleTools(res: http.ServerResponse): void {
-    const defs = this._bridge.allDefinitions?.() ?? [];
+  private _handleTools(res: http.ServerResponse, identity: McpAgentIdentity | null): void {
+    const defs = (this._bridge.allDefinitions?.() ?? []).filter((d) => !identity?.tools || identity.tools.includes(d.name));
     res.writeHead(200, { 'Content-Type': 'application/json' });
     res.end(JSON.stringify({ tools: defs, count: defs.length }));
   }

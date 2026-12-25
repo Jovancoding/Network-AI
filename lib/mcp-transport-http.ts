@@ -33,7 +33,7 @@ import { isLoopbackHost } from './http-guards';
 import { isAsiEnforcing } from './asi/config';
 import { PACKAGE_VERSION } from './package-version';
 import { handleWithIdentity, McpIdentityRegistry } from './mcp-identity';
-import type { McpAgentCredential, McpAgentIdentity } from './mcp-identity';
+import type { McpAgentCredential, McpAgentIdentity, McpCaller } from './mcp-identity';
 import { bearerToken, createHardenedServer, matchesSecret, parseJsonObject, parseRequestTarget, readRequestBody, RequestBodyTooLargeError, secretDigest } from './server-guards';
 
 // ============================================================================
@@ -275,6 +275,13 @@ export class McpStreamableServer {
     return matchesSecret(bearerToken(req), secretDigest(this._opts.secret));
   }
 
+  /** Who sent the request: an agent, or `identity: null` for the shared secret. `null` when it proves neither. */
+  private _authenticate(req: http.IncomingMessage): { identity: McpAgentIdentity | null } | null {
+    if (!this._identities) return this._isAuthorized(req) ? { identity: null } : null;
+    const identity = this._identities.authenticate(req);
+    return identity ? { identity } : null;
+  }
+
   private _unauthorized(res: http.ServerResponse): void {
     res.writeHead(401, {
       'Content-Type': 'application/json',
@@ -309,15 +316,20 @@ export class McpStreamableServer {
     const path = parsed.path;
 
     if (req.method === 'POST' && (path === '/mcp' || path === '/')) {
-      if (!this._isAuthorized(req)) { this._unauthorized(res); return; }
-      this._handlePost(req, res, this._identities?.authenticate(req) ?? null);
+      const who = this._authenticate(req);
+      if (!who) { this._unauthorized(res); return; }
+      this._handlePost(req, res, who.identity);
     } else if (req.method === 'GET' && (path === '/mcp' || path === '/')) {
-      if (!this._isAuthorized(req)) { this._unauthorized(res); return; }
-      this._handleSseUpgrade(req, res, this._identities?.authenticate(req) ?? null);
+      const who = this._authenticate(req);
+      if (!who) { this._unauthorized(res); return; }
+      this._handleSseUpgrade(req, res, who.identity);
     } else if (req.method === 'GET' && path === '/health') {
       this._handleHealth(res);
     } else if (req.method === 'GET' && path === '/tools') {
-      this._handleTools(res);
+      // The list is public with a shared secret. With identities it depends on the agent.
+      const who = this._identities ? this._authenticate(req) : { identity: null };
+      if (!who) { this._unauthorized(res); return; }
+      this._handleTools(res, who.identity);
     } else {
       res.writeHead(404, { 'Content-Type': 'application/json' });
       res.end(JSON.stringify({ error: 'Not found', endpoints: ['/mcp', '/health', '/tools'] }));
@@ -346,11 +358,11 @@ export class McpStreamableServer {
             'Connection': 'keep-alive',
             'X-Accel-Buffering': 'no',
           });
-          const response = await handleWithIdentity(rpc, identity, (r) => this._dispatch(r));
+          const response = await handleWithIdentity(rpc, identity, (r, caller) => this._dispatch(r, caller));
           res.write(`event: message\ndata: ${JSON.stringify(response)}\n\n`);
           res.end();
         } else {
-          const response = await handleWithIdentity(rpc, identity, (r) => this._dispatch(r));
+          const response = await handleWithIdentity(rpc, identity, (r, caller) => this._dispatch(r, caller));
           res.writeHead(200, { 'Content-Type': 'application/json' });
           res.end(JSON.stringify(response));
         }
@@ -411,7 +423,7 @@ export class McpStreamableServer {
   // DISPATCH — routes JSON-RPC method including resources/* and prompts/*
   // --------------------------------------------------------------------------
 
-  private async _dispatch(rpc: McpJsonRpcRequest): Promise<McpJsonRpcResponse> {
+  private async _dispatch(rpc: McpJsonRpcRequest, caller?: McpCaller): Promise<McpJsonRpcResponse> {
     if (!rpc || rpc.jsonrpc !== '2.0') {
       return this._error(null, McpErrorCode.InvalidRequest, 'Invalid JSON-RPC 2.0 request');
     }
@@ -452,7 +464,7 @@ export class McpStreamableServer {
           const bridgeResp = await this._bridge.handleRPC({
             jsonrpc: '2.0', id, method: 'tools/call',
             params: { name: toolName, arguments: toolArgs },
-          });
+          }, caller);
           return bridgeResp;
         }
 
@@ -501,7 +513,7 @@ export class McpStreamableServer {
 
         default:
           // Fall through to combined bridge for any unknown methods
-          return this._bridge.handleRPC(rpc);
+          return this._bridge.handleRPC(rpc, caller);
       }
     } catch (err) {
       return this._error(
@@ -528,8 +540,8 @@ export class McpStreamableServer {
     }));
   }
 
-  private _handleTools(res: http.ServerResponse): void {
-    const defs = this._bridge.allDefinitions();
+  private _handleTools(res: http.ServerResponse, identity: McpAgentIdentity | null): void {
+    const defs = this._bridge.allDefinitions().filter((d) => !identity?.tools || identity.tools.includes(d.name));
     res.writeHead(200, { 'Content-Type': 'application/json' });
     res.end(JSON.stringify({ tools: defs, count: defs.length }));
   }

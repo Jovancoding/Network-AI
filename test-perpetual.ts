@@ -503,35 +503,45 @@ async function testProxyHeaders(): Promise<void> {
     routes: [{ name: 'llm', upstream: upstreamBase, credential: { header: 'X-Api-Key', value: () => apiKey }, ...route }],
   });
   const lease = encodeLeaseHeader(authority.issue('run-hd').lease!);
-  const send = async (proxy: EgressProxy, headers: Record<string, string>): Promise<void> => {
+  const send = async (proxy: EgressProxy, headers: Record<string, string>): Promise<number> => {
+    let status = 0;
     const server = http.createServer(proxy.httpHandler());
     const base = new URL(await listen(server));
     try {
       await new Promise<void>((resolve, reject) => {
-        http.request({ host: base.hostname, port: base.port, path: '/llm/x', headers: { 'X-Network-AI-Lease': lease, ...headers } }, (r) => { r.resume(); r.on('end', resolve); }).on('error', reject).end();
+        http.request({ host: base.hostname, port: base.port, path: '/llm/x', headers: { 'X-Network-AI-Lease': lease, ...headers } }, (r) => { status = r.statusCode ?? 0; r.resume(); r.on('end', resolve); }).on('error', reject).end();
       });
     } finally { await new Promise<void>((r) => server.close(() => r())); }
+    return status;
   };
   const agentHeaders = {
     Accept: 'text/plain', 'Content-Type': 'application/json', 'X-Api-Key': 'from-agent', 'X-Trace': 't', 'X-Team': 'admins', 'X-Forwarded-User': 'root',
-    'X-HTTP-Method-Override': 'DELETE', 'X-Original-URL': '/admin', 'X-Hop': 'h', Connection: 'close, x-hop',
+    'X_Api_Key': 'from-agent', 'X_Forwarded_User': 'root', 'X-Forwarded-Groups': 'root', 'X-Auth-Request-User': 'root', 'Remote-User': 'root', 'X-Original-URL': '/admin', 'X-Hop': 'h', Connection: 'close, x-hop',
   };
   try {
     const open: EgressEvent[] = [];
     await send(make({}, open), agentHeaders);
-    assert(seen['x-api-key'] === apiKey, 'the agent cannot add to the injected credential, in any spelling', String(seen['x-api-key']));
-    assert(['x-forwarded-user', 'x-http-method-override', 'x-original-url', 'x-hop'].every((h) => seen[h] === undefined), 'claims about the sender, and another method or path, are not passed on', JSON.stringify(seen));
+    assert(seen['x-api-key'] === apiKey && seen['x_api_key'] === undefined, 'the agent cannot add to the injected credential, in any spelling', String(seen['x-api-key']));
+    assert(['x-forwarded-user', 'x_forwarded_user', 'x-forwarded-groups', 'x-auth-request-user', 'remote-user', 'x-original-url', 'x-hop'].every((h) => seen[h] === undefined), 'claims about the sender or address are not passed on', JSON.stringify(seen));
     assert(seen['x-trace'] === 't' && seen['x-team'] === 'admins' && ['x-trace', 'x-team', 'x-forwarded-user'].every((h) => open[0]?.unlistedHeaders?.includes(h)) && !JSON.stringify(open).includes('admins'), 'without a list, other headers pass and the audit names them, without their values', JSON.stringify(open));
+
+    seen = {};
+    const refused = [await send(make({}), { 'X-HTTP-Method-Override': 'DELETE' }), await send(make({ forwardHeaders: [] }), { X_HTTP_Method_Override: 'DELETE' })];
+    assert(refused.join() === '400,400' && Object.keys(seen).length === 0, 'a request that asks for another method is refused, not sent without that header', refused.join());
+    assert(await send(make({ forwardHeaders: ['X-HTTP-Method-Override'] }), { 'X-HTTP-Method-Override': 'DELETE' }) === 200 && seen['x-http-method-override'] === 'DELETE', 'unless the route lists it');
+    const many: EgressEvent[] = [];
+    await send(make({}, many), { ...Object.fromEntries(Array.from({ length: 120 }, (_, i) => [`X-Junk-${i}`, '1'])), 'X-Team': 'admins' });
+    assert(many[0]?.unlistedHeaders?.length === 101 && many[0].unlistedHeaders[100] === '(21 more)', 'the audit says how many names it left out', JSON.stringify(many[0]?.unlistedHeaders?.slice(-2)));
 
     const closed: EgressEvent[] = [];
     await send(make({ forwardHeaders: ['X-Trace'] }, closed), agentHeaders);
     assert(seen['x-trace'] === 't' && seen['accept'] === 'text/plain' && seen['content-type'] === 'application/json' && seen['x-api-key'] === apiKey && seen['x-team'] === undefined, 'with a list, only listed headers pass', JSON.stringify(seen));
     assert(closed[0]?.unlistedHeaders?.includes('x-team') === true && !closed[0].unlistedHeaders.includes('x-trace'), 'dropped headers are named in the audit');
     await send(make({ forwardHeaders: [] }), agentHeaders);
-    assert(seen['x-trace'] === undefined && seen['accept'] === 'text/plain', 'an empty list passes only Accept and Content-Type');
+    assert(seen['x-trace'] === undefined && seen['accept'] === 'text/plain' && seen['user-agent'] === 'network-ai-egress-proxy', 'an empty list passes only Accept and Content-Type, with the User-Agent of the proxy');
     await send(make({ forwardHeaders: ['x-original-url'] }), agentHeaders);
     assert(seen['x-original-url'] === '/admin', 'an operator can still list such a header');
-    for (const h of ['Authorization', 'cookie', 'X-Network-AI-Lease', 'x-api-key', 'bad name', '']) throwsSync(() => make({ forwardHeaders: [h] }), `a list with "${h}" is refused`);
+    for (const h of ['Authorization', 'cookie', 'X-Network-AI-Lease', 'x-api-key', 'x_api_key', 'bad name', '']) throwsSync(() => make({ forwardHeaders: [h] }), `a list with "${h}" is refused`);
     throwsSync(() => make({ forwardHeaders: 'x-trace' as never }), 'a list that is not an array is refused');
   } finally { await new Promise<void>((r) => upstream.close(() => r())); }
 }
@@ -567,6 +577,8 @@ function testFiles(): void {
     assert(loadRoutes(routesFile, env)[0].forwardHeaders?.join() === 'x-trace', 'the header list of a route is read');
     fs.writeFileSync(routesFile, JSON.stringify([{ name: 'llm', upstream: 'https://api.example.com', forwardHeaders: 'x-trace' }]));
     throwsSync(() => loadRoutes(routesFile, env), 'a header list that is not an array is refused');
+    fs.writeFileSync(routesFile, JSON.stringify([{ name: 'llm', upstream: 'https://api.example.com', forwardHeader: ['x-trace'] }]));
+    throwsSync(() => loadRoutes(routesFile, env), 'a misspelled header list is refused');
     fs.writeFileSync(routesFile, JSON.stringify([{ name: 'llm', upstream: 'https://api.example.com', credential: { header: 'Authorization', value: 'sk-inline' } }]));
     throwsSync(() => loadRoutes(routesFile, env), 'inline credential values in route files rejected');
     fs.writeFileSync(routesFile, JSON.stringify([{ name: 'llm', upstream: 'https://api.example.com', credential: { header: 'Authorization', env: 'NAI_TEST_UNSET_KEY' } }]));

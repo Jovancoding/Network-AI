@@ -80,6 +80,30 @@ interface ServerArgs {
   help: boolean;
 }
 
+/** Flags that take a value, also written as `--flag=value` */
+const VALUE_FLAGS: ReadonlySet<string> = new Set([
+  '--port', '--host', '--board', '--ceiling', '--audit-log', '--heartbeat', '--secret', '--agent', '--agent-tools', '--agents-file',
+]);
+/** Flags that decide who may do what: a missing value must stop the server, not be guessed */
+const IDENTITY_FLAGS: ReadonlySet<string> = new Set(['--secret', '--agent', '--agent-tools', '--agents-file']);
+
+/** Split `--flag=value`, and refuse identity flags that are misspelled or have no value. */
+function normalizeArgs(argv: readonly string[]): string[] {
+  const out: string[] = [];
+  for (let i = 0; i < argv.length; i++) {
+    const arg = argv[i]!;
+    const eq = arg.indexOf('=');
+    const flag = arg.startsWith('--') && eq > 0 ? arg.slice(0, eq) : arg;
+    if (flag.startsWith('--agent') && !IDENTITY_FLAGS.has(flag)) throw new Error(`unknown option ${flag}`);
+    if (!VALUE_FLAGS.has(flag)) { out.push(arg); continue; }
+    const value = flag === arg ? argv[++i] : arg.slice(eq + 1);
+    if (IDENTITY_FLAGS.has(flag) && (value === undefined || (flag === arg && value.startsWith('--')))) throw new Error(`${flag} needs a value`);
+    out.push(flag);
+    if (value !== undefined) out.push(value);
+  }
+  return out;
+}
+
 function parseArgs(argv: string[]): ServerArgs {
   const args: ServerArgs = {
     port: 3001,
@@ -206,7 +230,7 @@ async function runStdio(combined: McpCombinedBridge, identity: McpAgentIdentity 
     // Response to a server-initiated request (elicitation)? Consume it.
     if (elicitation.handleMessage(request)) return;
 
-    const response = await handleWithIdentity(request, identity, (r) => combined.handleRPC(r));
+    const response = await handleWithIdentity(request, identity, (r, caller) => combined.handleRPC(r, caller));
     process.stdout.write(JSON.stringify(response) + '\n');
   });
 
@@ -221,7 +245,13 @@ async function runStdio(combined: McpCombinedBridge, identity: McpAgentIdentity 
 // ============================================================================
 
 async function main(): Promise<void> {
-  const args = parseArgs(process.argv.slice(2));
+  let args: ServerArgs;
+  try {
+    args = parseArgs(normalizeArgs(process.argv.slice(2)));
+  } catch (err) {
+    process.stderr.write(`[network-ai-server] ERROR: ${err instanceof Error ? err.message : String(err)}\n`);
+    process.exit(1);
+  }
 
   if (args.help) {
     printHelp();
