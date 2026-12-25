@@ -13,7 +13,9 @@
  *   minute), high ones too but at most once per group and 15 minutes,
  *   everything else in a daily digest. When much is waiting, one message covers
  *   many groups, and every reporter gets its share of it, so nobody can bury
- *   somebody else's report. A failed delivery is tried again until it works.
+ *   somebody else's report. Within that share the kinds of problem take turns,
+ *   so many harmless reports of one kind do not hide another kind. A failed
+ *   delivery is tried again until it works.
  * - **Muted only by signature.** An operator-signed directive can silence the
  *   alerts of one group for a limited time. Muted reports are still recorded
  *   and listed in the digest.
@@ -213,6 +215,18 @@ export interface EscalationLedgerOptions {
 
 /** What an alert has to say about a group. */
 interface Urgent { seq: number; at: number; severity: SecuritySeverity; by: string; text: string }
+
+/** A group that gets a place in a message, and whose report earned it. `flow` is the reporter, the severity, and the kind. */
+interface Turn {
+  group: GroupState;
+  by: string;
+  flow: readonly string[];
+  /** The flow of this reporter that has waited longest */
+  overdue?: boolean;
+}
+
+/** Kinds of messages, each with its own order: alerts for many groups, alerts for a group that failed before, and digests. */
+type Mode = 'together' | 'alone' | 'digest';
 
 interface GroupState {
   view: EscalationGroup;
@@ -496,6 +510,8 @@ export class EscalationLedger {
   /** Reporter → when it last had a group in an alert or digest; the one that waits longest goes first */
   private readonly served = new Map<string, number>();
   private serving = 0;
+  /** Reporters whose longest-waiting flow had no place in their last message, by kind of message */
+  private readonly owed = new Set<string>();
   private digestRetryAt = 0;
   /** Why nothing can be written any more */
   private broken: string | null = null;
@@ -868,7 +884,7 @@ export class EscalationLedger {
    * has waited longest goes first, and one that sends a flood fills only its
    * own share. A group belongs to everybody who reported something new in it.
    */
-  private takeTurns(groups: readonly GroupState[], max: number, reporters: (g: GroupState) => Iterable<string>, first: (by: string) => (a: GroupState, b: GroupState) => number): { group: GroupState; by: string }[] {
+  private takeTurns(mode: Mode, groups: readonly GroupState[], max: number, reporters: (g: GroupState) => Iterable<string>, severityOf: (g: GroupState, by: string) => SecuritySeverity, first: (by: string) => (a: GroupState, b: GroupState) => number): Turn[] {
     const lanes = new Map<string, GroupState[]>();
     for (const g of groups) {
       for (const by of reporters(g)) {
@@ -877,21 +893,75 @@ export class EscalationLedger {
         else lanes.set(by, [g]);
       }
     }
-    const order = [...lanes].sort(([a], [b]) => (this.served.get(a) ?? 0) - (this.served.get(b) ?? 0)).map(([by, lane]) => ({ by, lane: lane.sort(first(by)), next: 0 }));
+    const order = [...lanes].sort(([a], [b]) => this.servedAt([a]) - this.servedAt([b])).map(([by, lane]) => ({ turns: this.arrange(by, lane, this.owed.has(`${mode}\0${by}`), (g) => severityOf(g, by), first(by)), next: 0 }));
     const chosen = new Set<GroupState>();
-    const out: { group: GroupState; by: string }[] = [];
+    const out: Turn[] = [];
     for (let any = true; any && out.length < max;) {
       any = false;
       for (const l of order) {
-        while (l.next < l.lane.length && chosen.has(l.lane[l.next]!)) l.next++;
-        const group = l.lane[l.next];
-        if (!group || out.length >= max) continue;
-        chosen.add(group);
-        out.push({ group, by: l.by });
+        while (l.next < l.turns.length && chosen.has(l.turns[l.next]!.group)) l.next++;
+        const turn = l.turns[l.next];
+        if (!turn || out.length >= max) continue;
+        chosen.add(turn.group);
+        out.push(turn);
         any = true;
       }
     }
     return out;
+  }
+
+  /**
+   * The groups of one reporter: the most severe first, and among equally severe
+   * ones the kinds take turns, because somebody can provoke a monitor into many
+   * harmless reports of one kind to hide another. The second place goes to the
+   * kind and severity that has waited longest, or the first place when it got
+   * none in the last message (`owed`), so that nothing waits for the end of a
+   * flood that is more severe.
+   */
+  private arrange(by: string, lane: readonly GroupState[], owed: boolean, severityOf: (g: GroupState) => SecuritySeverity, first: (a: GroupState, b: GroupState) => number): Turn[] {
+    const flows = new Map<string, { rank: number; served: number; turns: Turn[] }>();
+    for (const group of [...lane].sort(first)) {
+      const flow = [by, severityOf(group), group.view.kind];
+      const key = flow.join('\0');
+      const known = flows.get(key);
+      if (known) {
+        known.turns.push({ group, by, flow });
+        continue;
+      }
+      // Something new waits behind what is waiting already, or a flood of new kinds would always go first.
+      if (!this.served.has(key)) this.served.set(key, this.serving - 0.5);
+      flows.set(key, { rank: RANK[severityOf(group)], served: this.servedAt(flow), turns: [{ group, by, flow }] });
+    }
+    const waiting = [...flows.values()].sort((a, b) => a.served - b.served);
+    const out: Turn[] = [];
+    for (const rank of [4, 3, 2, 1, 0]) {
+      const tier = waiting.filter((x) => x.rank === rank);
+      for (let i = 0, left = tier; left.length > 0; i++, left = left.filter((x) => x.turns.length > i)) for (const x of left) out.push(x.turns[i]!);
+    }
+    const overdue = waiting[0]?.turns[0];
+    if (!overdue) return out;
+    overdue.overdue = true;
+    const at = out.indexOf(overdue);
+    const place = owed ? 0 : 1;
+    if (at > place) out.splice(place, 0, ...out.splice(at, 1));
+    return out;
+  }
+
+  private servedAt(of: readonly string[]): number {
+    return this.served.get(of.join('\0')) ?? 0;
+  }
+
+  /** Remember who had a place in a message. */
+  private serve(mode: Mode, turns: readonly Turn[]): void {
+    for (const turn of turns) {
+      this.serving++;
+      this.served.set(turn.by, this.serving);
+      this.served.set(turn.flow.join('\0'), this.serving);
+    }
+    for (const by of new Set(turns.map((t) => t.by))) {
+      if (turns.some((t) => t.by === by && t.overdue)) this.owed.delete(`${mode}\0${by}`);
+      else this.owed.add(`${mode}\0${by}`);
+    }
   }
 
   /** The next alert: several groups in one message, or a single one that made a message fail before. */
@@ -904,17 +974,19 @@ export class EscalationLedger {
     // In turns, so that neither kind waits for the other to end.
     this.aloneTurn = alone.length > 0 && (together.length === 0 || !this.aloneTurn);
     const mine = (g: GroupState, by: string): Urgent => worst(g.pending.get(by)!.items);
-    const picked = this.takeTurns(this.aloneTurn ? alone : together, this.aloneTurn ? 1 : ALERT_GROUPS, (g) => g.pending.keys(), (by) => (a, b) =>
-      RANK[mine(b, by).severity] - RANK[mine(a, by).severity] || Number(a.alertedAt !== -Infinity) - Number(b.alertedAt !== -Infinity) || mine(a, by).at - mine(b, by).at);
-    const parts: { group: GroupState; text: string }[] = [];
+    const mode = this.aloneTurn ? 'alone' : 'together';
+    const picked = this.takeTurns(mode, this.aloneTurn ? alone : together, this.aloneTurn ? 1 : ALERT_GROUPS, (g) => g.pending.keys(), (g, by) => mine(g, by).severity, (by) => (a, b) =>
+      Number(a.alertedAt !== -Infinity) - Number(b.alertedAt !== -Infinity) || mine(a, by).at - mine(b, by).at);
+    const parts: { group: GroupState; text: string; turn: Turn }[] = [];
     let chars = 0;
-    for (const { group, by } of picked) {
+    for (const turn of picked) {
+      const { group } = turn;
       const text = this.describeAlert(group, picked.length > 3).slice(0, MESSAGE_CHARS);
       if (parts.length > 0 && chars + text.length + 2 > MESSAGE_CHARS) break;
       chars += text.length + 2;
-      parts.push({ group, text });
-      this.served.set(by, ++this.serving);
+      parts.push({ group, text, turn });
     }
+    this.serve(mode, parts.map((p) => p.turn));
     parts.sort((a, b) => RANK[b.group.view.severity] - RANK[a.group.view.severity]);
     return { groups: parts.map((p) => p.group), text: parts.map((p) => p.text).join('\n\n') };
   }
@@ -934,11 +1006,19 @@ export class EscalationLedger {
 
   private async deliverAll(): Promise<void> {
     // Whoever asks while this runs may have added something after the last look.
-    do {
-      this.again = false;
-      await this.deliverDue();
-    } while (this.again);
-    this.delivering = null;
+    try {
+      do {
+        this.again = false;
+        await this.deliverDue();
+      } while (this.again);
+    } catch (err) {
+      // Never seen, but it must not end the process or stop later messages. Notices go out before alerts, so the operator hears of it.
+      const message = `the escalation ledger could not prepare a message, so alerts may be missing: ${line(err instanceof Error ? err.message : String(err), 200)}`;
+      this.event({ severity: 'critical', type: 'escalation.not-delivered', message });
+      if (this.notices.length < 20 && !this.notices.includes(message)) this.notices.push(message);
+    } finally {
+      this.delivering = null;
+    }
   }
 
   private async deliverDue(): Promise<void> {
@@ -989,13 +1069,15 @@ export class EscalationLedger {
     // Every mute first, whatever else there is; then the reporters take turns.
     const muted = open.filter((g) => this.muted(g));
     const news = open.filter((g) => g.lastSeq > g.digestedSeq && !this.muted(g));
-    const picked = this.takeTurns(news, DIGEST_GROUPS, (g) => (g.view.reporters.length > 0 ? g.view.reporters : ['']), () => (a, b) => RANK[b.view.severity] - RANK[a.view.severity] || a.digestedSeq - b.digestedSeq);
+    const picked = this.takeTurns('digest', news, DIGEST_GROUPS, (g) => (g.view.reporters.length > 0 ? g.view.reporters : ['']), (g) => g.view.severity, () => (a, b) => a.digestedSeq - b.digestedSeq);
     const total = muted.length + news.length;
     const chars = total > 8 ? 80 : 200;
     const shown: GroupState[] = [];
+    const served: Turn[] = [];
     const lines: string[] = [];
     let used = 200;
-    for (const { group: g, by } of [...muted.map((group) => ({ group, by: null })), ...picked]) {
+    for (const turn of [...muted, ...picked]) {
+      const g = 'flow' in turn ? turn.group : turn;
       const v = this.view(g);
       const said = g.digestTop && g.digestTop.text !== v.lastSummary ? `${line(g.digestTop.text, chars)} (latest: ${line(v.lastSummary, chars / 2)})` : line(v.lastSummary, chars);
       const entry = `- [${v.severity.toUpperCase()}] ${describe({ ...v, subject: line(v.subject, total > 8 ? 80 : 256) })}: ${said}${v.mutedUntil !== undefined ? ` (muted until ${new Date(v.mutedUntil).toISOString()})` : ''}`;
@@ -1003,9 +1085,10 @@ export class EscalationLedger {
       used += entry.length + 1;
       shown.push(g);
       // Who had no room on this page is first on the next one.
-      if (by !== null) this.served.set(by, ++this.serving);
+      if ('flow' in turn) served.push(turn);
       lines.push(entry);
     }
+    this.serve('digest', served);
     const views = shown.map((g) => this.view(g));
     const more = total - shown.length;
     const head = `Escalation digest${page > 1 ? `, page ${page}` : ''}: ${news.length} group(s) with news${muted.length > 0 ? `, ${muted.length} muted` : ''}`;

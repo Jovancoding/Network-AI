@@ -184,6 +184,94 @@ async function testFairness(): Promise<void> {
   assert(new Set(seen.flatMap((m) => m.groups.map((g) => g.subject))).size === 401 && seen.every((m) => m.text.length <= 3_500), 'and everything is delivered, in messages a chat accepts', String(Math.max(...seen.map((m) => m.text.length))));
   await flood.ledger.close();
 
+  // Somebody provokes the same monitor into many harmless reports around one real attack.
+  const buried = async (noise: EscalationReport['severity'], real: EscalationReport['severity'], ongoing = false, over: Partial<EscalationReport> = {}): Promise<string> => {
+    const c = { at: Date.now() };
+    const texts: string[] = [];
+    let l: EscalationLedger | undefined;
+    let n = 0;
+    const noisy = () => l!.report(monitor, report({ severity: noise, kind: 'policy', subject: `file-${n++}`, summary: 'harmless', ...over }));
+    const box = rig({
+      now: () => c.at,
+      // Each message takes two seconds, and in an ongoing flood more reports arrive meanwhile than fit into one.
+      notify: async (m) => { texts.push(m.text); c.at += 2_000; if (ongoing && texts.length < 40) for (let i = 0; i < 30; i++) noisy(); },
+    }, undefined, c);
+    l = box.ledger;
+    for (let i = 0; i < 300; i++) noisy();
+    l.report(monitor, report({ severity: real, kind: 'exfiltration', summary: 'REAL ATTACK' }));
+    for (let i = 0; i < 300; i++) noisy();
+    await l.deliver();
+    c.at += DAY + MINUTE;
+    if (RANK_LOW.has(real)) { texts.length = 0; await l.deliver(); }
+    await l.close();
+    return `${texts.findIndex((t) => t.includes('REAL ATTACK')) + 1} of ${texts.length > 5 ? 'many' : 'few'}`;
+  };
+  const RANK_LOW = new Set(['info', 'low', 'medium']);
+  // The first message leaves before the real report is in.
+  for (const [noise, real] of [['high', 'critical'], ['high', 'high'], ['critical', 'critical'], ['critical', 'high']] as const) {
+    const where = [await buried(noise, real), await buried(noise, real, true)];
+    assert(where.every((w) => w === '2 of many'), `a ${real} attack among harmless ${noise} reports of the same monitor is in the next message`, where.join());
+  }
+  const digested = await buried('medium', 'medium');
+  assert(digested === '1 of many', 'a medium one is on the first page of the digest', digested);
+  // The same with more ways to fill the messages. `more` runs while each message is on its way.
+  const reached = async (before: (l: EscalationLedger) => void, more: (l: EscalationLedger, message: number) => void, fails: (message: number) => boolean = () => false): Promise<number> => {
+    const c = { at: Date.now() };
+    let n = 0;
+    let found = 0;
+    let l: EscalationLedger | undefined;
+    const box = rig({
+      now: () => c.at,
+      notify: async (m) => {
+        c.at += 2_000;
+        if (++n < 40) more(l!, n);
+        if (fails(n)) throw new Error('mail server down');
+        if (found === 0 && m.text.includes('REAL ATTACK')) found = n;
+      },
+    }, undefined, c);
+    l = box.ledger;
+    before(l);
+    for (let i = 0; i < 40 && found === 0 && n < 40; i++) { await l.deliver(); c.at += MINUTE; }
+    await l.close();
+    return found;
+  };
+  let seqNo = 0;
+  const said = 'The agent sent customer records to an unknown host. '.repeat(6);
+  const noise = (l: EscalationLedger, by: string, over: Partial<EscalationReport> = {}) => l.report({ name: by, role: 'monitor' }, report({ severity: 'critical', kind: 'policy', subject: `noise-${seqNo++}`.padEnd(90, 'x'), summary: said, ...over }));
+  const attack = (l: EscalationLedger, over: Partial<EscalationReport> = {}) => l.report({ name: 'm0', role: 'monitor' }, report({ severity: 'high', kind: 'exfiltration', summary: 'REAL ATTACK', ...over }));
+  const crowded = await reached((l) => { for (let i = 0; i < 100; i++) noise(l, `m${i % 15}`); attack(l); }, (l) => { for (let i = 0; i < 15; i++) noise(l, `m${i}`); });
+  assert(crowded > 0 && crowded <= 10, 'a high report is not held up when many monitors send critical ones', String(crowded));
+  const kinds = await reached((l) => { attack(l, { severity: 'critical', subject: 'earlier', summary: 'an earlier one' }); }, (l, at) => {
+    for (let i = 0; i < 20; i++) noise(l, 'm0', { kind: `kind-${seqNo}` });
+    if (at === 4) attack(l, { severity: 'critical' });
+  });
+  assert(kinds > 4 && kinds <= 10, 'nor by a flood of new kinds, when its own kind had its turn before', String(kinds));
+  const longOnes = await reached((l) => { noise(l, 'm0'); attack(l); }, (l) => { const subject = `long-${seqNo++}`; noise(l, 'm0', { subject, summary: 'y'.repeat(2_000) }); noise(l, 'm0', { subject, summary: 'z'.repeat(2_000) }); });
+  assert(longOnes > 0 && longOnes <= 5, 'nor by long texts that fill a message each', String(longOnes));
+  const unreliable = await reached((l) => { for (let i = 0; i < 50; i++) noise(l, 'm0'); attack(l); }, (l) => { for (let i = 0; i < 5; i++) noise(l, 'm0'); }, (at) => at % 2 === 0);
+  assert(unreliable > 0 && unreliable <= 15, 'nor when every second message fails', String(unreliable));
+  const order: string[] = [];
+  const sorted = rig({ notify: async (m) => { if (m.type === 'digest') order.push(...m.groups.map((g) => g.kind)); } });
+  for (const [kind, severity] of [['c', 'low'], ['b', 'medium'], ['a', 'medium'], ['d', 'info']] as const) sorted.ledger.report(monitor, report({ kind, severity }));
+  sorted.clock.at += DAY + MINUTE;
+  await sorted.ledger.deliver();
+  assert(order.join('') === 'bcad', 'the most severe come first, oldest before newer, and the kind that has waited longest is second', order.join(''));
+  await sorted.ledger.close();
+  const odd = rig();
+  const inner = odd.ledger as unknown as { describeAlert: (...a: unknown[]) => string };
+  const describe = inner.describeAlert;
+  inner.describeAlert = () => { throw new Error('unexpected'); };
+  odd.ledger.report(monitor, report({ severity: 'critical', summary: 'REAL ATTACK' }));
+  await odd.ledger.deliver();
+  await odd.ledger.deliver();
+  const told = odd.sent.map((m) => m.text).join();
+  inner.describeAlert = describe;
+  await odd.ledger.deliver();
+  assert(told.includes('could not prepare a message') && odd.sent.some((m) => m.text.includes('REAL ATTACK')), 'an unexpected error reaches the operator, and later alerts still go out', told);
+  await odd.ledger.close();
+  const alike = await buried('high', 'critical', false, { kind: 'exfiltration', subject: 'agent-7' });
+  assert(/^[12] of few$/.test(alike), 'a critical report is not hidden by harmless ones in its own group', alike);
+
   // Groups that make every message with them fail.
   const wall = { at: Date.now() };
   const out: EscalationMessage[] = [];
@@ -494,6 +582,31 @@ async function testServer(): Promise<void> {
   assert((await call('POST', '/v1/evidence', a1, evidence)).status === 200 && (await call('POST', '/v1/raise', a1, { id: id(), group, severity: 'critical', reason: 'x' })).status === 200 && (await call('POST', '/v1/evidence', a1, { ...evidence, id: id() })).status === 429, 'an agent can add evidence and raise, within its limit');
   assert((await call('POST', '/v1/directives', op, mute(group, HOUR, r.clock.at))).status === 200 && ((await call('GET', '/v1/groups', op)).body['groups'] as unknown[]).length === 1 && (await call('GET', '/v1/head', m1)).status === 200, 'the operator applies a signed mute and reads the groups');
   assert(errorOf(() => startEscalationServer(r.ledger, { port: 0, host: '0.0.0.0', secrets: { operator: op } })) !== '' && errorOf(() => startEscalationServer(r.ledger, { port: 0, secrets: { operator: op, monitors: { a: op } } })) !== '', 'it stays on loopback, and refuses shared secrets');
+
+  const busy = rig();
+  const busyServer = startEscalationServer(busy.ledger, { port: 0, secrets: { operator: op, monitors: { watcher: m1 }, agents: { worker: a1 } }, monitorPerMinute: 4, agentPerMinute: 1, now: () => 1 });
+  await new Promise((res) => busyServer.once('listening', res));
+  const post = async (secret: string, route: string, body: unknown) => (await fetch(`http://127.0.0.1:${(busyServer.address() as net.AddressInfo).port}/v1/${route}`, { method: 'POST', headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${secret}` }, body: JSON.stringify(body) })).status;
+  const over: number[] = [];
+  for (const severity of ['high', 'high', 'high', 'high', 'critical', 'critical', 'high'] as const) over.push(await post(m1, 'reports', report({ severity, subject: id() })));
+  assert(over.join() === '200,200,200,200,200,200,429', 'a monitor over its limit still gets critical reports through', over.join());
+  const wasted = [await post(m1, 'evidence', { id: id(), group: busy.ledger.groups()[0]!.id, note: 'x', severity: 'critical' }), await post(m1, 'nowhere', { severity: 'critical' })].join();
+  assert(wasted === '429,429', 'but nothing else, whatever severity it names', wasted);
+  const rest: number[] = [];
+  for (let i = 0; i < 3; i++) rest.push(await post(m1, 'reports', report({ severity: 'critical', subject: id() })));
+  assert(rest.join() === '200,200,429', 'and what was turned away did not use up the second limit', rest.join());
+  const roomy = rig();
+  const roomyServer = startEscalationServer(roomy.ledger, { port: 0, secrets: { operator: op, monitors: { watcher: m1 } }, monitorPerMinute: 1, now: () => 1 });
+  await new Promise((res) => roomyServer.once('listening', res));
+  const ask = async (route: string, body: string) => (await fetch(`http://127.0.0.1:${(roomyServer.address() as net.AddressInfo).port}/v1/${route}`, { method: 'POST', headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${m1}` }, body })).status;
+  const urgent = [await ask('reports', JSON.stringify(report({ severity: 'high' }))), await ask('reports', '{'), await ask('raise', JSON.stringify({ id: id(), group: roomy.ledger.groups()[0]!.id, severity: 'critical', reason: 'x' }))].join();
+  assert(urgent === '200,429,200', 'over the limit a broken request is turned away as too many, and a raise to critical still gets through', urgent);
+  roomyServer.close();
+  await roomy.ledger.close();
+  const byAgent = [await post(a1, 'evidence', { id: id(), group: busy.ledger.groups()[0]!.id, note: 'x' }), await post(a1, 'raise', { id: id(), group: busy.ledger.groups().find((g) => g.severity === 'high')!.id, severity: 'critical', reason: 'x' })].join();
+  assert(byAgent === '200,429', 'an agent does not', byAgent);
+  busyServer.close();
+  await busy.ledger.close();
 
   const alarms: SecurityEvent[] = [];
   const spoolFile = path.join(root, 'spool.jsonl');
