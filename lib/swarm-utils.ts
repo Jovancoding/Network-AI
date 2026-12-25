@@ -16,6 +16,7 @@ import { readFileSync, writeFileSync, existsSync, mkdirSync, appendFileSync } fr
 import { join, dirname } from 'path';
 import { randomUUID, createHmac, createCipheriv, createDecipheriv, randomBytes, CipherGCM, DecipherGCM } from 'crypto';
 import { Logger } from './logger';
+import { combinePermissionScore, resolveJustificationMode, JUSTIFICATION_WARNING } from './auth-guardian';
 import { packedFields, packValue, unpackEntry, type ValueTypes } from './plain-data';
 
 // ============================================================================
@@ -48,6 +49,8 @@ export interface PermissionGrant {
   expiresAt: string | null;
   restrictions: string[];
   reason?: string;
+  /** Set when only the justification lifted the score over the threshold */
+  warning?: string;
   scores?: {
     justification: number;
     trust: number | null;
@@ -281,6 +284,7 @@ Last Updated: ${new Date().toISOString()}
 // ============================================================================
 
 export class AuthGuardian {
+  private readonly justificationMode = resolveJustificationMode();
   private basePath: string;
   private grantsFile: string;
   private auditLog: string;
@@ -335,7 +339,7 @@ export class AuthGuardian {
   }
 
   private assessRisk(resourceType: string, scope?: string): number {
-    let risk = CONFIG.baseRisks[resourceType] ?? 0.5;
+    let risk = (Object.hasOwn(CONFIG.baseRisks, resourceType) ? CONFIG.baseRisks[resourceType] : undefined) ?? 0.5;
     if (!scope || scope === '*' || scope === 'all') risk += 0.2;
     if (scope && /write|delete|update|modify|create/i.test(scope)) risk += 0.2;
     return Math.min(risk, 1);
@@ -367,7 +371,7 @@ export class AuthGuardian {
     }
 
     // 2. Agent Trust Level (30%)
-    const trustLevel = CONFIG.defaultTrustLevels[agentId] ?? 0.5;
+    const trustLevel = (Object.hasOwn(CONFIG.defaultTrustLevels, agentId) ? CONFIG.defaultTrustLevels[agentId] : undefined) ?? 0.5;
     if (trustLevel < 0.4) {
       return {
         granted: false,
@@ -392,10 +396,11 @@ export class AuthGuardian {
       };
     }
 
-    // Calculate weighted score
-    const weightedScore = (justificationScore * 0.4) + (trustLevel * 0.3) + ((1 - riskScore) * 0.3);
+    const { score: weightedScore, raisedByJustification } =
+      combinePermissionScore(justificationScore, trustLevel, riskScore, this.justificationMode);
+    const warning = raisedByJustification ? { warning: JUSTIFICATION_WARNING } : {};
     
-    if (weightedScore < 0.5) {
+    if (!(weightedScore >= 0.5)) {
       return {
         granted: false,
         token: null,
@@ -409,7 +414,7 @@ export class AuthGuardian {
     // Generate grant
     const token = this.generateToken();
     const expiresAt = new Date(Date.now() + CONFIG.grantTokenTTLMinutes * 60 * 1000).toISOString();
-    const restrictions = CONFIG.restrictions[resourceType] ?? [];
+    const restrictions = (Object.hasOwn(CONFIG.restrictions, resourceType) ? CONFIG.restrictions[resourceType] : undefined) ?? [];
 
     const grant: ActiveGrant = {
       token,
@@ -425,7 +430,7 @@ export class AuthGuardian {
     grants[token] = grant;
     this.saveGrants(grants);
 
-    this.logAudit('permission_granted', grant);
+    this.logAudit('permission_granted', { ...grant, ...warning });
 
     return {
       granted: true,
@@ -433,6 +438,7 @@ export class AuthGuardian {
       expiresAt,
       restrictions,
       scores: { justification: justificationScore, trust: trustLevel, risk: riskScore, weighted: weightedScore },
+      ...warning,
     };
   }
 

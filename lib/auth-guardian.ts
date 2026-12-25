@@ -40,6 +40,51 @@ import type {
 } from './orchestrator-types';
 
 /**
+ * How the justification counts in the permission score.
+ * - `'warn'` (default): it counts for 40%. A grant that depends on it carries a `warning`.
+ * - `'lower-only'`: it can lower the score but never raise it above what trust and risk give.
+ */
+export type JustificationMode = 'warn' | 'lower-only';
+
+/** Warning on a grant that trust and risk alone would not have given. */
+export const JUSTIFICATION_WARNING =
+  "Granted only because of the justification: trust and risk alone score below the threshold. justificationMode 'lower-only' refuses this request.";
+
+/**
+ * Resolve the justification mode: the option, else `NETWORK_AI_JUSTIFICATION_MODE`, else `'warn'`.
+ *
+ * @param option - Mode given in code
+ * @returns The mode in force
+ * @throws {TypeError} On an unknown mode, so that a typing error is not taken for the default
+ */
+export function resolveJustificationMode(option?: JustificationMode): JustificationMode {
+  const mode = option ?? (process.env['NETWORK_AI_JUSTIFICATION_MODE']?.trim() || 'warn');
+  if (mode !== 'warn' && mode !== 'lower-only') {
+    throw new TypeError(`justificationMode must be 'warn' or 'lower-only', got "${String(mode)}"`);
+  }
+  return mode;
+}
+
+/**
+ * Combine the three factors into one permission score.
+ *
+ * @param justification - Justification quality, 0-1
+ * @param trust - Agent trust, 0-1
+ * @param risk - Resource risk, 0-1
+ * @param mode - How the justification counts
+ * @returns The score, the score from trust and risk alone, and whether only the justification lifted it over 0.5
+ */
+export function combinePermissionScore(
+  justification: number, trust: number, risk: number, mode: JustificationMode
+): { score: number; baseScore: number; raisedByJustification: boolean } {
+  const weighted = (justification * 0.4) + (trust * 0.3) + ((1 - risk) * 0.3);
+  // Rounded, so that 0.6 trust and 0.6 risk (0.4 + 0.2) are 0.5 and not just below it
+  const baseScore = Math.round(((trust + (1 - risk)) / 2) * 1e9) / 1e9;
+  const score = mode === 'lower-only' ? Math.min(weighted, baseScore) : weighted;
+  return { score, baseScore, raisedByJustification: weighted >= 0.5 && baseScore < 0.5 };
+}
+
+/**
  * Universal permission wall for multi-agent systems.
  *
  * Evaluates permission requests using a weighted formula of justification
@@ -77,6 +122,7 @@ export class AuthGuardian {
   private auditLog: Array<{ timestamp: string; action: string; details: unknown }> = [];
   private auditLogPath: string;
   private trustConfigPath: string;
+  private readonly justificationMode: JustificationMode;
   private readonly signingAlgorithm: 'hmac-sha256' | SignatureAlg;
   private readonly hmacSecret: string;
   private readonly signingKey: PrivateKeyLike | null;
@@ -97,7 +143,10 @@ export class AuthGuardian {
     algorithm?: 'hmac-sha256' | SignatureAlg;
     /** HMAC secret (only used when algorithm is 'hmac-sha256'). Auto-generated if omitted. */
     hmacSecret?: string;
+    /** How the justification counts. Default: `NETWORK_AI_JUSTIFICATION_MODE`, else 'warn'. */
+    justificationMode?: JustificationMode;
   }) {
+    this.justificationMode = resolveJustificationMode(options?.justificationMode);
     this.auditLogPath = options?.auditLogPath ?? CONFIG.auditLogPath;
     this.trustConfigPath = resolve(options?.trustConfigPath ?? CONFIG.trustConfigPath);
     this.signingAlgorithm = options?.algorithm ?? 'hmac-sha256';
@@ -253,13 +302,14 @@ export class AuthGuardian {
     };
 
     this.activeGrants.set(grantToken, grant);
-    this.log('permission_granted', { grantToken, agentId: safeAgentId, resourceType, expiresAt, restrictions: evaluation.restrictions });
+    this.log('permission_granted', { grantToken, agentId: safeAgentId, resourceType, expiresAt, restrictions: evaluation.restrictions, ...(evaluation.warning ? { warning: evaluation.warning } : {}) });
 
     return {
       granted: true,
       grantToken,
       expiresAt,
       restrictions: evaluation.restrictions,
+      ...(evaluation.warning ? { warning: evaluation.warning } : {}),
     };
   }
 
@@ -406,13 +456,18 @@ export class AuthGuardian {
     trustScore: number;
     riskScore: number;
     weightedScore: number;
+    /** Score from trust and risk alone */
+    baseScore: number;
+    /** Only the justification lifts the request over the threshold */
+    raisedByJustification: boolean;
     approved: boolean;
     reason?: string;
   } {
     const justificationScore = this.scoreJustification(justification, resourceType);
     const trustScore = this.agentTrustLevels.get(agentId) ?? 0.5;
     const riskScore = this.assessRisk(resourceType, scope);
-    const weightedScore = (justificationScore * 0.4) + (trustScore * 0.3) + ((1 - riskScore) * 0.3);
+    const { score: weightedScore, baseScore, raisedByJustification } =
+      combinePermissionScore(justificationScore, trustScore, riskScore, this.justificationMode);
     let approved = weightedScore >= 0.5;
     let reason: string | undefined;
 
@@ -429,7 +484,7 @@ export class AuthGuardian {
       reason = 'Combined evaluation score below threshold.';
     }
 
-    return { justificationScore, trustScore, riskScore, weightedScore, approved, reason };
+    return { justificationScore, trustScore, riskScore, weightedScore, baseScore, raisedByJustification, approved, reason };
   }
 
   private evaluateRequest(
@@ -437,51 +492,16 @@ export class AuthGuardian {
     resourceType: string,
     justification: string,
     scope?: string
-  ): { approved: boolean; reason?: string; restrictions: string[] } {
-    // 1. Justification Quality (40% weight) -- now includes resource-relevance
-    const justificationScore = this.scoreJustification(justification, resourceType);
-    if (justificationScore < 0.3) {
-      return {
-        approved: false,
-        reason: 'Justification is insufficient. Please provide specific task context.',
-        restrictions: [],
-      };
-    }
+  ): { approved: boolean; reason?: string; restrictions: string[]; warning?: string } {
+    const { approved, reason, raisedByJustification } = this.scoreRequest(agentId, resourceType, justification, scope);
+    if (!approved) return { approved, reason, restrictions: [] };
 
-    // 2. Agent Trust Level (30% weight)
-    const trustLevel = this.agentTrustLevels.get(agentId) ?? 0.5;
-    if (trustLevel < 0.4) {
-      return {
-        approved: false,
-        reason: 'Agent trust level is below threshold. Escalate to human operator.',
-        restrictions: [],
-      };
-    }
-
-    // 3. Risk Assessment (30% weight)
-    const riskScore = this.assessRisk(resourceType, scope);
-    if (riskScore > 0.8) {
-      return {
-        approved: false,
-        reason: 'Risk assessment exceeds acceptable threshold. Narrow the requested scope.',
-        restrictions: [],
-      };
-    }
-
-    // Get restrictions from resource profile (data-driven, not hardcoded)
+    // Restrictions come from the resource profile; unknown resources are audited by default
     const profile = this.resourceProfiles.get(resourceType);
-    const restrictions = profile
-      ? [...profile.defaultRestrictions]
-      : ['audit_required']; // Unknown resources get audited by default
-
-    // Calculate weighted approval
-    const weightedScore = (justificationScore * 0.4) + (trustLevel * 0.3) + ((1 - riskScore) * 0.3);
-    const approved = weightedScore >= 0.5;
-
     return {
       approved,
-      reason: approved ? undefined : 'Combined evaluation score below threshold.',
-      restrictions,
+      restrictions: profile ? [...profile.defaultRestrictions] : ['audit_required'],
+      ...(raisedByJustification ? { warning: JUSTIFICATION_WARNING } : {}),
     };
   }
 

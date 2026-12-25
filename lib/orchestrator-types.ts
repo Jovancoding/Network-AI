@@ -130,6 +130,8 @@ export interface PermissionGrant {
   restrictions: string[];
   /** Human-readable denial reason (when `granted` is false) */
   reason?: string;
+  /** Set when only the justification lifted the score over the threshold (`justificationMode: 'warn'`) */
+  warning?: string;
 }
 
 /** Full snapshot of the swarm's runtime state. */

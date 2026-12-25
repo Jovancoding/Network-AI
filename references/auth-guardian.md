@@ -38,10 +38,24 @@ interface IAuthValidator {
 Each permission request is evaluated using three weighted factors:
 
 ```
-Approval Score = (Justification × 0.4) + (Trust × 0.3) + (1 - Risk × 0.3)
+Approval Score = (Justification × 0.4) + (Trust × 0.3) + ((1 - Risk) × 0.3)
 ```
 
 **Approval threshold: 0.5** (requests scoring below are denied)
+
+### Justification mode
+
+The agent writes the justification itself. With `justificationMode: 'lower-only'`, or `NETWORK_AI_JUSTIFICATION_MODE=lower-only`, it can lower the score but never raise it:
+
+```
+Approval Score = min(weighted score, (Trust + (1 - Risk)) / 2)
+```
+
+The default is `warn`: decisions stay as they are, and a grant that `lower-only` would refuse carries a `warning`, in the result and in the audit log. Look for these warnings before you switch, and raise the trust level of agents that should keep their access (`trustLevels` in code, `DEFAULT_TRUST_LEVELS` in `check_permission.py`). Set the variable where agents cannot change it.
+
+`lower-only` is about the justification text only. The agent id, scope, and resource name still count as before, so check those yourself.
+
+`SHELL_EXEC` has a base risk of 0.8 and then needs a trust level of 0.8 or more. The default `test_runner` and `devops_agent` lose it. The Claude Code hook in enforce mode uses trust 0.7, so it asks before every shell command (or refuses them with `--blocked-decision deny`); `--trust 0.8` keeps shell commands as they were.
 
 ### Factor 1: Justification Quality (40%)
 
@@ -246,6 +260,8 @@ scoreRequest(
   trustScore: number;           // 0.0–1.0, weight 30 %
   riskScore: number;            // 0.0–1.0 raw risk (lower is safer), weight 30 %
   weightedScore: number;        // combined approval score (threshold 0.5)
+  baseScore: number;            // score from trust and risk alone
+  raisedByJustification: boolean; // only the justification lifts it over the threshold
   approved: boolean;            // true if weightedScore ≥ 0.5 and no hard deny
   reason?: string;              // populated when approved === false
 }

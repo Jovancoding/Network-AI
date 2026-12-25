@@ -60,7 +60,7 @@ or hijack another agent's goal.
 
 **Mitigations**:
 - All writes go through `propose → validate → commit`; validators reject schema violations.
-- `AuthGuardian` scores each request (justification 40 %, trust 30 %, risk 30 %); low-trust agents are denied high-risk operations.
+- `AuthGuardian` scores each request (justification 40 %, trust 30 %, risk 30 %); low-trust agents are denied high-risk operations. With `justificationMode: 'lower-only'` the text an agent writes can lower its score but not raise it.
 - Justification hardening rejects prompt-injection patterns, keyword stuffing, repetition, and structural incoherence.
 - Agent trust levels are stored in `data/trust_levels.json`; modifications are audit-logged.
 - `ComplianceMonitor` detects behavioural anomalies in real time.

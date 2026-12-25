@@ -289,6 +289,12 @@ DEFAULT_TRUST_LEVELS = {
 # receives a reduced trust score (0.3) and triggers an advisory warning.
 KNOWN_AGENTS: set[str] = set(DEFAULT_TRUST_LEVELS.keys())
 
+# Warning on a grant that trust and risk alone would not have given.
+JUSTIFICATION_WARNING = (
+    "Granted only because of the justification: trust and risk alone score below "
+    "the threshold. NETWORK_AI_JUSTIFICATION_MODE=lower-only refuses this request."
+)
+
 # Maximum characters of a justification string stored in the audit log.
 # Content beyond this limit is dropped before writing to prevent unbounded
 # sensitive-data retention (SkillSpector Ssd3).
@@ -672,12 +678,31 @@ def evaluate_permission(
             },
         })
     
+    # How the justification counts: 'warn' (default) or 'lower-only', where it
+    # can lower the score but never raise it above what trust and risk give.
+    mode = os.environ.get("NETWORK_AI_JUSTIFICATION_MODE", "").strip() or "warn"
+    if mode not in ("warn", "lower-only"):
+        return _deny({
+            "granted": False,
+            "advisory": True,
+            "reason": "NETWORK_AI_JUSTIFICATION_MODE must be 'warn' or 'lower-only'.",
+            "scores": {
+                "justification": justification_score,
+                "trust": trust_level,
+                "risk": risk_score,
+            },
+        })
+
     # Calculate weighted approval score
     weighted_score = (
         justification_score * 0.4 +
         trust_level * 0.3 +
         (1 - risk_score) * 0.3
     )
+    base_score = round((trust_level + (1 - risk_score)) / 2, 9)
+    warning = {"warning": JUSTIFICATION_WARNING} if weighted_score >= 0.5 > base_score else {}
+    if mode == "lower-only":
+        weighted_score = min(weighted_score, base_score)
     
     if weighted_score < 0.5:
         return _deny({
@@ -714,7 +739,7 @@ def evaluate_permission(
 
     # Save grant and log
     save_grant(grant)
-    log_audit("permission_granted", grant)
+    log_audit("permission_granted", {**grant, **warning})
 
     return {
         "granted": True,
@@ -729,6 +754,7 @@ def evaluate_permission(
             "risk": risk_score,
             "weighted": weighted_score,
         },
+        **warning,
         "notice": (
             "This token was issued based on local scoring only. "
             "The agent identity supplied via --agent was NOT cryptographically verified. "
@@ -1106,6 +1132,8 @@ Examples:
             print(f"Restrictions: {', '.join(result['restrictions'])}")
             if result.get("unknown_agent"):
                 print("WARNING: agent_id is not in the pre-registered known-agents list.")
+            if result.get("warning"):
+                print(f"WARNING: {result['warning']}")
             print(f"\nNOTICE: {result.get('notice', '')}")
         else:
             print("DENIED")

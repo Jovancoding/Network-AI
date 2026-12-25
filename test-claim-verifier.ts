@@ -8,7 +8,8 @@
  */
 
 import { join } from 'path';
-import { mkdirSync } from 'fs';
+import { mkdirSync, mkdtempSync } from 'fs';
+import { tmpdir } from 'os';
 
 import { SecureTokenManager } from './security';
 import type { ExecutionReceipt } from './security';
@@ -16,7 +17,9 @@ import { AgentRuntime } from './lib/agent-runtime';
 import { ClaimVerifier } from './lib/claim-verifier';
 import type { ActionManifest } from './lib/claim-verifier';
 import { ComplianceMonitor } from './lib/compliance-monitor';
-import { AuthGuardian } from './lib/auth-guardian';
+import { AuthGuardian, combinePermissionScore } from './lib/auth-guardian';
+import { SwarmOrchestrator, createSwarmOrchestrator } from './index';
+import { getAuthGuardian } from './lib/swarm-utils';
 import { randomBytes } from 'crypto';
 
 // Use full path to the node executable so spawn works on Windows with shell:false
@@ -405,6 +408,71 @@ async function testCustomThresholdAndDecayStep() {
 // Main runner
 // ---------------------------------------------------------------------------
 
+function testJustificationMode() {
+  header('AuthGuardian: the justification can lower the score, not raise it');
+  const auditLogPath = join('.', 'data', `test-cv-just-${Date.now()}.jsonl`);
+  const make = (justificationMode?: 'warn' | 'lower-only') => new AuthGuardian({
+    auditLogPath, trustConfigPath: auditLogPath + '.trust', justificationMode,
+    trustLevels: [{ agentId: 'mid', trustLevel: 0.5 }, { agentId: 'high', trustLevel: 0.9 }] as never,
+    resourceProfiles: { CUSTOM_X: { baseRisk: 0.6, defaultRestrictions: ['audit_required'] } } as never,
+  });
+  const strong = 'I need this specific record because ticket 42 asks for it before the release on Friday';
+  return (async () => {
+    const warned = await make().requestPermission('mid', 'CUSTOM_X', strong, 'read');
+    assert(warned.granted && /justification/.test(warned.warning ?? ''), 'default: still granted, with a warning');
+    const plain = await make().requestPermission('high', 'CUSTOM_X', strong, 'read');
+    assert(plain.granted && plain.warning === undefined, 'default: no warning when trust and risk are enough');
+    const strict = make('lower-only');
+    const refused = await strict.requestPermission('mid', 'CUSTOM_X', strong, 'read');
+    assert(!refused.granted && refused.grantToken === null, 'lower-only: a good text does not lift a low score');
+    assert((await strict.requestPermission('high', 'CUSTOM_X', strong, 'read')).granted, 'lower-only: trust and risk alone are enough');
+    assert(!(await strict.requestPermission('high', 'CUSTOM_X', 'please', 'read')).granted, 'lower-only: a poor text still refuses');
+    let raised = false;
+    for (let t = 0; t <= 10; t++) for (let r = 0; r <= 10; r++) for (let j = 0; j <= 10; j++) {
+      const a = combinePermissionScore(j / 10, t / 10, r / 10, 'lower-only');
+      if (a.score > a.baseScore) raised = true;
+    }
+    assert(!raised, 'lower-only: no justification scores above trust and risk');
+    const near = (x: number, y: number) => Math.abs(x - y) < 1e-9;
+    const f = combinePermissionScore(0.8, 0.7, 0.8, 'warn');
+    assert(near(f.score, 0.59) && near(f.baseScore, 0.45) && f.raisedByJustification, 'the formulas: 40/30/30, and trust with risk alone', JSON.stringify(f));
+    assert(combinePermissionScore(1, 0.6, 0.4 + 0.2, 'lower-only').score === 0.5, 'exactly on the threshold stays on it');
+    const log = make();
+    await log.requestPermission('mid', 'CUSTOM_X', strong, 'read');
+    const entry = log.getAuditLog().filter((e) => e.action === 'permission_granted').pop();
+    assert(/justification/.test(String((entry?.details as { warning?: string } | undefined)?.warning)), 'the audit entry carries the warning');
+
+    const options = { justificationMode: 'lower-only' as const, trustLevels: [{ agentId: 'mid', trustLevel: 0.5 }] as never, resourceProfiles: { CUSTOM_X: { baseRisk: 0.6, defaultRestrictions: [] } } as never };
+    const before = process.cwd(), dir = mkdtempSync(join(tmpdir(), 'nai-just-'));
+    process.chdir(dir);
+    try {
+      type Inner = { authGuardian: AuthGuardian };
+      const approved = (o: SwarmOrchestrator) => (o as unknown as Inner).authGuardian.scoreRequest('mid', 'CUSTOM_X', strong, 'read').approved;
+      assert(!approved(new SwarmOrchestrator(dir, undefined, options)), 'SwarmOrchestrator passes the mode on');
+      assert(!approved(createSwarmOrchestrator(options)), 'createSwarmOrchestrator passes the mode on');
+      const ask = (agent: string, resource: string) => getAuthGuardian(dir).requestPermission(agent, resource as never, 'Need the specific quarterly report for the annual summary of this task', 'read');
+      const loose = ask('nobody', 'FINANCIAL_API');
+      assert(loose.granted && /justification/.test(loose.warning ?? ''), 'swarm-utils: granted with a warning by default', JSON.stringify(loose));
+      process.env['NETWORK_AI_JUSTIFICATION_MODE'] = 'lower-only';
+      assert(!ask('nobody', 'FINANCIAL_API').granted, 'swarm-utils: refused with lower-only');
+      const odd = [ask('constructor', 'FINANCIAL_API'), ask('__proto__', 'FINANCIAL_API'), ask('nobody', 'constructor')];
+      assert(!odd[0]!.granted && !odd[1]!.granted && odd[2]!.scores?.risk === 0.5 && odd.every((o) => Array.isArray(o.restrictions)), 'swarm-utils: names of built-in properties count as unknown', JSON.stringify(odd));
+    } finally {
+      delete process.env['NETWORK_AI_JUSTIFICATION_MODE'];
+      process.chdir(before);
+    }
+    const why = strict.scoreRequest('mid', 'CUSTOM_X', strong, 'read');
+    assert(!why.approved && why.raisedByJustification && why.baseScore < 0.5, 'scoreRequest explains it');
+    process.env['NETWORK_AI_JUSTIFICATION_MODE'] = 'lower-only';
+    assert(!make().scoreRequest('mid', 'CUSTOM_X', strong, 'read').approved, 'the environment variable switches it on');
+    process.env['NETWORK_AI_JUSTIFICATION_MODE'] = 'lower_only';
+    let threw = false;
+    try { make(); } catch (e) { threw = e instanceof TypeError; }
+    assert(threw, 'a misspelled mode is refused, not taken for the default');
+    delete process.env['NETWORK_AI_JUSTIFICATION_MODE'];
+  })();
+}
+
 async function main() {
   process.stdout.write('ClaimVerifier Test Suite\n');
   process.stdout.write('========================\n');
@@ -429,6 +497,7 @@ async function main() {
   await testTrustNoDecayOnSingleMiss();
   await testTrustResetsOnCorroboratedTurn();
   await testCustomThresholdAndDecayStep();
+  await testJustificationMode();
 
   process.stdout.write(`\n--- Results ---\n`);
   process.stdout.write(`Passed: ${passed}\n`);
