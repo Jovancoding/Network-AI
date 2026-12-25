@@ -107,6 +107,17 @@ Resource types: `DATABASE` (risk 0.5), `PAYMENTS` (0.7), `EMAIL` (0.4), `FILE_EX
 
 Permission scoring: justification quality 40%, agent trust level 30%, resource risk 30%. Threshold: 0.5.
 
+### Original request
+
+Each agent that hands work on rewrites the task, so a result can answer the last task well and still miss what the person asked. Store the request once and pass on its id:
+
+```typescript
+const requestId = orchestrator.registerOriginalRequest('Summarize the January invoices. Do not contact anyone.');
+await orchestrator.execute('delegate_task', { targetAgent, taskPayload }, { agentId: 'boss', requestId });
+```
+
+Your `aiReviewCallback` then gets `originalRequest` and the whole `task` with every result and can refuse one that does not serve the request. `delegate_task` then fails with `RESULT_NOT_APPROVED`, and in `spawn_parallel_agents` that one task fails; both leave the result out. Your own code finds it with `getQualityGate().getQuarantined()`; agents cannot. Without that callback nothing is compared. The reviewer's feedback goes back to the caller, so it should not quote the result. Adapters get the text in `handoff.originalRequest`; `CustomAdapter`, `OrchestratorAdapter`, and `OpenClawAdapter` pass it on to the agent, the others only the instruction. An agent that hands work on itself has to pass on `context.requestId`; `requireOriginalRequest: true` refuses work without it.
+
 ### FederatedBudget
 
 Hard token ceilings per agent and per task. Even if 5 agents run in parallel, total spend cannot exceed the budget.

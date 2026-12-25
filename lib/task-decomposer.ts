@@ -12,6 +12,7 @@ import { randomUUID } from 'crypto';
 import { AdapterRegistry } from '../adapters/adapter-registry';
 import { InputSanitizer } from '../security';
 import { ValidationError } from './errors';
+import { attachRequest, detached, type OriginalRequest, type OriginalRequestStore } from './original-request';
 import { SharedBlackboard } from './shared-blackboard';
 import { AuthGuardian } from './auth-guardian';
 import { CONFIG } from './orchestrator-types';
@@ -24,6 +25,14 @@ import type {
   SynthesisStrategy,
 } from './orchestrator-types';
 import type { AgentPayload, AgentContext } from '../types/agent-adapter';
+
+/** The person's original request, and the check of each result against it. */
+export interface ParallelRequest extends OriginalRequest {
+  /** Keeps the approved results */
+  store: OriginalRequestStore;
+  /** Returns why a result is refused, or `null` when it is approved */
+  review: (result: unknown, agent: string, task: TaskPayload) => Promise<string | null>;
+}
 
 export class TaskDecomposer {
   private blackboard: SharedBlackboard;
@@ -63,7 +72,8 @@ export class TaskDecomposer {
   async executeParallel(
     tasks: ParallelTask[],
     synthesisStrategy: SynthesisStrategy = 'merge',
-    context: SkillContext
+    context: SkillContext,
+    request?: ParallelRequest
   ): Promise<ParallelExecutionResult> {
     if (!tasks || !Array.isArray(tasks)) {
       throw new ValidationError('tasks must be an array');
@@ -84,8 +94,7 @@ export class TaskDecomposer {
     const uncachedTasks: ParallelTask[] = [];
 
     for (const task of tasks) {
-      const cacheKey = `task:${task.agentType}:${this.hashPayload(task.taskPayload)}`;
-      const cached = this.blackboard.read(cacheKey);
+      const cached = request ? request.store.recall(request.id, this.taskKey(task, request)) : this.blackboard.read(this.cacheKey(task));
 
       if (cached) {
         individualResults.push({
@@ -104,7 +113,7 @@ export class TaskDecomposer {
     if (uncachedTasks.length > 0) {
       const results = await this.runWithConcurrencyLimit(
         uncachedTasks,
-        task => this.executeSingleTask(task, context),
+        task => this.executeSingleTask(task, context, request),
         this.maxConcurrency
       );
 
@@ -116,8 +125,8 @@ export class TaskDecomposer {
 
         // Cache successful results
         if (result.success) {
-          const cacheKey = `task:${task.agentType}:${this.hashPayload(task.taskPayload)}`;
-          this.blackboard.write(cacheKey, result.result, context.agentId, 3600, this.systemToken); // 1 hour TTL
+          if (request) request.store.keep(request.id, this.taskKey(task, request), result.result, 3_600_000);
+          else this.blackboard.write(this.cacheKey(task), result.result, context.agentId, 3600, this.systemToken); // 1 hour TTL
         }
       }
     }
@@ -141,7 +150,8 @@ export class TaskDecomposer {
 
   private async executeSingleTask(
     task: ParallelTask,
-    context: SkillContext
+    context: SkillContext,
+    request?: ParallelRequest
   ): Promise<ParallelExecutionResult['individualResults'][0]> {
     const taskStart = Date.now();
 
@@ -182,15 +192,19 @@ export class TaskDecomposer {
           context: handoff.payload.context,
           constraints: handoff.payload.constraints,
           expectedOutput: handoff.payload.expectedOutput,
+          // The agent gets its own copy, so that it cannot change what the reviewer sees.
+          ...(request ? detached({ context: task.taskPayload.context, constraints: task.taskPayload.constraints, expectedOutput: task.taskPayload.expectedOutput }) : {}),
           metadata: handoff.metadata as unknown as Record<string, unknown>,
         },
         blackboardSnapshot: scopedSnapshot as Record<string, unknown>,
       };
+      if (request) attachRequest(agentPayload, request);
 
       const agentContext: AgentContext = {
         agentId: context.agentId,
         taskId: context.taskId,
         sessionId: context.sessionId,
+        ...(request ? { requestId: request.id } : {}),
       };
 
       const result = await this.adapterRegistry.executeAgent(task.agentType, agentPayload, agentContext);
@@ -200,6 +214,22 @@ export class TaskDecomposer {
       try {
         sanitizedData = InputSanitizer.sanitizeObject(result.data);
       } catch { /* use raw if sanitization fails */ }
+
+      let refused: string | null = null;
+      if (request) {
+        if (result.success !== true) throw new Error(result.error?.message ?? `Agent ${task.agentType} reported a failure`);
+        // Nobody may change the result after the review.
+        sanitizedData = detached(sanitizedData);
+        refused = await request.review(sanitizedData, task.agentType, task.taskPayload);
+      }
+      if (refused !== null) {
+        return {
+          agentType: task.agentType,
+          success: false,
+          result: { error: `Result not approved: ${refused}`, recoverable: true },
+          executionTime: Date.now() - taskStart,
+        };
+      }
 
       return {
         agentType: task.agentType,
@@ -285,6 +315,14 @@ export class TaskDecomposer {
   private generateMergeSummary(results: ParallelExecutionResult['individualResults']): string {
     const agents = results.map(r => r.agentType).join(', ');
     return `Synthesized from ${results.length} agents: ${agents}`;
+  }
+
+  private cacheKey(task: ParallelTask): string {
+    return `task:${task.agentType}:${this.hashPayload(task.taskPayload)}`;
+  }
+
+  private taskKey(task: ParallelTask, request: ParallelRequest): string {
+    return request.store.taskKey('spawn_parallel_agents', task.agentType, task.taskPayload);
   }
 
   private hashPayload(payload: TaskPayload): string {

@@ -24,6 +24,8 @@ declare module 'openclaw-core' {
     agentId: string;
     taskId?: string;
     sessionId?: string;
+    /** Id of the person's original request; pass it on when you hand work to another agent */
+    requestId?: string;
     metadata?: Record<string, unknown>;
   }
 

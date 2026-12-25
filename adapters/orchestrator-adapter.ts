@@ -62,8 +62,11 @@ export interface OrchestratorLike {
   execute(
     action: string,
     params: Record<string, unknown>,
-    context: { agentId: string; taskId?: string; sessionId?: string }
+    context: { agentId: string; taskId?: string; sessionId?: string; requestId?: string }
   ): Promise<SkillResult>;
+  /** Needed to pass the person's original request on to the child */
+  registerOriginalRequest?(text: string): string;
+  forgetOriginalRequest?(requestId: string): boolean;
 }
 
 /**
@@ -189,6 +192,7 @@ export class OrchestratorAdapter extends BaseAdapter {
     const agentInfo = this.registeredAgents.get(agentId);
     if (agentInfo) agentInfo.status = 'busy';
 
+    let requestId: string | undefined;
     try {
       const instruction = payload.handoff?.instruction
         ?? (payload.params?.instruction as string)
@@ -215,10 +219,20 @@ export class OrchestratorAdapter extends BaseAdapter {
         childParams.parentBlackboardSnapshot = payload.blackboardSnapshot;
       }
 
+      // The child keeps its own requests, so it gets the text and an id of its own.
+      const originalRequest = payload.handoff?.originalRequest;
+      if (originalRequest !== undefined) {
+        if (!child.orchestrator.registerOriginalRequest) {
+          return this.errorResult('ORIGINAL_REQUEST_UNSUPPORTED', `Child orchestrator "${agentId}" has no registerOriginalRequest(), so the person's request would be lost`, false);
+        }
+        requestId = child.orchestrator.registerOriginalRequest(originalRequest);
+      }
+
       const childContext = {
         agentId: context.agentId,
         taskId: context.taskId,
         sessionId: context.sessionId,
+        ...(requestId !== undefined ? { requestId } : {}),
       };
 
       // Execute on the child orchestrator with timeout
@@ -261,6 +275,7 @@ export class OrchestratorAdapter extends BaseAdapter {
         error
       );
     } finally {
+      if (requestId !== undefined) child.orchestrator.forgetOriginalRequest?.(requestId);
       child.busy = false;
       const agentInfo2 = this.registeredAgents.get(agentId);
       if (agentInfo2) agentInfo2.status = 'available';
