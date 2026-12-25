@@ -45,6 +45,13 @@ export interface EgressRoute {
   /** Allowed upstream path prefixes (default: all) */
   pathPrefixes?: readonly string[];
   /**
+   * Request headers of the agent that may be passed on, besides `Accept` and
+   * `Content-Type`. `[]` passes only those two. Without this list, other
+   * headers pass too, and {@link EgressEvent.unlistedHeaders} names them.
+   * The lease, cookies, `Authorization`, and connection headers never pass.
+   */
+  forwardHeaders?: readonly string[];
+  /**
    * Financial route: every request must carry a JSON body with a numeric amount
    * at `amountField` (dot path, in USD). Requests above `maxPerRequestUsd`, or
    * that would take a run past `maxPerRunUsd`, are refused here, outside the agent.
@@ -62,6 +69,8 @@ export interface EgressEvent {
   runId?: string;
   status?: number;
   reason?: string;
+  /** Names of agent headers that `forwardHeaders` does not list: passed on if the route has no list, otherwise dropped */
+  unlistedHeaders?: readonly string[];
 }
 
 /** Constructor options for {@link EgressProxy}. */
@@ -125,6 +134,21 @@ const DROP_REQUEST_HEADERS = new Set([
   'host', 'authorization', 'cookie', 'proxy-authorization', 'proxy-connection', 'connection',
   'keep-alive', 'transfer-encoding', 'te', 'upgrade', 'trailer', 'content-length', LEASE_HEADER,
 ]);
+/** Passed on even when a route lists its own headers */
+const BASIC_REQUEST_HEADERS = new Set(['accept', 'content-type']);
+/** Sent by most HTTP clients; not worth reporting */
+const CLIENT_NOISE_HEADERS = new Set(['user-agent', 'accept-language', 'accept-encoding', 'sec-fetch-mode', 'cache-control', 'pragma']);
+/**
+ * Claims about who sent the request, and headers that make some servers use
+ * another method or path than the one checked here. Passed on only when the
+ * route lists them.
+ */
+const CLAIM_REQUEST_HEADERS = new Set([
+  'forwarded', 'x-forwarded-for', 'x-forwarded-host', 'x-forwarded-proto', 'x-forwarded-port', 'x-forwarded-user', 'x-forwarded-email',
+  'x-forwarded-prefix', 'x-forwarded-uri', 'x-forwarded-method', 'x-forwarded-server', 'x-real-ip', 'x-client-ip', 'x-remote-user', 'x-remote-addr', 'via',
+  'x-http-method', 'x-http-method-override', 'x-method-override', 'x-original-url', 'x-original-method', 'x-rewrite-url',
+]);
+const HEADER_NAME = /^[A-Za-z0-9!#$%&'*+.^_`|~-]{1,128}$/;
 const DROP_RESPONSE_HEADERS = new Set(['set-cookie', 'connection', 'keep-alive', 'transfer-encoding', 'content-length', 'content-encoding']);
 /** Statuses whose response must not carry a body */
 const NULL_BODY_STATUS = new Set([204, 205, 304]);
@@ -132,7 +156,7 @@ const ROUTE_NAME = /^[A-Za-z0-9_.:-]{1,128}$/;
 
 /** Lease-gated, credential-injecting forward gateway. */
 export class EgressProxy {
-  private readonly routes = new Map<string, EgressRoute & { base: URL }>();
+  private readonly routes = new Map<string, EgressRoute & { base: URL; allowed?: ReadonlySet<string> }>();
   private readonly statusCache = new Map<string, number>();
   private readonly rate = new Map<string, number[]>();
   private readonly runSpend = new Map<string, number>();
@@ -166,7 +190,17 @@ export class EgressProxy {
         || !(fin.maxPerRunUsd >= 0 && Number.isFinite(fin.maxPerRunUsd)))) {
         throw new TypeError(`EgressProxy: route ${route.name} has an invalid financial limit`);
       }
-      this.routes.set(route.name, { ...route, base });
+      let allowed: Set<string> | undefined;
+      if (route.forwardHeaders !== undefined) {
+        const list: unknown = route.forwardHeaders;
+        if (!Array.isArray(list) || list.length > 256 || !list.every((h): h is string => typeof h === 'string' && HEADER_NAME.test(h))) {
+          throw new TypeError(`EgressProxy: route ${route.name} has invalid forwardHeaders`);
+        }
+        allowed = new Set([...BASIC_REQUEST_HEADERS, ...list.map((h) => h.toLowerCase())]);
+        const never = [...allowed].find((h) => DROP_REQUEST_HEADERS.has(h) || h === route.credential?.header.toLowerCase());
+        if (never !== undefined) throw new TypeError(`EgressProxy: route ${route.name} cannot forward the agent's ${never} header`);
+      }
+      this.routes.set(route.name, { ...route, base, ...(allowed ? { allowed } : {}) });
       if (route.credential) this.credentialVersions.set(route.name, 1);
     }
   }
@@ -302,8 +336,17 @@ export class EgressProxy {
     }
 
     const headers: Record<string, string> = {};
-    for (const [key, value] of Object.entries(req.headers)) {
-      if (DROP_REQUEST_HEADERS.has(key.toLowerCase()) || value === undefined) continue;
+    const unlisted: string[] = [];
+    // A header named in Connection is meant for this hop only (RFC 9110, 7.6.1).
+    const hopOnly = new Set(String(req.headers['connection'] ?? '').toLowerCase().split(',').map((h) => h.trim()));
+    const credentialHeader = route.credential?.header.toLowerCase();
+    for (const [name, value] of Object.entries(req.headers)) {
+      const key = name.toLowerCase();
+      // The agent never supplies the credential header, in any spelling.
+      if (DROP_REQUEST_HEADERS.has(key) || hopOnly.has(key) || key === credentialHeader || value === undefined) continue;
+      const listed = route.allowed ? route.allowed.has(key) : BASIC_REQUEST_HEADERS.has(key);
+      if (!listed && !CLIENT_NOISE_HEADERS.has(key) && unlisted.length < 32) unlisted.push(key.slice(0, 64));
+      if (!listed && (route.allowed || CLAIM_REQUEST_HEADERS.has(key))) continue;
       headers[key] = Array.isArray(value) ? value.join(', ') : value;
     }
     const secrets: string[] = [];
@@ -348,7 +391,7 @@ export class EgressProxy {
     });
     const scrubbed = isTextual(outHeaders['content-type']) ? Buffer.from(scrub(raw.toString('utf8'), secrets), 'utf8') : raw;
     res.writeHead(upstream.status, { ...outHeaders, 'content-length': String(scrubbed.length) }).end(scrubbed);
-    this.emit({ outcome: 'forwarded', ...ctx, status: upstream.status });
+    this.emit({ outcome: 'forwarded', ...ctx, status: upstream.status, ...(unlisted.length > 0 ? { unlistedHeaders: unlisted } : {}) });
   }
 
   private tripwireIn(parts: readonly (string | Buffer)[]): string | null {

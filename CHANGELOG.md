@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+- **One fixed name per MCP connection** (opt-in). With `agents` on `McpSseServer` and `McpStreamableServer`, or `--agents-file` on `network-ai-server`, every agent has its own secret, and calls under another `agent_id` are refused. In stdio mode use `--agent <name>`. Each agent can be limited to a list of tools.
+- **`forwardHeaders` on egress routes** (opt-in) lists the request headers of an agent that may be passed on. Without a list the proxy audit names the headers that passed, in `unlistedHeaders`.
+
+### Changed
+- `EgressProxy` no longer passes on headers with claims about the sender (`Forwarded`, `X-Forwarded-*`, `X-Real-IP`, and similar) or that ask for another method or path (`X-HTTP-Method-Override`, `X-Original-URL`, and similar), unless the route lists them. Headers named in `Connection` stay behind, and an agent can no longer add its own value to the credential header.
+- `agent_spawn` and `agent_stop` record the caller as `requestedBy` when the connection has a fixed name.
+
 ## [8.5.0] - 2026-12-25
 
 ### Added

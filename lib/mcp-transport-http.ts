@@ -32,6 +32,8 @@ import { McpCombinedBridge } from './mcp-transport-sse';
 import { isLoopbackHost } from './http-guards';
 import { isAsiEnforcing } from './asi/config';
 import { PACKAGE_VERSION } from './package-version';
+import { handleWithIdentity, McpIdentityRegistry } from './mcp-identity';
+import type { McpAgentCredential, McpAgentIdentity } from './mcp-identity';
 import { bearerToken, createHardenedServer, matchesSecret, parseJsonObject, parseRequestTarget, readRequestBody, RequestBodyTooLargeError, secretDigest } from './server-guards';
 
 // ============================================================================
@@ -138,6 +140,11 @@ export interface McpStreamableServerOptions {
    * when empty (fail-closed, CWE-306/CWE-862).
    */
   secret?: string;
+  /**
+   * One secret per agent, in place of `secret`. Each connection then acts under
+   * its own fixed name: a tool call with another `agent_id` is refused.
+   */
+  agents?: readonly McpAgentCredential[];
   /** SSE heartbeat interval in ms. Defaults to `15000`. Set to `0` to disable. */
   heartbeatMs?: number;
 }
@@ -179,13 +186,19 @@ export interface McpStreamableServerOptions {
  */
 export class McpStreamableServer {
   private readonly _bridge: McpCombinedBridge;
-  private readonly _opts: Required<McpStreamableServerOptions>;
+  private readonly _opts: Required<Omit<McpStreamableServerOptions, 'agents'>>;
+  private readonly _identities: McpIdentityRegistry | null;
   private readonly _resourceProviders: McpResourceProvider[] = [];
   private readonly _promptProviders: McpPromptProvider[] = [];
   private _server!: http.Server;
-  private readonly _sseClients: Set<http.ServerResponse> = new Set();
+  /** Open streams, each with the agent it belongs to (`null` without identities) */
+  private readonly _sseClients: Map<http.ServerResponse, McpAgentIdentity | null> = new Map();
 
   constructor(bridge: McpCombinedBridge, options: McpStreamableServerOptions = {}) {
+    if (options.agents !== undefined && options.secret) {
+      throw new TypeError('McpStreamableServer: use either agents or secret; with a shared secret a client could still choose any name');
+    }
+    this._identities = options.agents !== undefined ? new McpIdentityRegistry(options.agents) : null;
     this._bridge = bridge;
     this._opts = {
       port: options.port ?? 3002,
@@ -207,7 +220,7 @@ export class McpStreamableServer {
 
   /** Start listening. Resolves when ready. */
   listen(): Promise<void> {
-    if (!this._opts.secret) {
+    if (!this._opts.secret && !this._identities) {
       return Promise.reject(new Error(
         'McpStreamableServer requires a non-empty secret. ' +
         'Set McpStreamableServerOptions.secret or NETWORK_AI_MCP_SECRET.'
@@ -231,7 +244,7 @@ export class McpStreamableServer {
 
   /** Stop the server and close all SSE streams. */
   close(): Promise<void> {
-    for (const client of this._sseClients) {
+    for (const client of this._sseClients.keys()) {
       try { client.end(); } catch { /* ignore */ }
     }
     this._sseClients.clear();
@@ -246,7 +259,7 @@ export class McpStreamableServer {
   /** Broadcast an event to all connected SSE clients. */
   broadcast(eventName: string, data: unknown): void {
     const msg = `event: ${eventName}\ndata: ${JSON.stringify(data)}\n\n`;
-    for (const client of this._sseClients) {
+    for (const client of this._sseClients.keys()) {
       try { client.write(msg); } catch { /* disconnected */ }
     }
   }
@@ -256,6 +269,7 @@ export class McpStreamableServer {
   // --------------------------------------------------------------------------
 
   private _isAuthorized(req: http.IncomingMessage): boolean {
+    if (this._identities) return this._identities.authenticate(req) !== null;
     if (!this._opts.secret) return false;
     // Constant-time comparison of SHA-256 digests (GHSA-mv6j-6w7m-f6w2).
     return matchesSecret(bearerToken(req), secretDigest(this._opts.secret));
@@ -296,10 +310,10 @@ export class McpStreamableServer {
 
     if (req.method === 'POST' && (path === '/mcp' || path === '/')) {
       if (!this._isAuthorized(req)) { this._unauthorized(res); return; }
-      this._handlePost(req, res);
+      this._handlePost(req, res, this._identities?.authenticate(req) ?? null);
     } else if (req.method === 'GET' && (path === '/mcp' || path === '/')) {
       if (!this._isAuthorized(req)) { this._unauthorized(res); return; }
-      this._handleSseUpgrade(req, res);
+      this._handleSseUpgrade(req, res, this._identities?.authenticate(req) ?? null);
     } else if (req.method === 'GET' && path === '/health') {
       this._handleHealth(res);
     } else if (req.method === 'GET' && path === '/tools') {
@@ -314,7 +328,7 @@ export class McpStreamableServer {
   // POST /mcp — main JSON-RPC handler (Streamable HTTP)
   // --------------------------------------------------------------------------
 
-  private _handlePost(req: http.IncomingMessage, res: http.ServerResponse): void {
+  private _handlePost(req: http.IncomingMessage, res: http.ServerResponse, identity: McpAgentIdentity | null): void {
     const acceptsSse =
       (req.headers['accept'] ?? '').includes('text/event-stream');
 
@@ -332,11 +346,11 @@ export class McpStreamableServer {
             'Connection': 'keep-alive',
             'X-Accel-Buffering': 'no',
           });
-          const response = await this._dispatch(rpc);
+          const response = await handleWithIdentity(rpc, identity, (r) => this._dispatch(r));
           res.write(`event: message\ndata: ${JSON.stringify(response)}\n\n`);
           res.end();
         } else {
-          const response = await this._dispatch(rpc);
+          const response = await handleWithIdentity(rpc, identity, (r) => this._dispatch(r));
           res.writeHead(200, { 'Content-Type': 'application/json' });
           res.end(JSON.stringify(response));
         }
@@ -369,7 +383,7 @@ export class McpStreamableServer {
   // GET /mcp — server-initiated SSE upgrade
   // --------------------------------------------------------------------------
 
-  private _handleSseUpgrade(req: http.IncomingMessage, res: http.ServerResponse): void {
+  private _handleSseUpgrade(req: http.IncomingMessage, res: http.ServerResponse, identity: McpAgentIdentity | null): void {
     res.writeHead(200, {
       'Content-Type': 'text/event-stream',
       'Cache-Control': 'no-cache',
@@ -378,7 +392,7 @@ export class McpStreamableServer {
     });
 
     res.write(`event: endpoint\ndata: /mcp\n\n`);
-    this._sseClients.add(res);
+    this._sseClients.set(res, identity);
 
     let heartbeat: ReturnType<typeof setInterval> | null = null;
     if (this._opts.heartbeatMs > 0) {

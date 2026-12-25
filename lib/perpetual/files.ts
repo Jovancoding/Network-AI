@@ -164,7 +164,7 @@ export function readJsonFile(file: string): unknown {
 
 /**
  * Load egress routes from a JSON array:
- * `[{ name, upstream, methods?, pathPrefixes?, credential?: { header, env, prefix? } }]`.
+ * `[{ name, upstream, methods?, pathPrefixes?, forwardHeaders?, credential?: { header, env, prefix? } }]`.
  * Each `credential.env` must name a set environment variable.
  */
 export function loadRoutes(file: string, env: NodeJS.ProcessEnv = process.env): EgressRoute[] {
@@ -179,6 +179,7 @@ export function loadRoutes(file: string, env: NodeJS.ProcessEnv = process.env): 
       upstream: r['upstream'],
       methods: stringList(r['methods'], `route ${i}.methods`),
       pathPrefixes: stringList(r['pathPrefixes'], `route ${i}.pathPrefixes`),
+      forwardHeaders: stringList(r['forwardHeaders'], `route ${i}.forwardHeaders`),
     };
     const fin = r['financial'];
     if (fin !== undefined) {

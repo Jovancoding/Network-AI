@@ -45,6 +45,8 @@ import type { ProofGate } from './asi/proof-gate';
 import type { FormalProof } from './asi/types';
 import { isAsiEnforcing } from './asi/config';
 import { PACKAGE_VERSION } from './package-version';
+import { handleWithIdentity, McpIdentityRegistry } from './mcp-identity';
+import type { McpAgentCredential, McpAgentIdentity } from './mcp-identity';
 import { bearerToken, createHardenedServer, matchesSecret, parseJsonObject, parseRequestTarget, readRequestBody, RequestBodyTooLargeError, secretDigest } from './server-guards';
 
 // Lazy-loaded network modules — deferred so that importing this file does not
@@ -279,6 +281,11 @@ export interface McpSseServerOptions {
    * Load from the `NETWORK_AI_MCP_SECRET` environment variable in production.
    */
   secret?: string;
+  /**
+   * One secret per agent, in place of `secret`. Each connection then acts under
+   * its own fixed name: a tool call with another `agent_id` is refused.
+   */
+  agents?: readonly McpAgentCredential[];
 }
 
 /**
@@ -294,14 +301,20 @@ export interface McpSseServerOptions {
  */
 export class McpSseServer {
   private readonly _bridge: { handleRPC(req: McpJsonRpcRequest): Promise<McpJsonRpcResponse>; name?: string; allDefinitions?: () => MCPToolDefinition[] };
-  private readonly _opts: Required<McpSseServerOptions>;
+  private readonly _opts: Required<Omit<McpSseServerOptions, 'agents'>>;
+  private readonly _identities: McpIdentityRegistry | null;
   private _server!: http.Server;
-  private readonly _sseClients: Set<http.ServerResponse> = new Set();
+  /** Open streams, each with the agent it belongs to (`null` without identities) */
+  private readonly _sseClients: Map<http.ServerResponse, McpAgentIdentity | null> = new Map();
 
   constructor(
     bridge: { handleRPC(req: McpJsonRpcRequest): Promise<McpJsonRpcResponse>; name?: string; allDefinitions?: () => MCPToolDefinition[] },
     options: McpSseServerOptions = {}
   ) {
+    if (options.agents !== undefined && options.secret) {
+      throw new TypeError('McpSseServer: use either agents or secret; with a shared secret a client could still choose any name');
+    }
+    this._identities = options.agents !== undefined ? new McpIdentityRegistry(options.agents) : null;
     this._bridge = bridge;
     this._opts = {
       port: options.port ?? 3001,
@@ -317,7 +330,7 @@ export class McpSseServer {
     // An empty secret would allow every unauthenticated request through
     // (CWE-306/CWE-862). Callers must supply a non-empty secret for SSE
     // mode; for local stdio use McpStdioTransport instead.
-    if (!this._opts.secret) {
+    if (!this._opts.secret && !this._identities) {
       return Promise.reject(new Error(
         'McpSseServer requires a non-empty secret. ' +
         'Set McpSseServerOptions.secret or the NETWORK_AI_MCP_SECRET env var. ' +
@@ -340,7 +353,7 @@ export class McpSseServer {
 
   /** Stop the server and close all SSE streams. */
   close(): Promise<void> {
-    for (const client of this._sseClients) {
+    for (const client of this._sseClients.keys()) {
       try { client.end(); } catch { /* ignore */ }
     }
     this._sseClients.clear();
@@ -365,8 +378,13 @@ export class McpSseServer {
    * Useful for pushing agent status updates, budget alerts, etc.
    */
   broadcast(eventName: string, data: unknown): void {
+    this._send(eventName, data, () => true);
+  }
+
+  private _send(eventName: string, data: unknown, to: (identity: McpAgentIdentity | null) => boolean): void {
     const msg = `event: ${eventName}\ndata: ${JSON.stringify(data)}\n\n`;
-    for (const client of this._sseClients) {
+    for (const [client, identity] of this._sseClients) {
+      if (!to(identity)) continue;
       try { client.write(msg); } catch { /* client disconnected */ }
     }
   }
@@ -381,6 +399,7 @@ export class McpSseServer {
    * (CWE-306 / CWE-862 — incomplete fix guard: empty secret must never grant access.)
    */
   private _isAuthorized(req: http.IncomingMessage): boolean {
+    if (this._identities) return this._identities.authenticate(req) !== null;
     if (!this._opts.secret) return false; // fail closed — no secret → deny all
     // Constant-time comparison of SHA-256 digests (GHSA-mv6j-6w7m-f6w2).
     return matchesSecret(bearerToken(req), secretDigest(this._opts.secret));
@@ -425,10 +444,10 @@ export class McpSseServer {
 
     if (req.method === 'GET' && (path === '/sse' || path === '/')) {
       if (!this._isAuthorized(req)) { this._unauthorized(res); return; }
-      this._handleSse(req, res);
+      this._handleSse(req, res, this._identities?.authenticate(req) ?? null);
     } else if (req.method === 'POST' && (path === '/mcp' || path === '/')) {
       if (!this._isAuthorized(req)) { this._unauthorized(res); return; }
-      this._handlePost(req, res);
+      this._handlePost(req, res, this._identities?.authenticate(req) ?? null);
     } else if (req.method === 'GET' && path === '/health') {
       this._handleHealth(res);
     } else if (req.method === 'GET' && path === '/tools') {
@@ -439,7 +458,7 @@ export class McpSseServer {
     }
   }
 
-  private _handleSse(req: http.IncomingMessage, res: http.ServerResponse): void {
+  private _handleSse(req: http.IncomingMessage, res: http.ServerResponse, identity: McpAgentIdentity | null): void {
     res.writeHead(200, {
       'Content-Type': 'text/event-stream',
       'Cache-Control': 'no-cache',
@@ -450,7 +469,7 @@ export class McpSseServer {
     // MCP SSE protocol: send endpoint URL so client knows where to POST
     res.write(`event: endpoint\ndata: /mcp\n\n`);
 
-    this._sseClients.add(res);
+    this._sseClients.set(res, identity);
 
     // Heartbeat keeps the connection alive through proxies/load balancers
     let heartbeat: ReturnType<typeof setInterval> | null = null;
@@ -466,18 +485,20 @@ export class McpSseServer {
     });
   }
 
-  private _handlePost(req: http.IncomingMessage, res: http.ServerResponse): void {
+  private _handlePost(req: http.IncomingMessage, res: http.ServerResponse, identity: McpAgentIdentity | null): void {
     // Shared size-capped reader and JSON-object parser (lib/server-guards.ts).
     void readRequestBody(req, 4 * 1024 * 1024).then(async (raw) => {
       try {
         const rpc = parseJsonObject(raw.toString('utf8')) as unknown as McpJsonRpcRequest;
-        const response = await this._bridge.handleRPC(rpc);
+        const response = await handleWithIdentity(rpc, identity, (r) => this._bridge.handleRPC(r));
         res.writeHead(200, { 'Content-Type': 'application/json' });
         res.end(JSON.stringify(response));
 
-        // Optionally broadcast the call as an event to SSE clients
+        // Tell the SSE clients about the call. With identities, only the caller's own
+        // streams: the arguments are not meant for other agents.
         if (this._sseClients.size > 0 && rpc.method === 'tools/call') {
-          this.broadcast('tool_called', { method: rpc.method, params: rpc.params, ts: Date.now() });
+          this._send('tool_called', { method: rpc.method, params: rpc.params, ts: Date.now() },
+            (to) => to?.agentId === identity?.agentId);
         }
       } catch (err) {
         const errMsg = err instanceof Error ? err.message : String(err);

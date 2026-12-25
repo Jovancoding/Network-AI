@@ -49,6 +49,7 @@ the operator binds to a non-loopback address.
 - `_isAuthorized()` fails closed: empty secret → deny (v5.7.2).
 - Default bind address is `127.0.0.1`; explicit warning if binding to a non-loopback address.
 - All tool invocations are logged to `data/audit_log.jsonl`.
+- With one shared secret, an admitted client can use any `agent_id`. `agents` / `--agents-file` gives each agent its own secret, fixed name, and list of tools (`lib/mcp-identity.ts`).
 
 ### 3.2 Malicious / Compromised Agent
 

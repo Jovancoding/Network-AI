@@ -331,6 +331,7 @@ export class ControlMcpTools implements McpToolProvider {
       payload: extraPayload,
       spawnedAt: new Date().toISOString(),
       spawnedBy: 'mcp-control',
+      ...(typeof args['requested_by'] === 'string' ? { requestedBy: args['requested_by'] } : {}),
       status: 'pending',
     };
 
@@ -363,7 +364,10 @@ export class ControlMcpTools implements McpToolProvider {
 
     const stopKey = `agent:stop:${agentId}`;
     if (this._blackboard) {
-      this._blackboard.write(stopKey, JSON.stringify({ agentId, reason, stoppedAt: new Date().toISOString() }), 'mcp-control', 300, this._systemToken);
+      this._blackboard.write(stopKey, JSON.stringify({
+        agentId, reason, stoppedAt: new Date().toISOString(),
+        ...(typeof args['requested_by'] === 'string' ? { requestedBy: args['requested_by'] } : {}),
+      }), 'mcp-control', 300, this._systemToken);
     }
 
     return {

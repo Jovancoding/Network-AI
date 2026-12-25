@@ -12,6 +12,9 @@
  * Options:
  *   --port <n>           TCP port to listen on (default: 3001)
  *   --host <h>           Hostname to bind to   (default: 127.0.0.1)
+ *   --agent <name>       Stdio mode: fixed agent name of this connection
+ *   --agent-tools <a,b>  Stdio mode: tools that --agent may use (default: all)
+ *   --agents-file <path> SSE mode: one secret and fixed name per agent, in place of --secret
  *   --board <name>       Named blackboard to expose (default: main)
  *   --ceiling <n>        Initial FederatedBudget token ceiling (default: 1_000_000)
  *   --no-budget          Disable budget tools
@@ -50,6 +53,8 @@ import { ExtendedMcpTools } from '../lib/mcp-tools-extended';
 import { ControlMcpTools } from '../lib/mcp-tools-control';
 import { ContextMcpTools } from '../lib/mcp-tools-context';
 import { PACKAGE_VERSION } from '../lib/package-version';
+import { handleWithIdentity, loadMcpAgents, mcpAgentIdentity } from '../lib/mcp-identity';
+import type { McpAgentCredential, McpAgentIdentity } from '../lib/mcp-identity';
 
 // ============================================================================
 // ARGUMENT PARSING
@@ -69,6 +74,9 @@ interface ServerArgs {
   heartbeat: number;
   stdio: boolean;
   secret: string;
+  agent?: string;
+  agentTools?: string;
+  agentsFile?: string;
   help: boolean;
 }
 
@@ -102,6 +110,9 @@ function parseArgs(argv: string[]): ServerArgs {
       case '--audit-log':  args.auditLog = next ?? './data/audit_log.jsonl'; i++; break;
       case '--heartbeat':  args.heartbeat = parseInt(next ?? '15000', 10); i++; break;
       case '--secret':     args.secret = next ?? ''; i++; break;
+      case '--agent':       args.agent = next ?? ''; i++; break;
+      case '--agent-tools': args.agentTools = next ?? ''; i++; break;
+      case '--agents-file': args.agentsFile = next ?? ''; i++; break;
       case '--no-budget':    args.noBudget = true; break;
       case '--no-token':     args.noToken = true; break;
       case '--no-extended':  args.noExtended = true; break;
@@ -125,6 +136,10 @@ Options:
   --port <n>           TCP port (default: 3001)
   --host <h>           Bind host (default: 127.0.0.1)
   --secret <token>     Bearer token required on all HTTP requests (env: NETWORK_AI_MCP_SECRET)
+  --agent <name>       Stdio mode: fixed agent name; calls under another name are refused
+  --agent-tools <a,b>  Stdio mode: tools that --agent may use (default: all)
+  --agents-file <path> SSE mode: one secret and fixed name per agent, in place of --secret
+                       JSON: [{ "agentId": "...", "secretSha256": "...", "tools": ["..."] }]
   --board <name>       Named blackboard to expose (default: main)
   --ceiling <n>        Budget token ceiling (default: 1000000)
   --audit-log <path>   Audit log path (default: ./data/audit_log.jsonl)
@@ -157,7 +172,7 @@ SSE/HTTP mode (for network clients):
  * to stdout.  This is the transport that Glama, Claude Desktop, Cursor, and
  * other MCP-compatible inspectors/clients use by default.
  */
-async function runStdio(combined: McpCombinedBridge): Promise<void> {
+async function runStdio(combined: McpCombinedBridge, identity: McpAgentIdentity | null): Promise<void> {
   const { createInterface } = await import('readline');
   const { StdioElicitationChannel } = await import('../lib/mcp-elicitation');
 
@@ -191,7 +206,7 @@ async function runStdio(combined: McpCombinedBridge): Promise<void> {
     // Response to a server-initiated request (elicitation)? Consume it.
     if (elicitation.handleMessage(request)) return;
 
-    const response = await combined.handleRPC(request);
+    const response = await handleWithIdentity(request, identity, (r) => combined.handleRPC(r));
     process.stdout.write(JSON.stringify(response) + '\n');
   });
 
@@ -211,6 +226,24 @@ async function main(): Promise<void> {
   if (args.help) {
     printHelp();
     process.exit(0);
+  }
+
+  let identity: McpAgentIdentity | null = null;
+  let agents: McpAgentCredential[] | undefined;
+  try {
+    if (args.stdio && args.agentsFile !== undefined) throw new Error('--agents-file is for SSE mode; with --stdio use --agent <name>');
+    if (!args.stdio && args.agent !== undefined) throw new Error('--agent is for --stdio; in SSE mode use --agents-file <path>');
+    if (args.agentTools !== undefined && args.agent === undefined) throw new Error('--agent-tools needs --agent <name>');
+    if (args.agent !== undefined) {
+      identity = mcpAgentIdentity(args.agent, args.agentTools?.split(',').map((t) => t.trim()));
+    }
+    if (args.agentsFile !== undefined) {
+      if (args.secret) throw new Error('use either --agents-file or a shared secret (--secret, NETWORK_AI_MCP_SECRET), not both');
+      agents = loadMcpAgents(args.agentsFile);
+    }
+  } catch (err) {
+    process.stderr.write(`[network-ai-server] ERROR: ${err instanceof Error ? err.message : String(err)}\n`);
+    process.exit(1);
   }
 
   // In stdio mode, redirect console.log to stderr immediately so stdout
@@ -319,12 +352,13 @@ async function main(): Promise<void> {
   // --------------------------------------------------------------------------
   if (args.stdio) {
     console.log(`[network-ai-server] Stdio mode active — ${totalTools} tools ready`);
-    await runStdio(combined);
+    if (identity) console.log(`[network-ai-server] This connection is agent "${identity.agentId}"`);
+    await runStdio(combined, identity);
     return;
   }
 
   // SSE/HTTP mode
-  if (!args.secret) {
+  if (!args.secret && !agents) {
     process.stderr.write(
       '[network-ai-server] ERROR: --secret <token> or NETWORK_AI_MCP_SECRET must be set for SSE mode.\n' +
       '  Without a secret every request is accepted, including cross-origin browser requests\n' +
@@ -339,7 +373,7 @@ async function main(): Promise<void> {
     port: args.port,
     host: args.host,
     heartbeatMs: args.heartbeat,
-    secret: args.secret,
+    ...(agents ? { agents } : { secret: args.secret }),
   });
 
   await server.listen();
@@ -351,6 +385,9 @@ async function main(): Promise<void> {
   console.log(`[network-ai-server]   Health     : ${localUrl}/health`);
   console.log(`[network-ai-server]   All tools  : ${localUrl}/tools\n`);
   console.log(`[network-ai-server] Connect any MCP client to: ${localUrl}`);
+  console.log(agents
+    ? `[network-ai-server] ${agents.length} agent(s), each with a fixed name`
+    : '[network-ai-server] NOTE: every client with the shared secret can use any agent name. Use --agents-file to give each agent its own.');
   console.log(`[network-ai-server] Press Ctrl+C to stop.\n`);
 
   // --------------------------------------------------------------------------

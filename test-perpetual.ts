@@ -46,7 +46,7 @@ import {
   pcrExtend,
   signKeyRotation,
 } from './lib/perpetual';
-import type { Heartbeat, LeaseAuthorityOptions, LeaseDecision, LeaseTransport, RenewalPolicy, SignedBudgetPolicy, SignedGuardedApproval, SignedLease, SignedPolicy } from './lib/perpetual';
+import type { EgressEvent, EgressRoute, Heartbeat, LeaseAuthorityOptions, LeaseDecision, LeaseTransport, RenewalPolicy, SignedBudgetPolicy, SignedGuardedApproval, SignedLease, SignedPolicy } from './lib/perpetual';
 import { AgentRuntime } from './lib/agent-runtime';
 import { GovernedModelGateway } from './lib/model-gateway';
 import { LockedBlackboard } from './lib/locked-blackboard';
@@ -491,6 +491,51 @@ async function testProxy(): Promise<void> {
   }
 }
 
+async function testProxyHeaders(): Promise<void> {
+  section('Egress proxy: request headers of the agent');
+  const apiKey = randomBytes(24).toString('hex');
+  let seen: http.IncomingHttpHeaders = {};
+  const upstream = http.createServer((req, res) => { seen = req.headers; res.end('ok'); });
+  const upstreamBase = await listen(upstream);
+  const { clock, authority } = setup();
+  const make = (route: Partial<EgressRoute>, events: EgressEvent[] = []) => new EgressProxy({
+    authorityPublicKey: authority.publicKey, isLeaseActive: async () => true, now: () => clock.wall, onEvent: (e) => { events.push(e); },
+    routes: [{ name: 'llm', upstream: upstreamBase, credential: { header: 'X-Api-Key', value: () => apiKey }, ...route }],
+  });
+  const lease = encodeLeaseHeader(authority.issue('run-hd').lease!);
+  const send = async (proxy: EgressProxy, headers: Record<string, string>): Promise<void> => {
+    const server = http.createServer(proxy.httpHandler());
+    const base = new URL(await listen(server));
+    try {
+      await new Promise<void>((resolve, reject) => {
+        http.request({ host: base.hostname, port: base.port, path: '/llm/x', headers: { 'X-Network-AI-Lease': lease, ...headers } }, (r) => { r.resume(); r.on('end', resolve); }).on('error', reject).end();
+      });
+    } finally { await new Promise<void>((r) => server.close(() => r())); }
+  };
+  const agentHeaders = {
+    Accept: 'text/plain', 'Content-Type': 'application/json', 'X-Api-Key': 'from-agent', 'X-Trace': 't', 'X-Team': 'admins', 'X-Forwarded-User': 'root',
+    'X-HTTP-Method-Override': 'DELETE', 'X-Original-URL': '/admin', 'X-Hop': 'h', Connection: 'close, x-hop',
+  };
+  try {
+    const open: EgressEvent[] = [];
+    await send(make({}, open), agentHeaders);
+    assert(seen['x-api-key'] === apiKey, 'the agent cannot add to the injected credential, in any spelling', String(seen['x-api-key']));
+    assert(['x-forwarded-user', 'x-http-method-override', 'x-original-url', 'x-hop'].every((h) => seen[h] === undefined), 'claims about the sender, and another method or path, are not passed on', JSON.stringify(seen));
+    assert(seen['x-trace'] === 't' && seen['x-team'] === 'admins' && ['x-trace', 'x-team', 'x-forwarded-user'].every((h) => open[0]?.unlistedHeaders?.includes(h)) && !JSON.stringify(open).includes('admins'), 'without a list, other headers pass and the audit names them, without their values', JSON.stringify(open));
+
+    const closed: EgressEvent[] = [];
+    await send(make({ forwardHeaders: ['X-Trace'] }, closed), agentHeaders);
+    assert(seen['x-trace'] === 't' && seen['accept'] === 'text/plain' && seen['content-type'] === 'application/json' && seen['x-api-key'] === apiKey && seen['x-team'] === undefined, 'with a list, only listed headers pass', JSON.stringify(seen));
+    assert(closed[0]?.unlistedHeaders?.includes('x-team') === true && !closed[0].unlistedHeaders.includes('x-trace'), 'dropped headers are named in the audit');
+    await send(make({ forwardHeaders: [] }), agentHeaders);
+    assert(seen['x-trace'] === undefined && seen['accept'] === 'text/plain', 'an empty list passes only Accept and Content-Type');
+    await send(make({ forwardHeaders: ['x-original-url'] }), agentHeaders);
+    assert(seen['x-original-url'] === '/admin', 'an operator can still list such a header');
+    for (const h of ['Authorization', 'cookie', 'X-Network-AI-Lease', 'x-api-key', 'bad name', '']) throwsSync(() => make({ forwardHeaders: [h] }), `a list with "${h}" is refused`);
+    throwsSync(() => make({ forwardHeaders: 'x-trace' as never }), 'a list that is not an array is refused');
+  } finally { await new Promise<void>((r) => upstream.close(() => r())); }
+}
+
 // ---------------------------------------------------------------------------
 // Key / policy / route files and the CLI
 // ---------------------------------------------------------------------------
@@ -518,6 +563,10 @@ function testFiles(): void {
     fs.writeFileSync(routesFile, JSON.stringify([{ name: 'llm', upstream: 'https://api.example.com', credential: { header: 'Authorization', prefix: 'Bearer ', env: 'NAI_TEST_UPSTREAM_KEY' } }]));
     const routes = loadRoutes(routesFile, env);
     assert(routes.length === 1 && routes[0].credential!.value() === 'k-123', 'route credential resolved from the environment');
+    fs.writeFileSync(routesFile, JSON.stringify([{ name: 'llm', upstream: 'https://api.example.com', forwardHeaders: ['x-trace'] }]));
+    assert(loadRoutes(routesFile, env)[0].forwardHeaders?.join() === 'x-trace', 'the header list of a route is read');
+    fs.writeFileSync(routesFile, JSON.stringify([{ name: 'llm', upstream: 'https://api.example.com', forwardHeaders: 'x-trace' }]));
+    throwsSync(() => loadRoutes(routesFile, env), 'a header list that is not an array is refused');
     fs.writeFileSync(routesFile, JSON.stringify([{ name: 'llm', upstream: 'https://api.example.com', credential: { header: 'Authorization', value: 'sk-inline' } }]));
     throwsSync(() => loadRoutes(routesFile, env), 'inline credential values in route files rejected');
     fs.writeFileSync(routesFile, JSON.stringify([{ name: 'llm', upstream: 'https://api.example.com', credential: { header: 'Authorization', env: 'NAI_TEST_UNSET_KEY' } }]));
@@ -804,6 +853,7 @@ async function main(): Promise<void> {
   await testGuard();
   await testHttp();
   await testProxy();
+  await testProxyHeaders();
   testFiles();
   await testCli();
 
