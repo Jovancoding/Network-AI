@@ -11,7 +11,7 @@
 
 import type { IncomingMessage } from 'node:http';
 import { timingSafeEqual } from 'node:crypto';
-import { readFileSync, statSync } from 'node:fs';
+import { closeSync, fstatSync, openSync, readFileSync } from 'node:fs';
 import type { McpJsonRpcRequest, McpJsonRpcResponse } from './mcp-bridge';
 import { McpErrorCode } from './mcp-bridge';
 import { bearerToken, secretDigest } from './server-guards';
@@ -177,8 +177,15 @@ export async function handleWithIdentity(
  * unknown field, because a misspelled `tools` would allow every tool.
  */
 export function loadMcpAgents(file: string): McpAgentCredential[] {
-  if (statSync(file).size > MAX_FILE_BYTES) throw new TypeError('MCP agents file is larger than 1 MiB');
-  const raw = JSON.parse(readFileSync(file, 'utf8').replace(/^\uFEFF/, '')) as unknown;
+  const fd = openSync(file, 'r');
+  let text: string;
+  try {
+    if (fstatSync(fd).size > MAX_FILE_BYTES) throw new TypeError('MCP agents file is larger than 1 MiB');
+    text = readFileSync(fd, 'utf8');
+  } finally {
+    closeSync(fd);
+  }
+  const raw = JSON.parse(text.replace(/^\uFEFF/, '')) as unknown;
   if (!Array.isArray(raw)) throw new TypeError('MCP agents file must be a JSON array');
   return raw.map((entry: unknown, i): McpAgentCredential => {
     if (!entry || typeof entry !== 'object' || Array.isArray(entry)) throw new TypeError(`MCP agents file: entry ${i} must be an object`);

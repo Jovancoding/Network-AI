@@ -10,6 +10,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Added
 - **One fixed name per MCP connection** (opt-in). With `agents` on `McpSseServer` and `McpStreamableServer`, or `--agents-file` on `network-ai-server`, every agent has its own secret, and calls under another `agent_id` are refused. In stdio mode use `--agent <name>`. Each agent can be limited to a list of tools.
 - **`forwardHeaders` on egress routes** (opt-in) lists the request headers of an agent that may be passed on. Without a list the proxy audit names the headers that passed, in `unlistedHeaders`.
+- **AI detector** (`network-ai detect`, `lib/ai-detector/`, [docs/ai-detector.md](docs/ai-detector.md)): a report, when you ask for one, of the AI tools on a Windows or Linux computer, programs connected to AI services, and programs that were added to startup. It only looks: it changes no program and no setting. An empty report means that nothing known was found, not that there is no AI. API: `detectAi()`, `formatDetectorReport()`.
 
 ### Changed
 - `EgressProxy` treats some request headers of the agent differently, unless the route lists them in `forwardHeaders`:

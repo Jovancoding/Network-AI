@@ -53,6 +53,7 @@ Network-AI is a TypeScript/Node.js multi-agent orchestrator — shared state, gu
 - `lib/perpetual/` — Perpetual Runtime (opt-in): LeaseAuthority + LeaseGuard (operator-signed leases, dead-man switch), EgressProxy, GuardedPaths, ContainerSandboxRunner, Sentry swarm (quorum), ImprovementPipeline, StateSnapshotter/SelfHealer, BudgetBalancer; CLI `network-ai perpetual`. Invariants: external stop works without agent cooperation; agents never modify their limits; spend stays inside signed ceilings
 - `lib/defence/` — Active defence (opt-in): BlastRadiusGovernor at every choke point, CapabilityStore, QuarantineManager, ToolPinStore + McpServerAllowList, DetectionEngine, SiemSink, incident evidence, OffHostReplicator; attack suite `test-adversarial.ts`
 - `lib/governance/` — Governance for large groups (opt-in): EscalationLedger + EscalationServer/EscalationClient (append-only reports, signed mutes), signDirective/DirectiveVerifier, SpreadDetector, GroupGovernor, SponsorGovernor, PopulationGuard; CLI `network-ai escalations`; docs/governance.md
+- `lib/ai-detector/` — AI detector, level 1 (read-only, on request): collectSnapshot (Windows PowerShell or /proc), analyzeSnapshot, detectAi, formatDetectorReport; CLI `network-ai detect`; never reports command lines, always states what it cannot see; docs/ai-detector.md
 - `adapters/` — 33 framework adapters (LangChain, AutoGen, CrewAI, MCP, Codex, Gemini, OpenAI Responses, Claude Agent SDK, MiniMax, NemoClaw, APS, Hermes, Orchestrator, etc.)
 
 ## Build & Test

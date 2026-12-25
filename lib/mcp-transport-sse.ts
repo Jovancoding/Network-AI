@@ -468,10 +468,7 @@ export class McpSseServer {
     } else if (req.method === 'GET' && path === '/health') {
       this._handleHealth(res);
     } else if (req.method === 'GET' && path === '/tools') {
-      // The list is public with a shared secret. With identities it depends on the agent.
-      const who = this._identities ? this._authenticate(req) : { identity: null };
-      if (!who) { this._unauthorized(res); return; }
-      this._handleTools(res, who.identity);
+      this._handleTools(req, res);
     } else {
       res.writeHead(404, { 'Content-Type': 'application/json' });
       res.end(JSON.stringify({ error: 'Not found', endpoints: ['/', '/sse', '/mcp', '/health', '/tools'] }));
@@ -554,7 +551,10 @@ export class McpSseServer {
     }));
   }
 
-  private _handleTools(res: http.ServerResponse, identity: McpAgentIdentity | null): void {
+  private _handleTools(req: http.IncomingMessage, res: http.ServerResponse): void {
+    // The list is public with a shared secret. With identities it depends on the agent.
+    const identity = this._identities?.authenticate(req);
+    if (this._identities && !identity) { this._unauthorized(res); return; }
     const defs = (this._bridge.allDefinitions?.() ?? []).filter((d) => !identity?.tools || identity.tools.includes(d.name));
     res.writeHead(200, { 'Content-Type': 'application/json' });
     res.end(JSON.stringify({ tools: defs, count: defs.length }));
