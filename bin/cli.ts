@@ -1562,6 +1562,11 @@ perpetualCmd.command('proxy')
       server.on('listening', () => {
         const addr = server.address();
         const port = typeof addr === 'object' && addr ? addr.port : opts.port;
+        if (opts.allowClaimHeaders) {
+          const notice = 'claim headers from agents are passed on (--allow-claim-headers)';
+          appendJsonl(auditFile, { source: 'egress-proxy', at: Date.now(), outcome: 'control', reason: notice });
+          process.stdout.write(`egress proxy: ${notice}\n`);
+        }
         process.stdout.write(`egress proxy listening on http://${opts.host}:${port} (authorities ${opts.authorityUrl.join(', ')}, k=${opts.authorityThreshold}, audit ${auditFile})\n`);
       });
       process.on('SIGINT', () => { server.close(); process.exit(0); });

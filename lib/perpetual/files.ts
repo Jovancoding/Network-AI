@@ -175,7 +175,7 @@ export function loadRoutes(file: string, env: NodeJS.ProcessEnv = process.env): 
     const r = entry as Record<string, unknown>;
     // A misspelled list would silently let every header through.
     const misspelled = Object.keys(r).find((k) => k !== 'forwardHeaders' && /header|^forward/i.test(k));
-    if (misspelled !== undefined) throw new TypeError(`route ${i} has an unknown field "${misspelled.slice(0, 64)}"; did you mean forwardHeaders?`);
+    if (misspelled !== undefined) throw new TypeError(`route ${i} has an unknown field "${misspelled.slice(0, 64)}"; did you mean forwardHeaders?${/claim/i.test(misspelled) ? ' (--allow-claim-headers is an option of the proxy command)' : ''}`);
     if (typeof r['name'] !== 'string' || typeof r['upstream'] !== 'string') throw new TypeError(`route ${i} needs string name and upstream`);
     const route: EgressRoute = {
       name: r['name'],

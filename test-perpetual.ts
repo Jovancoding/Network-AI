@@ -504,13 +504,13 @@ async function testProxyHeaders(): Promise<void> {
     routes: [{ name: 'llm', upstream: upstreamBase, credential: { header: 'X-Api-Key', value: () => apiKey }, ...route }],
   });
   const lease = encodeLeaseHeader(authority.issue('run-hd').lease!);
-  const send = async (proxy: EgressProxy, headers: Record<string, string>): Promise<number> => {
+  const send = async (proxy: EgressProxy, headers: Record<string, string>, method = 'GET'): Promise<number> => {
     let status = 0;
     const server = http.createServer(proxy.httpHandler());
     const base = new URL(await listen(server));
     try {
       await new Promise<void>((resolve, reject) => {
-        http.request({ host: base.hostname, port: base.port, path: '/llm/x', headers: { 'X-Network-AI-Lease': lease, ...headers } }, (r) => { status = r.statusCode ?? 0; r.resume(); r.on('end', resolve); }).on('error', reject).end();
+        http.request({ host: base.hostname, port: base.port, method, path: '/llm/x', headers: { 'X-Network-AI-Lease': lease, ...headers } }, (r) => { status = r.statusCode ?? 0; r.resume(); r.on('end', resolve); }).on('error', reject).end();
       });
     } finally { await new Promise<void>((r) => server.close(() => r())); }
     return status;
@@ -547,8 +547,9 @@ async function testProxyHeaders(): Promise<void> {
 
     const off: EgressEvent[] = [];
     seen = {};
-    const status = await send(make({}, off, true), { ...agentHeaders, 'X-HTTP-Method-Override': 'DELETE' });
+    const status = await send(make({}, off, true), { ...agentHeaders, 'X-HTTP-Method-Override': 'DELETE', Cookie: 'c=1', Authorization: 'Bearer x' });
     assert(status === 200 && seen['x-forwarded-user'] === 'root' && seen['x-original-url'] === '/admin' && seen['x-http-method-override'] === 'DELETE', 'the owner can turn the protection off', JSON.stringify(seen));
+    assert(['x-hop', 'cookie', 'authorization'].every((h) => seen[h] === undefined) && await send(make({}, [], true), {}, 'DELETE') === 405, 'cookies, Authorization, and other methods stay out');
     assert(seen['x-api-key'] === apiKey && seen['x_api_key'] === undefined && seen['x-network-ai-lease'] === undefined && off[0]?.unlistedHeaders?.includes('x-forwarded-user') === true, 'the credential and the lease stay protected, and the audit still names the headers', JSON.stringify(off));
     seen = {};
     assert(await send(make({ forwardHeaders: [] }, [], true), { 'X-HTTP-Method-Override': 'DELETE' }) === 400 && await send(make({ forwardHeaders: [] }, [], true), agentHeaders) === 200 && seen['x-forwarded-user'] === undefined, 'a route with a list keeps its list');
@@ -587,6 +588,7 @@ async function testProxyHeaders(): Promise<void> {
       const turnedOff = await viaCli('--allow-claim-headers');
       assert(on === '200 undefined 400', 'perpetual proxy: the protection is on by default', on);
       assert(turnedOff === '200 root 200', 'perpetual proxy --allow-claim-headers turns it off', turnedOff);
+      assert(fs.readFileSync(path.join(dir, 'egress_audit.jsonl'), 'utf8').split('claim headers from agents are passed on').length === 2, 'and the audit says so');
     } finally {
       await new Promise<void>((r) => status2.close(() => r()));
       fs.rmSync(dir, { recursive: true, force: true });

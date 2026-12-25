@@ -71,7 +71,10 @@ export interface EgressEvent {
   runId?: string;
   status?: number;
   reason?: string;
-  /** Names of agent headers that `forwardHeaders` does not list: passed on if the route has no list, otherwise dropped */
+  /**
+   * Names of agent headers that `forwardHeaders` does not list. Without a list they were passed on, except
+   * claims such as `X-Forwarded-User`, which are dropped unless `allowClaimHeaders` is on.
+   */
   unlistedHeaders?: readonly string[];
 }
 
@@ -89,7 +92,8 @@ export interface EgressProxyOptions {
    * Turn off the protection against made-up claims (default false). Headers such
    * as `X-Forwarded-User` and `X-HTTP-Method-Override` from the agent then pass on
    * routes without {@link EgressRoute.forwardHeaders}, as they did up to 8.5. A
-   * service may believe that they come from you.
+   * service may believe that they come from you, or let such a header get around
+   * `methods` and `pathPrefixes`.
    */
   allowClaimHeaders?: boolean;
   /** How long a positive status check is cached (default 2 s) */
