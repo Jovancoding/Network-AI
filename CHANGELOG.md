@@ -7,6 +7,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+- **AI detector** (`network-ai detect`, `lib/ai-detector/`, [docs/ai-detector.md](docs/ai-detector.md)): a report, when you ask for one, of the AI tools on a Windows or Linux computer, programs connected to AI services, and programs that were added to startup. It only looks: it changes no program and no setting. An empty report means that nothing known was found, not that there is no AI. API: `detectAi()`, `formatDetectorReport()`.
+
 ## [8.5.0] - 2026-12-25
 
 ### Added

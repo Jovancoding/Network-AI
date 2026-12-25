@@ -1795,6 +1795,7 @@ export type { MiniMaxAgentConfig, MiniMaxChatClient } from './adapters/minimax-a
 
 // Legacy Software Shield (opt-in): typed extraction, fixed command and SQL templates, credential mediator
 export * from './lib/legacy-shield';
+export * from './lib/ai-detector';
 export { LegacyShieldAdapter } from './adapters/legacy-shield-adapter';
 export type { LegacyShieldRunner } from './adapters/legacy-shield-adapter';
 

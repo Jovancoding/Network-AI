@@ -806,6 +806,8 @@ const KNOWN_SINKS: Record<string, number> = {
   'adapters/rlm-adapter.ts': 1,
   'bin/cli.ts': 3,
   'lib/agent-runtime.ts': 2,
+  // Windows PowerShell with a fixed, read-only script, started by the operator's `network-ai detect`.
+  'lib/ai-detector/collect.ts': 1,
   'lib/assurance/fact-check.ts': 1,
   'lib/governance/escalation-server.ts': 1,
   'lib/legacy-shield/flow.ts': 1,
