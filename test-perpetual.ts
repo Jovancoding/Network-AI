@@ -26,6 +26,7 @@ import {
   LeaseAuthority,
   LeaseError,
   LeaseGuard,
+  exportPublicKeyPem,
   ROLE_SECRET_ENV,
   encodeLeaseHeader,
   generateSigningKeyPair,
@@ -498,8 +499,8 @@ async function testProxyHeaders(): Promise<void> {
   const upstream = http.createServer((req, res) => { seen = req.headers; res.end('ok'); });
   const upstreamBase = await listen(upstream);
   const { clock, authority } = setup();
-  const make = (route: Partial<EgressRoute>, events: EgressEvent[] = []) => new EgressProxy({
-    authorityPublicKey: authority.publicKey, isLeaseActive: async () => true, now: () => clock.wall, onEvent: (e) => { events.push(e); },
+  const make = (route: Partial<EgressRoute>, events: EgressEvent[] = [], allowClaimHeaders?: boolean) => new EgressProxy({
+    authorityPublicKey: authority.publicKey, isLeaseActive: async () => true, now: () => clock.wall, onEvent: (e) => { events.push(e); }, allowClaimHeaders,
     routes: [{ name: 'llm', upstream: upstreamBase, credential: { header: 'X-Api-Key', value: () => apiKey }, ...route }],
   });
   const lease = encodeLeaseHeader(authority.issue('run-hd').lease!);
@@ -543,6 +544,53 @@ async function testProxyHeaders(): Promise<void> {
     assert(seen['x-original-url'] === '/admin', 'an operator can still list such a header');
     for (const h of ['Authorization', 'cookie', 'X-Network-AI-Lease', 'x-api-key', 'x_api_key', 'bad name', '']) throwsSync(() => make({ forwardHeaders: [h] }), `a list with "${h}" is refused`);
     throwsSync(() => make({ forwardHeaders: 'x-trace' as never }), 'a list that is not an array is refused');
+
+    const off: EgressEvent[] = [];
+    seen = {};
+    const status = await send(make({}, off, true), { ...agentHeaders, 'X-HTTP-Method-Override': 'DELETE' });
+    assert(status === 200 && seen['x-forwarded-user'] === 'root' && seen['x-original-url'] === '/admin' && seen['x-http-method-override'] === 'DELETE', 'the owner can turn the protection off', JSON.stringify(seen));
+    assert(seen['x-api-key'] === apiKey && seen['x_api_key'] === undefined && seen['x-network-ai-lease'] === undefined && off[0]?.unlistedHeaders?.includes('x-forwarded-user') === true, 'the credential and the lease stay protected, and the audit still names the headers', JSON.stringify(off));
+    seen = {};
+    assert(await send(make({ forwardHeaders: [] }, [], true), { 'X-HTTP-Method-Override': 'DELETE' }) === 400 && await send(make({ forwardHeaders: [] }, [], true), agentHeaders) === 200 && seen['x-forwarded-user'] === undefined, 'a route with a list keeps its list');
+    throwsSync(() => make({}, [], 'yes' as never), 'the switch is true or false');
+
+    // The same with the command, which is where most people set it.
+    const real = setup({}, true);
+    const status2 = http.createServer((_req, res) => { res.setHeader('Content-Type', 'application/json'); res.end('{"status":"active"}'); });
+    const statusUrl = await listen(status2);
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'nai-claims-'));
+    try {
+      fs.writeFileSync(path.join(dir, 'a.pub'), exportPublicKeyPem(real.authority.publicKey));
+      fs.writeFileSync(path.join(dir, 'routes.json'), JSON.stringify([{ name: 'llm', upstream: upstreamBase }]));
+      const realLease = encodeLeaseHeader(real.authority.issue('run-cli').lease!);
+      const viaCli = async (...flags: string[]): Promise<string> => {
+        const child = spawn(process.execPath, ['-r', 'ts-node/register', CLI, '--data', dir, 'perpetual', 'proxy', '--authority-pub', path.join(dir, 'a.pub'), '--routes', path.join(dir, 'routes.json'), '--authority-url', statusUrl, '--port', '0', ...flags],
+          { env: { ...process.env, TS_NODE_TRANSPILE_ONLY: 'true', [ROLE_SECRET_ENV.sentry]: randomBytes(32).toString('hex') }, stdio: ['ignore', 'pipe', 'pipe'] });
+        let out = '';
+        try {
+          const url = await new Promise<string>((resolve, reject) => {
+            const read = (b: Buffer) => { out += String(b); const m = /listening on (http:\S+)/.exec(out); if (m) resolve(m[1]!); };
+            child.stdout.on('data', read);
+            child.stderr.on('data', read);
+            child.on('exit', () => reject(new Error(out)));
+          });
+          seen = {};
+          const claim = await fetch(`${url}/llm/x`, { headers: { 'X-Network-AI-Lease': realLease, 'X-Forwarded-User': 'root' } });
+          const got = seen['x-forwarded-user'];
+          const override = await fetch(`${url}/llm/x`, { headers: { 'X-Network-AI-Lease': realLease, 'X-HTTP-Method-Override': 'DELETE' } });
+          return `${claim.status} ${String(got)} ${override.status}`;
+        } catch (err) {
+          return String(err);
+        } finally { child.removeAllListeners('exit'); child.kill(); }
+      };
+      const on = await viaCli();
+      const turnedOff = await viaCli('--allow-claim-headers');
+      assert(on === '200 undefined 400', 'perpetual proxy: the protection is on by default', on);
+      assert(turnedOff === '200 root 200', 'perpetual proxy --allow-claim-headers turns it off', turnedOff);
+    } finally {
+      await new Promise<void>((r) => status2.close(() => r()));
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
   } finally { await new Promise<void>((r) => upstream.close(() => r())); }
 }
 

@@ -1518,8 +1518,9 @@ perpetualCmd.command('proxy')
   .option('--tls-terminated', 'acknowledge that a TLS terminator fronts the remote bind')
   .option('--agent-user <user>', 'OS user (name or uid) the agents run as; the proxy refuses to run as it')
   .option('--tripwires <manifest>', `decoy manifest from \`perpetual tripwires\`; hits are refused and reported with ${SENTRY_SECRET_ENV_PREFIX}PROXY`)
+  .option('--allow-claim-headers', 'turn off a protection: pass on headers in which an agent claims a sender, address, or other method (routes with forwardHeaders keep their list)')
   .option('--accept-risk <ids...>', 'start despite these failed posture checks (audited)')
-  .action((opts: { authorityPub: string[]; routes: string; authorityUrl: string[]; authorityThreshold: number; port: number; host: string; allowRemote?: boolean; tlsTerminated?: boolean; agentUser?: string; tripwires?: string; acceptRisk?: string[] }, cmd: Command) => {
+  .action((opts: { allowClaimHeaders?: boolean; authorityPub: string[]; routes: string; authorityUrl: string[]; authorityThreshold: number; port: number; host: string; allowRemote?: boolean; tlsTerminated?: boolean; agentUser?: string; tripwires?: string; acceptRisk?: string[] }, cmd: Command) => {
     const g = cmd.optsWithGlobals<{ data: string; json: boolean }>();
     const auditFile = path.join(resolveData(g), 'egress_audit.jsonl');
     const statusSecret = process.env[ROLE_SECRET_ENV.sentry];
@@ -1547,6 +1548,7 @@ perpetualCmd.command('proxy')
           return quorumActive(results.map((r) => (r.status === 'fulfilled' ? r.value : 'unknown'))) === 'active';
         },
         routes: loadRoutes(opts.routes),
+        ...(opts.allowClaimHeaders ? { allowClaimHeaders: true } : {}),
         tripwires,
         onTripwire: alerts
           ? () => {

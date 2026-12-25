@@ -48,7 +48,8 @@ export interface EgressRoute {
    * Request headers of the agent that may be passed on, besides `Accept` and
    * `Content-Type`. `[]` passes only those two. Without this list, other
    * headers pass too, and {@link EgressEvent.unlistedHeaders} names them.
-   * Claims such as `X-Forwarded-User` pass only when listed. The lease,
+   * Claims such as `X-Forwarded-User` pass only when listed, or with
+   * {@link EgressProxyOptions.allowClaimHeaders}. The lease,
    * cookies, `Authorization`, and connection headers never pass.
    */
   forwardHeaders?: readonly string[];
@@ -84,6 +85,13 @@ export interface EgressProxyOptions {
   /** Revocation check against the authority (e.g. `HttpLeaseTransport.isActive`); receives the lease's run id */
   isLeaseActive: (leaseId: string, runId?: string) => Promise<boolean>;
   routes: readonly EgressRoute[];
+  /**
+   * Turn off the protection against made-up claims (default false). Headers such
+   * as `X-Forwarded-User` and `X-HTTP-Method-Override` from the agent then pass on
+   * routes without {@link EgressRoute.forwardHeaders}, as they did up to 8.5. A
+   * service may believe that they come from you.
+   */
+  allowClaimHeaders?: boolean;
   /** How long a positive status check is cached (default 2 s) */
   statusCacheMs?: number;
   /** Max forwarded requests per lease per minute (default 120) */
@@ -180,6 +188,7 @@ export class EgressProxy {
     if (!Number.isInteger(k) || k < 1 || k > 16 || (k > 1 && (options.authorityPublicKeys?.length ?? 0) < k)) {
       throw new TypeError('EgressProxy: authorityThreshold must be between 1 and the number of authority keys');
     }
+    if (options.allowClaimHeaders !== undefined && typeof options.allowClaimHeaders !== 'boolean') throw new TypeError('EgressProxy: allowClaimHeaders must be a boolean');
     if (options.requirePqTls === true && !postQuantumTlsSupported()) {
       throw new Error(`EgressProxy: requirePqTls needs a Node.js build that offers ${PQ_TLS_GROUP} (OpenSSL 3.5+; this one has ${process.versions.openssl})`);
     }
@@ -311,7 +320,7 @@ export class EgressProxy {
 
     const method = (req.method ?? 'GET').toUpperCase();
     if (!(route.methods ?? ['GET', 'POST']).includes(method)) return this.deny(res, 405, 'method not allowed', ctx);
-    const methodHeader = Object.keys(req.headers).find((h) => METHOD_REQUEST_HEADERS.has(canonicalHeader(h)) && !route.allowed?.has(h));
+    const methodHeader = Object.keys(req.headers).find((h) => METHOD_REQUEST_HEADERS.has(canonicalHeader(h)) && !(route.allowed ? route.allowed.has(h) : this.options.allowClaimHeaders === true));
     if (methodHeader !== undefined) return this.deny(res, 400, `header ${canonicalHeader(methodHeader)} not allowed`, ctx);
     if (rest.some((seg) => seg === '..' || seg === '.' || decodeURIComponent(seg).includes('/'))) return this.deny(res, 400, 'invalid path', ctx);
     const upstreamPath = `${route.base.pathname.replace(/\/$/, '')}/${rest.join('/')}`;
@@ -360,7 +369,7 @@ export class EgressProxy {
         if (unlisted.length < 100) unlisted.push(key.slice(0, 64));
         else unnamed++;
       }
-      if (!listed && (route.allowed || isClaimHeader(canonical))) continue;
+      if (!listed && (route.allowed || (isClaimHeader(canonical) && this.options.allowClaimHeaders !== true))) continue;
       headers[key] = Array.isArray(value) ? value.join(', ') : value;
     }
     if (unnamed > 0) unlisted.push(`(${unnamed} more)`);

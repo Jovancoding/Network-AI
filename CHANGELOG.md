@@ -13,7 +13,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **AI detector** (`network-ai detect`, `lib/ai-detector/`, [docs/ai-detector.md](docs/ai-detector.md)): a report, when you ask for one, of the AI tools on a Windows or Linux computer, programs connected to AI services, and programs that were added to startup. It only looks: it changes no program and no setting. An empty report means that nothing known was found, not that there is no AI. API: `detectAi()`, `formatDetectorReport()`.
 
 ### Changed
-- `EgressProxy` treats some request headers of the agent differently, unless the route lists them in `forwardHeaders`:
+- **The egress proxy no longer passes on what an agent claims about itself.** This is on for everybody after the update. If a service of yours needs such a header, add `forwardHeaders` to that route with this header and any others it needs. To turn the protection off, start the proxy with `perpetual proxy --allow-claim-headers`, or use `new EgressProxy({ allowClaimHeaders: true })`; agents cannot change this.
   - Claims about the sender or address are not passed on: `Forwarded`, `Via`, `X-Forwarded-*`, `X-Original-*`, `X-Auth-Request-*`, `X-Rewrite-URL`, `X-Real-IP`, `X-Client-IP`, `X-Cluster-Client-IP`, `True-Client-IP`, `CF-Connecting-IP`, `Remote-User`, `X-Remote-User`, and `X-Remote-Addr`.
   - A request with `X-HTTP-Method`, `X-HTTP-Method-Override`, or `X-Method-Override` gets a 400.
 - Headers named in `Connection` stay behind, and an agent can no longer add its own value to the credential header.
