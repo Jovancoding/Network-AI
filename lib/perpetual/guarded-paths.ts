@@ -60,7 +60,7 @@ export const DEFAULT_GUARDED_PATHS: readonly string[] = [
   'lib/governance/', 'lib/legacy-shield/', 'lib/ai-detector/', 'lib/command-policy.ts', 'lib/program-path.ts', 'lib/mcp-identity.ts', 'lib/safe-fs.ts', 'lib/plain-data.ts',
   'lib/federated-budget.ts', 'lib/model-budget.ts', 'lib/model-gateway.ts', 'security.ts', 'index.ts',
   'bin/', 'dist/', 'node_modules/', '.git/', '.github/', 'package.json', 'package-lock.json',
-  'data/perpetual/', 'data/audit_log.jsonl', 'data/perpetual_audit.jsonl', 'data/egress_audit.jsonl', 'data/SYSTEM_PAUSED',
+  'data/perpetual/', 'data/conversations/', 'data/audit_log.jsonl', 'data/perpetual_audit.jsonl', 'data/egress_audit.jsonl', 'data/SYSTEM_PAUSED',
 ];
 
 /** Governance blackboard keys guarded by default (`*` suffix = prefix match). */
