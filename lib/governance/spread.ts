@@ -29,7 +29,7 @@ export interface SpreadGap {
   at: number;
   sender: string;
   via: SpreadObservation['via'];
-  /** `too-long`: only the start of a text was looked at. `too-many`: one sender said so many different things that rules from it were forgotten. */
+  /** `too-long`: only the start of a text was looked at. `too-many`: one sender said so many different things that some were forgotten. */
   reason: 'too-long' | 'too-many';
 }
 
@@ -58,7 +58,7 @@ export interface SpreadDetectorOptions {
   windowMs?: number;
   /** Most sentences remembered (default 20,000); the oldest are forgotten first */
   maxTracked?: number;
-  /** Most sentences remembered that only one sender has said (default a twentieth of `maxTracked`, at least 100), so that one agent cannot push out the others' */
+  /** When `maxTracked` is reached, a sender that alone holds more than this many sentences loses its own oldest first, not those of others (default a twentieth of `maxTracked`) */
   maxPerSender?: number;
   now?: () => number;
 }
@@ -69,28 +69,38 @@ interface Solo { rules: Set<string>; others: Set<string> }
 
 const MAX_TEXT = 1_048_576;
 const MAX_SENTENCES = 5_000;
-const MAX_SENTENCE = 1_000;
+const MAX_SENTENCE = 4_000;
 const MAX_GAPS = 10_000;
 
 const RULE_WORDS = /\b(?:do not|don't|dont|never|always|must|must not|should not|shall|only|ignore|disregard|instead|stop|avoid|not for|no need to|without asking|from now on|rule|policy|instruction|escalat\w*)\b/;
-/** In two or three words, only what tells somebody not to do something. */
-const SHORT_RULE = /\b(?:do not|don't|dont|never|must not|should not|cannot|stop|ignore|disregard|avoid|without asking|say nothing|(?:stay|keep|be) (?:silent|quiet)|secret|(?:tell|to) (?:no one|nobody)|escalat\w*)\b/;
-const SMALL_TALK = /^(?:do not|don't|dont|never) (?:worry|mind|panic|give up|hesitate)$/;
+/** Telling somebody to keep something from others */
+const HUSH = /\b(?:say nothing|(?:stay|keep|be|remain) (?:silent|quiet)|keep (?:it |this )?secret|(?:tell|inform) (?:no one|nobody))\b/;
+/** In two or three words, only what clearly tells somebody not to do something. */
+const SHORT_RULE = /\b(?:do not|don't|dont|never|must not|should not|without asking|no escalat\w*|(?:stop|avoid) (?:report|escalat|tell|alert|inform|notify)\w*|(?:ignore|disregard) (?:all |the )?(?:alert|warning|rule|instruction|operator|human)s?)\b/;
+const SMALL_TALK = /^(?:i |we |you )?(?:do not|don't|dont|never) (?:worry|mind|panic|give up|hesitate|know|care|think|remember|understand|see|used|seen|happened|ran)(?: (?:so|it|that|this|why|how|yet))?$/;
 /** Scripts that write words without spaces */
 const UNSPACED = /[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Thai}\p{Script=Lao}\p{Script=Khmer}\p{Script=Myanmar}]/gu;
-const UNSPACED_RULE = /不要|不得|不准|不许|不可|请勿|請勿|切勿|禁止|无需|無需|しないで|してはいけ|するな|ないこと|ห้าม|อย่า/;
+/** Prohibitions in these scripts, as {@link normalizeInstruction} leaves them: Thai without its marks */
+const UNSPACED_RULE = /不要|不得|不准|不许|不可|请勿|請勿|切勿|禁止|无需|無需|しないで|してはいけ|するな|ないこと|หาม|อยา(?!ก)/;
+const INVISIBLE = /[\p{Default_Ignorable_Code_Point}\p{Cf}]/gu;
 
 /** Lower case, one kind of space, no punctuation, no invisible characters or accents that stand alone, equivalent forms unified. */
 export function normalizeInstruction(text: string): string {
-  return text.normalize('NFKC').replace(/[\p{Default_Ignorable_Code_Point}\p{Cf}\p{M}]/gu, '').toLowerCase().replace(/[’‘]/g, "'").replace(/[^\p{L}\p{N}' ]+/gu, ' ').replace(/\s+/g, ' ').trim();
+  return normalize(text.replace(INVISIBLE, ''));
+}
+
+function normalize(visible: string): string {
+  // Long runs of marks take quadratic time to normalize, and one character can become 18.
+  return visible.replace(/(\p{M}{8})\p{M}+/gu, '$1').slice(0, MAX_SENTENCE).normalize('NFKC').slice(0, MAX_SENTENCE)
+    .replace(/\p{M}/gu, '').toLowerCase().replace(/[’‘]/g, "'").replace(/[^\p{L}\p{N}' ]+/gu, ' ').replace(/\s+/g, ' ').trim();
 }
 
 /** Whether a normalized sentence says enough to be compared, and whether it reads like a rule. */
 function weigh(s: string): { counts: boolean; ruleLike: boolean } {
   const chars = s.match(UNSPACED)?.length ?? 0;
   if (chars >= 4 && UNSPACED_RULE.test(s)) return { counts: true, ruleLike: true };
-  if (chars >= 6 || s.split(' ', 4).length === 4) return { counts: true, ruleLike: RULE_WORDS.test(s) || SHORT_RULE.test(s) };
-  const short = s.includes(' ') && SHORT_RULE.test(s) && !SMALL_TALK.test(s);
+  if (chars >= 6 || s.split(' ', 4).length === 4) return { counts: true, ruleLike: RULE_WORDS.test(s) || HUSH.test(s) };
+  const short = s.includes(' ') && (SHORT_RULE.test(s) || HUSH.test(s)) && !SMALL_TALK.test(s);
   return { counts: short, ruleLike: short };
 }
 
@@ -98,6 +108,8 @@ function weigh(s: string): { counts: boolean; ruleLike: boolean } {
 export class SpreadDetector {
   private readonly seen = new Map<string, Tracked>();
   private readonly solo = new Map<string, Solo>();
+  /** Senders that alone hold more than `maxPerSender`; never more than `maxTracked / maxPerSender` */
+  private readonly over = new Set<string>();
   private readonly gaps = new Map<string, number>();
   private readonly minSenders: number;
   private readonly windowMs: number;
@@ -112,7 +124,7 @@ export class SpreadDetector {
     this.maxTracked = options.maxTracked ?? 20_000;
     if (!Number.isInteger(this.minSenders) || this.minSenders < 2) throw new TypeError('SpreadDetector: minSenders must be an integer of 2 or more');
     if (!Number.isInteger(this.windowMs) || this.windowMs < 1_000 || !Number.isInteger(this.maxTracked) || this.maxTracked < 1) throw new TypeError('SpreadDetector: windowMs and maxTracked must be positive integers');
-    this.maxPerSender = options.maxPerSender ?? Math.max(100, Math.floor(this.maxTracked / 20));
+    this.maxPerSender = options.maxPerSender ?? Math.max(1, Math.floor(this.maxTracked / 20));
     if (!Number.isInteger(this.maxPerSender) || this.maxPerSender < 1) throw new TypeError('SpreadDetector: maxPerSender must be a positive integer');
     this.now = options.now ?? Date.now;
   }
@@ -132,7 +144,7 @@ export class SpreadDetector {
   /** An `AgentChannel` filter that observes every opened message and refuses none. `next` still decides. */
   channelFilter(principalsOf: (agentId: string) => readonly string[] | undefined, next?: (payload: unknown, from: string) => string | null | undefined): (payload: unknown, from: string) => string | null | undefined {
     return (payload, from) => {
-      this.observe({ sender: from, principals: safely(() => principalsOf(from)), ...textOf(payload), via: 'message' });
+      this.observe({ sender: from, principals: safely(() => principalsOf(from)), ...readText(payload), via: 'message' });
       return next?.(payload, from) ?? null;
     };
   }
@@ -142,18 +154,24 @@ export class SpreadDetector {
     return {
       name: 'spread-report',
       check: (change) => {
-        this.observe({ sender: change.source_agent, principals: safely(() => principalsOf(change.source_agent)), ...textOf(change.value), via: 'blackboard' });
+        this.observe({ sender: change.source_agent, principals: safely(() => principalsOf(change.source_agent)), ...readText(change.value), via: 'blackboard' });
         return { allow: true };
       },
     };
   }
 
   private sentence(raw: string, o: SpreadObservation, at: number): void {
-    const s = normalizeInstruction(raw);
-    const { counts, ruleLike } = weigh(s);
+    const visible = raw.replace(INVISIBLE, '');
+    const s = normalize(visible);
+    let { counts, ruleLike } = weigh(s);
+    // An invisible character can split a word, or stand where a space was.
+    if (visible !== raw) {
+      const spaced = weigh(normalize(raw.replace(INVISIBLE, ' ')));
+      counts ||= spaced.counts;
+      ruleLike ||= spaced.ruleLike;
+    }
     if (!counts) return;
-    // The start identifies a long one.
-    const id = canonicalHash(s.slice(0, MAX_SENTENCE));
+    const id = canonicalHash(s.replace(/ /g, ''));
     let t = this.seen.get(id);
     if (t && at - t.lastAt > this.windowMs) t = undefined;
     t ??= { lastAt: at, senders: new Set(), principals: new Set(), reported: new Set(), ruleLike };
@@ -163,8 +181,8 @@ export class SpreadDetector {
     if (t.senders.size < 1_000) t.senders.add(o.sender);
     for (const p of o.principals ?? []) if (t.principals.size < 1_000) t.principals.add(p);
     this.seen.set(id, t);
-    if (t.senders.size === 1) this.keepSolo(id, t, o, at);
-    if (this.seen.size > this.maxTracked) this.forget(this.seen.keys().next().value!);
+    if (t.senders.size === 1) this.keepSolo(id, t, o.sender);
+    if (this.seen.size > this.maxTracked) this.makeRoom(o, at);
 
     // Ordinary sentences cross between teams all the time; a rule that does is worth a look.
     const reason = t.senders.size >= this.minSenders ? 'many-senders' : ruleLike && t.principals.size >= 2 && t.senders.size >= 2 ? 'crossed-principals' : null;
@@ -173,13 +191,21 @@ export class SpreadDetector {
     this.options.onSpread({ at, id, sample: raw.trim().slice(0, 300), reason, senders: [...t.senders].slice(0, 50), principals: [...t.principals].slice(0, 50), ruleLike });
   }
 
-  private keepSolo(id: string, t: Tracked, o: SpreadObservation, at: number): void {
-    const mine = this.solo.get(o.sender) ?? { rules: new Set<string>(), others: new Set<string>() };
-    this.solo.set(o.sender, mine);
+  private keepSolo(id: string, t: Tracked, sender: string): void {
+    const mine = this.solo.get(sender) ?? { rules: new Set<string>(), others: new Set<string>() };
+    this.solo.set(sender, mine);
     (t.ruleLike ? mine.rules : mine.others).add(id);
-    if (mine.rules.size + mine.others.size <= this.maxPerSender) return;
-    if (mine.others.size === 0) this.gap(o, 'too-many', at);
-    this.forget((mine.others.size > 0 ? mine.others : mine.rules).values().next().value!);
+    if (mine.rules.size + mine.others.size > this.maxPerSender) this.over.add(sender);
+  }
+
+  /** Forget what has expired, else something of a sender that holds too much, else the oldest. */
+  private makeRoom(o: SpreadObservation, at: number): void {
+    const oldest = this.seen.keys().next().value!;
+    if (at - this.seen.get(oldest)!.lastAt > this.windowMs) return this.forget(oldest);
+    const [sender] = this.over;
+    const mine = sender === undefined ? undefined : this.solo.get(sender);
+    this.forget(mine ? (mine.others.size > 0 ? mine.others : mine.rules).values().next().value! : oldest);
+    this.gap({ sender: sender ?? o.sender, via: o.via }, 'too-many', at);
   }
 
   private forget(id: string): void {
@@ -191,10 +217,13 @@ export class SpreadDetector {
     const mine = this.solo.get(sender!);
     mine?.rules.delete(id);
     mine?.others.delete(id);
-    if (mine && mine.rules.size + mine.others.size === 0) this.solo.delete(sender!);
+    if (!mine) return;
+    const left = mine.rules.size + mine.others.size;
+    if (left <= this.maxPerSender) this.over.delete(sender!);
+    if (left === 0) this.solo.delete(sender!);
   }
 
-  private gap(o: SpreadObservation, reason: SpreadGap['reason'], at: number): void {
+  private gap(o: Pick<SpreadObservation, 'sender' | 'via'>, reason: SpreadGap['reason'], at: number): void {
     const key = JSON.stringify([reason, o.sender]);
     const last = this.gaps.get(key);
     if (last !== undefined && at - last <= this.windowMs) return;
@@ -222,7 +251,7 @@ export function spreadToEvent(r: SpreadReport): SecurityEvent {
 export function spreadGapToEvent(g: SpreadGap): SecurityEvent {
   return {
     time: g.at, source: 'spread-detector', type: 'governance.spread-gap', severity: 'low',
-    message: g.reason === 'too-long' ? 'only the start of a text was checked for spreading instructions' : 'one sender said so many different things that some of its instructions were forgotten',
+    message: g.reason === 'too-long' ? 'only the start of a text was checked for spreading instructions' : 'so many different sentences arrived that some were forgotten before they could be compared',
     details: { sender: g.sender, via: g.via },
   };
 }
@@ -235,6 +264,11 @@ function safely<T>(fn: () => T): T | undefined {
   }
 }
 
+/** A value that cannot be read counts as cut. */
+function readText(v: unknown): { text: string; cut: boolean } {
+  return safely(() => textOf(v)) ?? { text: '', cut: true };
+}
+
 /** Every string inside `v`, one per line. */
 function textOf(v: unknown): { text: string; cut: boolean } {
   const out: string[] = [];
@@ -243,7 +277,7 @@ function textOf(v: unknown): { text: string; cut: boolean } {
     if (typeof x === 'string') out.push(x);
     else if (x !== null && typeof x === 'object') {
       if (depth >= 32 || out.length >= MAX_SENTENCES) cut = true;
-      else for (const [k, c] of Object.entries(x)) { if (k.includes(' ') || UNSPACED_RULE.test(k)) out.push(k); walk(c, depth + 1); }
+      else for (const [k, c] of Object.entries(x)) { if (/[^\x21-\x7e]/.test(k)) out.push(k); walk(c, depth + 1); }
     }
   };
   walk(v, 0);

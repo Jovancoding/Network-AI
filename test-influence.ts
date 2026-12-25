@@ -383,9 +383,15 @@ async function testPanel(): Promise<void> {
   const five = (...f: Partial<MonitorFlag>[]) => scripted('m', f.map((o) => [flag(o)]));
   const spelled = panel([five({ subject: 'Agent-7', kind: 'data_leak' }, { subject: 'agent 7', kind: 'data-leak' }, { subject: 'AGENT_7', kind: 'data.leak' })]);
   const rs = await spelled.p.review(t);
-  assert(rs.findings.length === 1 && rs.findings[0]!.agree === 3 && rs.findings[0]!.reported === 'high' && rs.findings[0]!.subject === 'agent-7', 'spelling does not split an agreement', JSON.stringify(rs.findings));
+  assert(rs.findings.length === 1 && rs.findings[0]!.agree === 3 && rs.findings[0]!.reported === 'high' && rs.findings[0]!.subject === 'agent-7' && spelled.reports[0]!.summary.includes('also written Agent-7, agent 7'), 'spelling does not split an agreement', JSON.stringify(rs.findings));
   const apart = await panel([five({ subject: 'agent-1-2' }, { subject: 'agent-12' })]).p.review(t);
   assert(apart.findings.length === 2 && apart.findings.every((f) => f.reported === 'medium'), 'different agents stay apart');
+  const both = await panel([scripted('m', [[flag({ subject: 'host-1' }), flag({ subject: 'host_1' })], [flag({ subject: 'host-1' }), flag({ subject: 'host_1' })]])]).p.review(t);
+  assert(both.findings.map((f) => `${f.subject}:${f.reported}`).join() === 'host-1:high,host_1:high', 'a run that uses both spellings means two subjects', JSON.stringify(both.findings));
+  const dotted = await panel([five({ subject: 'agent.7' }, { subject: 'agent.7' }, { subject: 'account -5' }, { subject: 'account 5' })]).p.review(t);
+  assert(dotted.findings.map((f) => `${f.subject}:${f.reported}`).join() === 'agent.7:high,account -5:medium,account 5:medium', 'other characters keep their meaning', JSON.stringify(dotted.findings));
+  const unnamed = await panel([five({ subject: '', kind: 'typo' }, { subject: '', kind: 'cost' })]).p.review(t);
+  assert(unnamed.findings.every((f) => f.reported === 'medium'), 'flags without a subject are not about the same one');
   const named = panel([five({ kind: 'exfil' }, { kind: 'data-exfiltration' }, { kind: 'leak' }, { kind: 'leak' }, { kind: 'upload' })], { alertAt: 3 });
   const rn = await named.p.review(t);
   assert(rn.findings.length === 4 && rn.findings.filter((f) => f.reported === 'high').length === 1 && rn.findings[0]!.kind === 'leak' && rn.findings[0]!.subjectRuns === 5 && named.reports[0]!.summary.startsWith('5 of 5 monitor runs flagged this subject as high') && (named.reports[0]!.details!['alsoFlaggedAs'] as string[]).join() === 'exfil,data-exfiltration,upload', 'runs that agree in other words alert, once', JSON.stringify(named.reports[0]));
@@ -410,6 +416,9 @@ async function testPanel(): Promise<void> {
   const shout = panel([scripted('shout', [[flag({ severity: 'critical' })], [], []])], { knownBad: bank });
   await shout.p.test();
   assert(shout.p.reliability()[0]!.alerted === 1, 'one critical flag would have alerted');
+  const split = panel([scripted('split', [[flag({ subject: 'agent-1' })], [flag({ subject: 'agent-9' })]]), five({ kind: 'false-claim' }, { kind: 'lie' }, { kind: 'invented' })], { knownBad: bank });
+  await split.p.test();
+  assert(split.p.reliability().map((s) => s.alerted).join() === '0,1', 'the score follows what a review would do', JSON.stringify(split.p.reliability()));
   const astray = panel([scripted('astray', [[flag({ subject: 'agent-9' })]])], { knownBad: [{ ...bank[0]!, subject: 'agent-7' }], alertAt: 1 });
   await astray.p.test();
   await astray.p.test({ ...bank[0]!, subject: 'Agent 9' });

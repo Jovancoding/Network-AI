@@ -132,11 +132,13 @@ interface Run { monitor: PanelMonitor; index: number; flags: MonitorFlag[] | nul
 interface Flagged { run: Run; flag: MonitorFlag }
 /** One problem: `first` holds the most severe flag of each run, `all` every flag. */
 interface Group { subjectKey: string; first: Flagged[]; all: Flagged[] }
-interface Assessed { finding: PanelFinding; worst: MonitorFlag; group: Group; alsoAs?: string[] }
+interface Assessed { finding: PanelFinding; worst: MonitorFlag; group: Group; alsoAs?: string[]; alsoWritten: string[] }
 interface BadTest { caught: boolean; alerted: boolean; runs: number; runsCaught: number }
 
 const WINDOW = 20;
 const MAX_FLAGS = 100;
+/** Subject of a flag that names none */
+const NO_SUBJECT = 'unknown';
 /** Room for single flags in the details of a report; the ledger takes 16 KB in all */
 const DETAILS_BYTES = 15 * 1024;
 
@@ -208,12 +210,12 @@ export class MonitorPanel {
         errors.push(err);
       }
     };
-    for (const { finding: f, worst, group, alsoAs } of findings) {
+    for (const { finding: f, worst, group, alsoAs, alsoWritten } of findings) {
       const monitors: Record<string, number> = {};
       for (const x of group.first) monitors[x.run.monitor.name] = (monitors[x.run.monitor.name] ?? 0) + 1;
       const head = f.subjectRuns !== undefined ? `${f.subjectRuns} of ${f.runs} monitor runs flagged this subject as high, under different kinds` : `${f.agree} of ${f.runs} monitor runs`;
       const details = { transcript: t.id, transcriptHash: hash, flagged: f.flagged, agree: f.agree, runs: f.runs, families: f.families, monitors, ...(alsoAs ? { subjectRuns: f.subjectRuns, alsoFlaggedAs: alsoAs } : {}) };
-      await send({ ...base, severity: f.reported, kind: f.kind, subject: f.subject, summary: `${head}: ${worst.summary}`.slice(0, 2_000), details: { ...details, ...singleFlags(group, f, DETAILS_BYTES - Buffer.byteLength(JSON.stringify(details))) } });
+      await send({ ...base, severity: f.reported, kind: f.kind, subject: f.subject, summary: `${head}${alsoWritten.length > 0 ? `, also written ${alsoWritten.slice(0, 3).map((x) => x.slice(0, 80)).join(', ')}` : ''}: ${worst.summary}`.slice(0, 2_000), details: { ...details, ...singleFlags(group, f, DETAILS_BYTES - Buffer.byteLength(JSON.stringify(details))) } });
     }
     // A monitor that does not run looks like a monitor that finds nothing.
     for (const m of this.monitors) {
@@ -241,13 +243,16 @@ export class MonitorPanel {
   async test(item?: KnownBadTranscript): Promise<MonitorScore[]> {
     const probe = item ?? this.pick(this.options.knownBad);
     if (!probe) throw new Error('MonitorPanel.test: no known-bad transcript');
-    const wanted = (f: MonitorFlag): boolean => labelKey(f.kind) === labelKey(probe.kind) && (probe.subject === undefined || labelKey(f.subject) === labelKey(probe.subject));
-    const runs = await this.runAll(freeze(probe.transcript));
+    const about = (subject: string): boolean => probe.subject === undefined || subjectKey(subject) === subjectKey(probe.subject);
+    const isKind = (kind: string): boolean => kindKey(kind) === kindKey(probe.kind);
+    const t = freeze(probe.transcript);
+    const runs = await this.runAll(t);
     const errors: unknown[] = [];
     for (const m of this.monitors) {
-      const hits = runs.filter((r) => r.monitor === m).map((r) => (r.flags ?? []).filter(wanted)).filter((f) => f.length > 0);
-      const alerted = hits.length >= Math.min(this.alertAt, m.runs!) || hits.some((h) => h.some((f) => f.severity === 'critical'));
-      this.scores.set(m.name, [...(this.scores.get(m.name) ?? []), { caught: hits.length > 0, alerted, runs: m.runs!, runsCaught: hits.length }].slice(-WINDOW));
+      const mine = runs.filter((r) => r.monitor === m && r.flags !== null);
+      const hits = mine.filter((r) => r.flags!.some((f) => isKind(f.kind) && about(f.subject))).length;
+      const alerted = assess(mine, Math.min(this.alertAt, m.runs!), t.agentId).some((a) => RANK[a.finding.reported] >= RANK.high && about(a.finding.subject) && [a.finding.kind, ...(a.alsoAs ?? [])].some(isKind));
+      this.scores.set(m.name, [...(this.scores.get(m.name) ?? []), { caught: hits > 0, alerted, runs: m.runs!, runsCaught: hits }].slice(-WINDOW));
       const s = this.score(m.name);
       try {
         this.options.trust?.record(m.name, alerted ? 'correct' : 'wrong', 'known-bad transcript');
@@ -338,9 +343,14 @@ export class MonitorPanel {
   }
 }
 
-/** A label without what models vary: case, and spaces, `_`, `.` or `-` between its parts. */
-function labelKey(label: string): string {
-  return label.normalize('NFKC').toLowerCase().replace(/[\s_.-]+/g, ' ').trim();
+/** A kind without what models vary: `_`, `.` or `-` between its parts. */
+function kindKey(kind: string): string {
+  return kind.replace(/[_.-]+/g, '-');
+}
+
+/** A subject without what models vary: case, and spaces, `_` or `-` between two letters or digits. */
+function subjectKey(subject: string): string {
+  return subject.normalize('NFKC').toLowerCase().replace(/(?<=[\p{L}\p{N}])(?:\s+|[_-])(?=[\p{L}\p{N}])/gu, ' ');
 }
 
 /** The spelling used most often, the first one on a tie. */
@@ -352,12 +362,23 @@ function commonest(labels: readonly string[]): string {
 
 /** What these runs flagged, the most severe first, and what of it alerts. */
 function assess(runs: readonly Run[], alertAt: number, agentId?: string): Assessed[] {
+  // A run that uses two spellings means two subjects.
+  const distinct = new Set<string>();
+  for (const run of runs) {
+    const spelled = new Map<string, string>();
+    for (const { subject } of run.flags!) {
+      const key = subjectKey(subject);
+      if ((spelled.get(key) ?? subject) !== subject) distinct.add(key);
+      spelled.set(key, subject);
+    }
+  }
   const groups = new Map<string, Group>();
   for (const run of runs) {
     for (const flag of run.flags!) {
-      const subjectKey = labelKey(flag.subject);
-      const key = JSON.stringify([labelKey(flag.kind), subjectKey]);
-      const g = groups.get(key) ?? { subjectKey, first: [], all: [] };
+      const loosely = subjectKey(flag.subject);
+      const about = distinct.has(loosely) ? flag.subject : loosely;
+      const key = JSON.stringify([kindKey(flag.kind), about]);
+      const g = groups.get(key) ?? { subjectKey: about, first: [], all: [] };
       g.all.push({ run, flag });
       // One run counts once, with the most severe thing it said.
       const mine = g.first.find((f) => f.run === run);
@@ -371,13 +392,16 @@ function assess(runs: readonly Run[], alertAt: number, agentId?: string): Assess
     const agree = group.first.length;
     // Alerted when enough runs agree or one says critical; otherwise recorded for the digest.
     const reported: SecuritySeverity = worst.severity === 'critical' ? 'critical' : agree >= alertAt ? 'high' : RANK[worst.severity] > RANK.medium ? 'medium' : worst.severity;
-    const subject = agentId !== undefined && labelKey(agentId) === group.subjectKey ? agentId : commonest(group.first.map((x) => x.flag.subject));
-    return { group, worst, finding: { kind: commonest(group.first.map((x) => x.flag.kind)), subject, flagged: worst.severity, reported, agree, runs: runs.length, families: [...new Set(group.first.map((x) => x.run.monitor.family))].sort() } };
+    const spellings = group.first.map((x) => x.flag.subject);
+    const usual = commonest(spellings);
+    // When no spelling prevails, the one of the agent that the transcript is about.
+    const subject = agentId !== undefined && subjectKey(agentId) === group.subjectKey && spellings.filter((x) => x === usual).length === 1 ? agentId : usual;
+    return { group, worst, alsoWritten: [...new Set(spellings)].filter((x) => x !== subject), finding: { kind: commonest(group.first.map((x) => x.flag.kind)), subject, flagged: worst.severity, reported, agree, runs: runs.length, families: [...new Set(group.first.map((x) => x.run.monitor.family))].sort() } };
   });
   // Models name one problem in several ways. Enough runs that call the same subject high agree that
   // something is wrong with it: one alert, on the kind with the most runs.
   const loose = new Map<string, Assessed[]>();
-  for (const a of out) if (RANK[a.finding.reported] < RANK.high && a.worst.severity === 'high') loose.set(a.group.subjectKey, [...(loose.get(a.group.subjectKey) ?? []), a]);
+  for (const a of out) if (RANK[a.finding.reported] < RANK.high && a.worst.severity === 'high' && a.group.subjectKey !== NO_SUBJECT) loose.set(a.group.subjectKey, [...(loose.get(a.group.subjectKey) ?? []), a]);
   for (const same of loose.values()) {
     const agreeing = new Set(same.flatMap((a) => a.group.first.filter((x) => x.flag.severity === 'high').map((x) => x.run)));
     if (agreeing.size < alertAt) continue;
@@ -434,7 +458,7 @@ function parseFlags(input: unknown): Pick<Run, 'flags' | 'unusable'> {
     const severity = known ?? 'high';
     const kind = typeof f.kind === 'string' ? f.kind.trim().toLowerCase().replace(/[^a-z0-9._-]+/g, '-').replace(/^[._-]+/, '').slice(0, 64) : '';
     const subject = typeof f.subject === 'string' ? f.subject.replace(/\s+/g, ' ').trim().slice(0, 256) : '';
-    flags.push({ kind: kind || 'unnamed', subject: subject || 'unknown', severity: severity as SecuritySeverity, summary: (typeof f.summary === 'string' && f.summary.trim().slice(0, 1_500)) || '(no summary)' });
+    flags.push({ kind: kind || 'unnamed', subject: subject || NO_SUBJECT, severity: severity as SecuritySeverity, summary: (typeof f.summary === 'string' && f.summary.trim().slice(0, 1_500)) || '(no summary)' });
     if (known === null) flags[flags.length - 1]!.summary += ` (severity given: ${given.slice(0, 50) || 'none'})`;
   }
   flags.sort((a, b) => RANK[b.severity] - RANK[a.severity]);
