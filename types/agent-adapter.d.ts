@@ -37,6 +37,8 @@ export interface AgentPayload {
     expectedOutput?: string;
     /** The person's original request, unchanged; `instruction` is the part for this agent */
     originalRequest?: string;
+    /** Set when `context` may hold orders that are not from whoever gave the task; pass it on to the agent */
+    contextWarning?: string;
     metadata?: Record<string, unknown>;
   };
   /** Shared state snapshot from the blackboard */

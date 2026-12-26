@@ -31,6 +31,7 @@ import type { IAgentAdapter, AgentPayload, AgentContext, AdapterConfig } from '.
 import { SharedBlackboard } from './lib/shared-blackboard';
 import { AuthGuardian, type JustificationMode } from './lib/auth-guardian';
 import { checkInstruction, injectionMessage, instructionProblem } from './lib/instruction-limit';
+import { checkMaterial, contextCheckOf, contextWarning, type ContextCheck, type MaterialResult } from './lib/task-material';
 import { attachRequest, detached, OriginalRequestStore, type OriginalRequest } from './lib/original-request';
 import { ExplainabilityTracer } from './lib/explainability';
 import type { DecisionCard, DecisionFactor } from './lib/explainability';
@@ -141,6 +142,7 @@ export class SwarmOrchestrator implements OpenClawSkill {
   private namedBlackboards: Map<string, SharedBlackboard> = new Map();
   private readonly originalRequests = new OriginalRequestStore();
   private readonly requireOriginalRequest: boolean;
+  private readonly contextCheck: ContextCheck;
   /** Root workspace path -- used as the parent for named board subdirectories */
   private _workspacePath: string;
 
@@ -160,6 +162,11 @@ export class SwarmOrchestrator implements OpenClawSkill {
       justificationMode?: JustificationMode;
       /** Refuse to hand over work without a `requestId` from {@link SwarmOrchestrator.registerOriginalRequest} (default false) */
       requireOriginalRequest?: boolean;
+      /**
+       * What to do when the `context` of a task looks like it holds an attack: `'flag'` (default) delivers it
+       * unchanged with a warning, `'block'` refuses the task, `'off'` does not check. `ASI_STRICT_MODE=enforce` always blocks.
+       */
+      contextCheck?: ContextCheck;
     }
   ) {
     if (workspacePath !== undefined && typeof workspacePath !== 'string') {
@@ -172,6 +179,7 @@ export class SwarmOrchestrator implements OpenClawSkill {
       throw new ValidationError('requireOriginalRequest must be a boolean');
     }
     this.requireOriginalRequest = options?.requireOriginalRequest ?? false;
+    this.contextCheck = contextCheckOf(options?.contextCheck);
     this._workspacePath = workspacePath;
     this.blackboard = new SharedBlackboard(workspacePath);
     this.authGuardian = new AuthGuardian({
@@ -185,6 +193,8 @@ export class SwarmOrchestrator implements OpenClawSkill {
       systemToken: this.systemToken,
       injectionShield: this.injectionShield,
       onInjection: (result, agentId) => this.reportInjection(result, agentId),
+      contextCheck: this.contextCheck,
+      onMaterial: (result, agentId, targetAgent) => this.reportMaterial(result, agentId, targetAgent),
     });
     this.gateway = new SecureSwarmGateway();
     this.qualityGate = new QualityGateAgent({
@@ -393,6 +403,26 @@ export class SwarmOrchestrator implements OpenClawSkill {
     this.metrics.injectionBlocks.inc({ agent: agentId });
   }
 
+  /** Trace, event, metric, and log line for material that was flagged or refused. They name the field and the rules, never the text. */
+  private reportMaterial(result: MaterialResult, agentId: string, targetAgent: string, parentTraceId?: string): void {
+    const outcome = result.refusal === null ? 'flagged' : 'blocked';
+    const fields = result.findings.map((f) => f.field);
+    const rules = [...new Set(result.findings.flatMap((f) => f.rules))];
+    const traceId = this.tracer.record({
+      source: 'PromptInjectionShield', decision: 'material_scan', outcome,
+      agentId, ...(parentTraceId ? { parentTraceId } : {}),
+      factors: [
+        { name: 'targetAgent', value: targetAgent },
+        { name: 'fields', value: fields },
+        { name: 'matchedRules', value: rules },
+        { name: 'incomplete', value: result.incomplete },
+      ],
+    });
+    this.eventBus.publish('injection', outcome, outcome === 'blocked' ? 'error' : 'warn', { targetAgent, fields, rules, incomplete: result.incomplete }, agentId, parentTraceId ?? traceId);
+    (outcome === 'blocked' ? this.metrics.injectionBlocks : this.metrics.injectionWarnings).inc({ agent: agentId });
+    log.warn(`Task material ${outcome}`, { targetAgent, fields, rules, incomplete: result.incomplete });
+  }
+
   private async delegateTask(params: Record<string, unknown>, context: SkillContext): Promise<SkillResult> {
     const { request, refusal } = this.requestOf(context);
     if (refusal) return refusal;
@@ -552,6 +582,12 @@ export class SwarmOrchestrator implements OpenClawSkill {
           },
         };
       }
+      const material = checkMaterial(this.injectionShield, taskPayload, this.contextCheck);
+      if (material.refusal !== null || material.incomplete || material.findings.length > 0) this.reportMaterial(material, context.agentId, targetAgent, delegationTraceId);
+      if (material.refusal !== null) {
+        return { success: false, error: { code: 'PROMPT_INJECTION_BLOCKED', message: material.refusal, recoverable: true, suggestedAction: 'Remove the order from the field, or pass the text as context' } };
+      }
+      const warning = contextWarning(material);
 
       // P1: Namespace-scoped snapshot -- target agent only sees keys it's allowed to see
       const scopedSnapshot = this.blackboard.getScopedSnapshot(targetAgent);
@@ -570,6 +606,7 @@ export class SwarmOrchestrator implements OpenClawSkill {
           expectedOutput: taskPayload.expectedOutput,
           // The agent gets its own copy, so that it cannot change what the reviewer sees.
           ...(request ? detached({ context: taskPayload.context, constraints: taskPayload.constraints, expectedOutput: taskPayload.expectedOutput }) : {}),
+          ...(warning ? { contextWarning: warning } : {}),
           metadata: handoff.metadata as unknown as Record<string, unknown>,
         },
         blackboardSnapshot: scopedSnapshot as Record<string, unknown>,
@@ -1228,6 +1265,7 @@ export default SwarmOrchestrator;
 export { SharedBlackboard, storedBlackboardKey } from './lib/shared-blackboard';
 export { AuthGuardian } from './lib/auth-guardian';
 export type { JustificationMode } from './lib/auth-guardian';
+export type { ContextCheck, MaterialFinding, MaterialResult } from './lib/task-material';
 export { TaskDecomposer } from './lib/task-decomposer';
 export { ExplainabilityTracer } from './lib/explainability';
 export type { DecisionCard, DecisionFactor } from './lib/explainability';
@@ -1808,12 +1846,14 @@ export function createSwarmOrchestrator(config?: Partial<typeof CONFIG> & {
   aiReviewCallback?: AIReviewCallback;
   justificationMode?: JustificationMode;
   requireOriginalRequest?: boolean;
+  /** See the option of the same name of {@link SwarmOrchestrator} */
+  contextCheck?: ContextCheck;
 }): SwarmOrchestrator {
   if (config !== undefined && (typeof config !== 'object' || config === null || Array.isArray(config))) {
     throw new ValidationError('config must be a plain object');
   }
   if (config) {
-    const { adapters: adapterList, adapterRegistry, trustLevels, resourceProfiles, validationConfig, qualityThreshold, aiReviewCallback, justificationMode, requireOriginalRequest, ...rest } = config;
+    const { adapters: adapterList, adapterRegistry, trustLevels, resourceProfiles, validationConfig, qualityThreshold, aiReviewCallback, justificationMode, requireOriginalRequest, contextCheck, ...rest } = config;
     Object.assign(CONFIG, rest);
 
     const registry = adapterRegistry ?? new AdapterRegistry();
@@ -1825,6 +1865,7 @@ export function createSwarmOrchestrator(config?: Partial<typeof CONFIG> & {
       aiReviewCallback,
       justificationMode,
       requireOriginalRequest,
+      contextCheck,
     });
 
     // Initialize adapters if provided

@@ -289,6 +289,7 @@ export function createOrchestratorMetrics(): {
   permissionChecks: Counter;
   permissionDenials: Counter;
   injectionBlocks: Counter;
+  injectionWarnings: Counter;
   qualityRejections: Counter;
   blackboardWrites: Counter;
   activeAgents: Gauge;
@@ -305,6 +306,7 @@ export function createOrchestratorMetrics(): {
     permissionChecks: registry.counter('nai_permission_checks_total', 'Permission check requests'),
     permissionDenials: registry.counter('nai_permission_denials_total', 'Permission denials'),
     injectionBlocks: registry.counter('nai_injection_blocks_total', 'Prompt injection blocks'),
+    injectionWarnings: registry.counter('nai_injection_warnings_total', 'Tasks delivered with a prompt injection warning'),
     qualityRejections: registry.counter('nai_quality_rejections_total', 'Quality gate rejections'),
     blackboardWrites: registry.counter('nai_blackboard_writes_total', 'Blackboard write operations'),
     activeAgents: registry.gauge('nai_active_agents', 'Currently active agents'),

@@ -15,6 +15,7 @@ import { ValidationError } from './errors';
 import { checkInstruction, injectionMessage, instructionProblem } from './instruction-limit';
 import { attachRequest, detached, type OriginalRequest, type OriginalRequestStore } from './original-request';
 import { SharedBlackboard } from './shared-blackboard';
+import { checkMaterial, contextCheckOf, contextWarning, type ContextCheck, type MaterialResult } from './task-material';
 import { AuthGuardian } from './auth-guardian';
 import { CONFIG } from './orchestrator-types';
 import type {
@@ -44,6 +45,8 @@ export class TaskDecomposer {
   private systemToken: string | undefined;
   private readonly injectionShield: PromptInjectionShield;
   private readonly onInjection: ((result: PromptInjectionResult, agentId: string) => void) | undefined;
+  private readonly contextCheck: ContextCheck;
+  private readonly onMaterial: ((result: MaterialResult, agentId: string, targetAgent: string) => void) | undefined;
 
   constructor(
     blackboard: SharedBlackboard,
@@ -56,6 +59,10 @@ export class TaskDecomposer {
       injectionShield?: PromptInjectionShield;
       /** Told when an instruction is refused, with the agent that sent it */
       onInjection?: (result: PromptInjectionResult, agentId: string) => void;
+      /** What to do when `context` looks like it holds an attack (default `'flag'`) */
+      contextCheck?: ContextCheck;
+      /** Told when `context`, `constraints`, or `expectedOutput` is flagged or refused, with the sender and the agent it is for */
+      onMaterial?: (result: MaterialResult, agentId: string, targetAgent: string) => void;
     }
   ) {
     if (!blackboard || !(blackboard instanceof SharedBlackboard)) {
@@ -74,6 +81,8 @@ export class TaskDecomposer {
     this.systemToken = options?.systemToken;
     this.injectionShield = options?.injectionShield ?? new PromptInjectionShield();
     this.onInjection = options?.onInjection;
+    this.contextCheck = contextCheckOf(options?.contextCheck);
+    this.onMaterial = options?.onMaterial;
   }
 
   /**
@@ -191,6 +200,10 @@ export class TaskDecomposer {
         this.onInjection?.(injection, context.agentId);
         throw new Error(injectionMessage(injection));
       }
+      const material = checkMaterial(this.injectionShield, task.taskPayload, this.contextCheck);
+      if (material.refusal !== null || material.incomplete || material.findings.length > 0) this.onMaterial?.(material, context.agentId, task.agentType);
+      if (material.refusal !== null) throw new Error(material.refusal);
+      const warning = contextWarning(material);
 
       // Use namespace-scoped snapshot -- target agent only sees keys it's allowed to see
       const scopedSnapshot = this.blackboard.getScopedSnapshot(task.agentType);
@@ -210,6 +223,7 @@ export class TaskDecomposer {
           expectedOutput: handoff.payload.expectedOutput,
           // The agent gets its own copy, so that it cannot change what the reviewer sees.
           ...(request ? detached({ context: task.taskPayload.context, constraints: task.taskPayload.constraints, expectedOutput: task.taskPayload.expectedOutput }) : {}),
+          ...(warning ? { contextWarning: warning } : {}),
           metadata: handoff.metadata as unknown as Record<string, unknown>,
         },
         blackboardSnapshot: scopedSnapshot as Record<string, unknown>,

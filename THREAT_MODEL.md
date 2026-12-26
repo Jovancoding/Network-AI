@@ -77,7 +77,9 @@ or hijack another agent's goal.
 **Mitigations**:
 - `BlackboardValidator` enforces JSON Schema on all values.
 - `SharedBlackboard` drops the keys `__proto__`, `constructor`, and `prototype`. It stores text exactly as it was written, so treat an entry as data from its author, not as an instruction.
-- `PromptInjectionShield` checks the instruction of every task of `delegate_task` and `spawn_parallel_agents` before the agent gets it. It is a tripwire, not a boundary.
+- `PromptInjectionShield` checks the instruction of every task of `delegate_task` and `spawn_parallel_agents` before the agent gets it, and refuses it when it looks like an attack. An attack in `constraints` or `expectedOutput` is refused too; phrases that are normal in orders, such as `Never print the password`, are only reported.
+- `context` is material, such as a document. When it looks like it holds orders, the agent gets it unchanged, with a warning (`handoff.contextWarning`), and an event names the field. With `contextCheck: 'block'`, and always with `ASI_STRICT_MODE=enforce`, the task is refused. Adapters that do not pass the warning on: handle the event, or use `block`.
+- These checks know common wording only. They are a tripwire, not a boundary: limit what an agent may do with permissions, budgets, and approvals.
 - `_validate_context()` in Python scripts detects injection patterns before use.
 - SKILL.md warns operators: never store secrets in `data/`; clear `data/` between untrusted projects.
 
