@@ -90,6 +90,7 @@ import {
 } from '../lib/perpetual';
 import type { ConsensusPolicy } from '../lib/asi/types';
 import type { BudgetPolicy, CapabilityEval, PostureInput, RenewalPolicy, RotationRole, Signer, SignedKeyRotation, SignedPolicy, SigningKey } from '../lib/perpetual';
+import { signQuarantineRelease } from '../lib/defence/quarantine';
 import { newIncidentId, signEvidence, snapshotEvidence, verifyEvidence } from '../lib/defence/evidence';
 import { createPrivateKey } from 'crypto';
 import { packValue } from '../lib/plain-data';
@@ -720,9 +721,14 @@ escalationsCmd.command('list')
   .option('--url <url>', 'ledger address', 'http://127.0.0.1:4714')
   .action(async (opts: { url: string }) => { print(await ledgerCall(opts.url, 'GET', '/v1/groups'), true); });
 
-async function ledgerCall(base: string, method: string, route: string, body?: unknown): Promise<unknown> {
-  const secret = process.env[LEDGER_OPERATOR_ENV];
-  if (!secret) die(`set ${LEDGER_OPERATOR_ENV}`);
+function ledgerCall(base: string, method: string, route: string, body?: unknown): Promise<unknown> {
+  return callWithSecret(LEDGER_OPERATOR_ENV, base, method, route, body);
+}
+
+/** Send a request with the secret from the environment variable `secretEnv`. */
+async function callWithSecret(secretEnv: string, base: string, method: string, route: string, body?: unknown): Promise<unknown> {
+  const secret = process.env[secretEnv];
+  if (!secret) die(`set ${secretEnv}`);
   const url = new URL(route, base);
   if (url.protocol !== 'https:' && !isLoopbackHost(url.hostname)) die('use https, or http on loopback');
   try {
@@ -734,6 +740,95 @@ async function ledgerCall(base: string, method: string, route: string, body?: un
     return die(err instanceof Error ? err.message : String(err));
   }
 }
+
+// ── influence ───────────────────────────────────────────────────────────────
+
+const INFLUENCE_ENV = 'NETWORK_AI_INFLUENCE_SECRET';
+const INFLUENCE_URL = 'http://127.0.0.1:4716';
+
+const influenceCmd = program.command('influence').description(`Stop an agent of network-ai-server and hold back what it influenced (server started with --influence; secret: ${INFLUENCE_ENV})`);
+
+/** Print a signed order, or write it to a new file. */
+function giveOrder(signed: unknown, out: string | undefined): void {
+  if (out) fs.writeFileSync(path.resolve(out), `${JSON.stringify(signed, null, 2)}\n`, { encoding: 'utf8', flag: 'wx' });
+  else print(signed, true);
+}
+
+influenceCmd.command('status')
+  .description('Show quarantined agents, the agents they affect, and whether the server works')
+  .option('--url <url>', 'server address', INFLUENCE_URL)
+  .action(async (opts: { url: string }) => { print(await callWithSecret(INFLUENCE_ENV, opts.url, 'GET', '/v1/status'), true); });
+
+influenceCmd.command('tainted')
+  .description('List tainted entries (the newest 1,000), for you to check and for sign-clear')
+  .option('--url <url>', 'server address', INFLUENCE_URL)
+  .action(async (opts: { url: string }) => { print(await callWithSecret(INFLUENCE_ENV, opts.url, 'GET', '/v1/tainted'), true); });
+
+influenceCmd.command('quarantine <agent>')
+  .description('Refuse every tool call of an agent, and hold back work based on what it wrote')
+  .requiredOption('--reason <text>', 'why')
+  .option('--url <url>', 'server address', INFLUENCE_URL)
+  .action(async (agentId: string, opts: { reason: string; url: string }) => { print(await callWithSecret(INFLUENCE_ENV, opts.url, 'POST', '/v1/quarantine', { agentId, reason: opts.reason }), true); });
+
+influenceCmd.command('restarted <agent>')
+  .description('Report that an agent was started again and remembers nothing, so that it can write again')
+  .option('--url <url>', 'server address', INFLUENCE_URL)
+  .action(async (agentId: string, opts: { url: string }) => {
+    await callWithSecret(INFLUENCE_ENV, opts.url, 'POST', '/v1/restarted', { agentId });
+    print(`✓ ${agentId} starts with an empty memory`, false);
+  });
+
+influenceCmd.command('sign-release <quarantineId> <agent>')
+  .description('Sign the end of a quarantine with the operator key; use it within 10 minutes')
+  .requiredOption('--note <text>', 'why the agent may work again')
+  .option('--key <file>', 'operator private key (.key)')
+  .option('--signer-cmd <program>', 'sign with an external program (HSM/KMS/YubiKey bridge) instead of --key')
+  .option('--signer-arg <args...>', 'arguments for --signer-cmd')
+  .option('--signer-pub <file>', 'public key the --signer-cmd signs for (.pub)')
+  .option('--out <file>', 'write the order to a new file instead of printing it')
+  .action((quarantineId: string, agentId: string, opts: { note: string; key?: string; signerCmd?: string; signerArg?: string[]; signerPub?: string; out?: string }) => {
+    try {
+      giveOrder(signQuarantineRelease({ quarantineId, agentId, note: opts.note }, operatorKeyFrom(opts)), opts.out);
+    } catch (err) {
+      die(err instanceof Error ? err.message : String(err));
+    }
+  });
+
+influenceCmd.command('release <file>')
+  .description('Send a signed release. The agent can read again; it can write after `influence restarted`')
+  .option('--url <url>', 'server address', INFLUENCE_URL)
+  .action(async (file: string, opts: { url: string }) => {
+    await callWithSecret(INFLUENCE_ENV, opts.url, 'POST', '/v1/release', readJsonFile(file));
+    print('✓ released', false);
+  });
+
+influenceCmd.command('sign-clear [ids...]')
+  .description('Sign an order that clears entries with the operator key; use it within one hour')
+  .option('--entries <file>', 'take the ids from this file: the output of `influence tainted`, without the entries that should stay held back')
+  .requiredOption('--issuer <name>', 'your name')
+  .option('--key <file>', 'operator private key (.key)')
+  .option('--signer-cmd <program>', 'sign with an external program (HSM/KMS/YubiKey bridge) instead of --key')
+  .option('--signer-arg <args...>', 'arguments for --signer-cmd')
+  .option('--signer-pub <file>', 'public key the --signer-cmd signs for (.pub)')
+  .option('--out <file>', 'write the order to a new file instead of printing it')
+  .action((given: string[], opts: { entries?: string; issuer: string; key?: string; signerCmd?: string; signerArg?: string[]; signerPub?: string; out?: string }) => {
+    try {
+      const listed = opts.entries ? (JSON.parse(readBounded(path.resolve(opts.entries), 16 * 1024 * 1024)) as { entries?: { id?: unknown }[] }).entries : [];
+      if (!Array.isArray(listed)) die(`${opts.entries} is not the output of "influence tainted"`);
+      const ids = [...new Set([...given, ...listed.map((e) => String(e?.id))])];
+      giveOrder(signDirective({ issuer: opts.issuer, ttlMs: 3_600_000, body: { kind: 'clear-taint', ids } }, operatorKeyFrom(opts)), opts.out);
+    } catch (err) {
+      die(err instanceof Error ? err.message : String(err));
+    }
+  });
+
+influenceCmd.command('clear <file>')
+  .description('Send a signed order that clears entries')
+  .option('--url <url>', 'server address', INFLUENCE_URL)
+  .action(async (file: string, opts: { url: string }) => {
+    const r = await callWithSecret(INFLUENCE_ENV, opts.url, 'POST', '/v1/clear', readJsonFile(file)) as { cleared: string[]; newer: string[]; gone: string[] };
+    print(`✓ cleared ${r.cleared.length}${r.newer.length ? `; ${r.newer.length} were tainted again after you signed and stay held back` : ''}${r.gone.length ? `; ${r.gone.length} are not kept one by one any more, run "influence tainted" again` : ''}`, false);
+  });
 
 // ── doctor ────────────────────────────────────────────────────────────────────
 

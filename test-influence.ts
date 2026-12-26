@@ -15,7 +15,7 @@ import { FileBackend } from './lib/blackboard-backend';
 import { QuarantineManager, signQuarantineRelease } from './lib/defence';
 import {
   DirectiveVerifier, EscalationLedger, escalationSection, escalationSectionNote, governanceView, lineageEntryId, LineageTracker, MemoryIntegrityCheck, MonitorPanel, readEscalationSections, signDirective,
-  type EscalationReport, type LineageEvent, type MonitorFlag, type PanelMonitor,
+  type EscalationReport, type LineageEntry, type LineageEvent, type MonitorFlag, type PanelMonitor,
 } from './lib/governance';
 import { LockedBlackboard, TaintedWriteError } from './lib/locked-blackboard';
 import { BlackboardMCPTools } from './lib/mcp-blackboard-tools';
@@ -128,7 +128,135 @@ async function testLineage(): Promise<void> {
   small.readEntry('b', e('bad', 'mallory'));
   small.taintAgent('mallory');
   for (let i = 0; i < 500; i++) small.wroteEntry('c', e(`k${i}`, 'c'));
-  assert(small.tainted().length === 1 && small.commitProblem('b') !== null && forgotten.some((x) => x.action === 'forgotten'), 'with little memory, old untainted entries are forgotten and reported, tainted ones are kept');
+  assert(small.tainted().length === 1 && small.commitProblem('b') !== null && forgotten.some((x) => x.action === 'merged'), 'with little memory, old untainted entries are merged and reported, tainted ones are kept');
+
+  // Whoever is held back with much memory is held back with little memory as well, also after a restart.
+  let missed = 0;
+  let checked = 0;
+  let sizes = 0;
+  for (let round = 0; round < 40; round++) {
+    let seed = round * 7919 + 1;
+    const rnd = (k: number): number => { seed = (seed * 48_271) % 2_147_483_647; return seed % k; };
+    const exact = new LineageTracker({ maxNodes: 100_000 });
+    let little = new LineageTracker({ maxNodes: 100 });
+    const agents = ['a', 'b', 'c', 'd', 'e', 'f', 'g', 'h'];
+    const written: LineageEntry[] = [];
+    for (let i = 0; i < 700; i++) {
+      const who = agents[rnd(1 + (i % agents.length))]!;
+      const act = rnd(20);
+      if (act < 9 && written.length > 0) { const x = written[rnd(written.length)]!; for (const t of [exact, little]) t.readEntry(who, x); }
+      else if (act < 19 || i < 100) { const x = e(`k${i}`, who); written.push(x); for (const t of [exact, little]) t.wroteEntry(who, x); }
+      else for (const t of [exact, little]) t.startContext(who);
+      if (i % 200 === 199) { const next = new LineageTracker({ maxNodes: 100 }); next.restoreState(little.exportState()); little = next; }
+      if (i === 500) for (const t of [exact, little]) t.taintAgent(agents[round % agents.length]!);
+      if (i >= 500 && i % 20 === 0) {
+        for (const a of agents) { checked++; if (exact.commitProblem(a) !== null && little.commitProblem(a) === null) missed++; }
+        for (const x of written) if (exact.taintOfEntry(x) !== null && little.taintOfEntry(x) === null) missed++;
+      }
+    }
+    sizes = Math.max(sizes, little.exportState().nodes.length);
+  }
+  assert(missed === 0 && checked > 3_000, 'merging never loses influence', `${missed} missed`);
+  // The same with orders that clear everything between two quarantines.
+  missed = 0;
+  checked = 0;
+  for (let round = 0; round < 60; round++) {
+    let seed = round * 6_007 + 3;
+    const rnd = (k: number): number => { seed = (seed * 48_271) % 2_147_483_647; return seed % k; };
+    const exact = new LineageTracker({ maxNodes: 100_000, directives });
+    let little = new LineageTracker({ maxNodes: 100, directives });
+    const agents = ['a', 'b', 'c', 'd', 'e', 'f'];
+    const written: LineageEntry[] = [];
+    for (let i = 0; i < 900; i++) {
+      const who = agents[rnd(agents.length)]!;
+      if (rnd(12) === 0 && written.length > 0) { const x = written[rnd(written.length)]!; for (const t of [exact, little]) t.readEntry(who, x); }
+      else { const x = e(`k${i}`, who); written.push(x); for (const t of [exact, little]) t.wroteEntry(who, x); }
+      if (i === 450) for (const t of [exact, little]) t.taintAgent(agents[round % 6]!);
+      if (i === 600) for (const t of [exact, little]) {
+        t.releaseAgent(agents[round % 6]!);
+        t.clear(clearOrder(t.tainted().map((x) => x.id)));
+        for (const a of agents) t.startContext(a);
+      }
+      if (i === 620) { const next = new LineageTracker({ maxNodes: 100, directives }); next.restoreState(little.exportState()); little = next; }
+      if (i === 750) for (const t of [exact, little]) t.taintAgent(agents[(round + 1) % 6]!);
+      if (i >= 750 && i % 10 === 0) {
+        for (const a of agents) { checked++; if (exact.commitProblem(a) !== null && little.commitProblem(a) === null) missed++; }
+        for (const x of written) if (exact.taintOfEntry(x) !== null && little.taintOfEntry(x) === null) missed++;
+      }
+    }
+  }
+  assert(missed === 0 && checked > 3_000, 'also not after an operator cleared entries', `${missed} missed`);
+  const again = new LineageTracker({ maxNodes: 100, directives });
+  again.wroteEntry('eve', e('evil', 'eve'));
+  again.readEntry('ben', e('evil', 'eve'));
+  again.wroteEntry('ben', e('summary', 'ben'));
+  for (let i = 0; i < 150; i++) again.wroteEntry('ben', e(`x${i}`, 'ben'));
+  again.taintAgent('ben');
+  again.readEntry('cat', e('summary', 'ben'));
+  again.clear(clearOrder(again.tainted().map((x) => x.id)));
+  again.releaseAgent('ben');
+  const copied = new LineageTracker({ maxNodes: 100 });
+  copied.restoreState(again.exportState());
+  copied.readEntry('dan', e('summary', 'ben'));
+  copied.taintAgent('eve');
+  assert(copied.commitProblem('cat') !== null && copied.commitProblem('dan') !== null && copied.taintOfEntry(e('summary', 'ben')) !== null, 'a merged entry that was read, cleared, and read again keeps its origin');
+  const flood = new LineageTracker({ maxNodes: 1_000 });
+  flood.wroteEntry('mallory', e('bad', 'mallory'));
+  flood.readEntry('b', e('bad', 'mallory'));
+  flood.wroteEntry('c', e('c1', 'c'));
+  flood.readEntry('d', e('c1', 'c'));
+  for (let i = 0; i < 5_000; i++) flood.wroteEntry('mallory', e(`x${i}`, 'mallory'));
+  const labels = flood.exportState().nodes.filter((x) => x.author === 'c').map((x) => x.label);
+  assert(flood.exportState().nodes.length <= 1_001 && labels.join() === 'c1', 'an agent that writes a lot blurs only its own trail', labels.join());
+  flood.taintAgent('mallory');
+  flood.readEntry('late', e('bad', 'mallory'));
+  assert(flood.commitProblem('b') !== null && flood.commitProblem('late') !== null && flood.commitProblem('d') === null, 'and cannot erase it');
+  const many = new LineageTracker({ maxNodes: 100, onEvent: (x) => forgotten.push(x) });
+  for (let i = 0; i < 5_000; i++) { many.startContext('reader'); many.wroteEntry(`agent${i}`, e('k', `agent${i}`, i)); many.readEntry('reader', e('k', `agent${i}`, i)); }
+  const st = many.exportState();
+  assert(st.nodes.length < 300 && st.contexts.length < 500 && forgotten.some((x) => x.action === 'forgotten'), 'the memory stays small with any number of authors and restarts', `${st.nodes.length} ${st.contexts.length}`);
+  const wide = new LineageTracker({ maxNodes: 1_000 });
+  for (let i = 0; i < 900; i++) { wide.wroteEntry('w', e(`k${i}`, 'w')); for (let a = 0; a < 100; a++) wide.readEntry(`r${a}`, e(`k${i}`, 'w')); }
+  const pairs = wide.exportState().contexts.reduce((sum, c) => sum + c.known.length, 0);
+  assert(pairs < 50_000, 'and with many readers', String(pairs));
+  wide.taintAgent('w');
+  assert(wide.affected().length === 100, 'who are all still traced');
+  const bad = new LineageTracker({ maxNodes: 1_000, directives });
+  for (let i = 0; i < 900; i++) bad.wroteEntry('w', e(`k${i}`, 'w'));
+  bad.taintAgent('w');
+  for (let i = 0; i < 900; i++) for (let a = 0; a < 200; a++) bad.readEntry(`r${a}`, e(`k${i}`, 'w'));
+  const held = bad.exportState();
+  assert(held.contexts.reduce((sum, c) => sum + c.known.length, 0) < 80_000 && bad.affected().length === 200 && bad.taintedCount === held.nodes.filter((x) => x.taint).length, 'also when all of it is tainted', String(held.contexts.reduce((sum, c) => sum + c.known.length, 0)));
+  bad.clear(clearOrder(bad.tainted().map((x) => x.id)));
+  assert(bad.taintedCount === 0 && bad.affected().length === 0, 'and it can still be cleared');
+
+  let clock = Date.now() - 60_000;
+  const late = new LineageTracker({ maxNodes: 1_000, directives, now: () => clock });
+  for (let i = 0; i < 900; i++) late.wroteEntry('w', e(`k${i}`, 'w'));
+  late.taintAgent('w');
+  const readAll = (from: number, to: number): void => { for (let i = 0; i < 900; i++) for (let a = from; a < to; a++) late.readEntry(`r${a}`, e(`k${i}`, 'w')); };
+  readAll(0, 90);
+  const listed = late.tainted();
+  const left = listed.find((x) => x.kind === 'entry')!;
+  const first = listed.filter((x) => x.kind === 'earlier').map((x) => x.id);
+  late.readEntry('victim', e(left.label, 'w'));
+  const early = clearOrder(first);
+  clock = Date.now() + 5_000;
+  readAll(90, 250);
+  const result = late.clear(early);
+  assert(first.length === 1 && !late.tainted().some((x) => x.id === left.id) && result.newer.length === 1 && late.commitProblem('victim') !== null, 'an order does not clear what was merged into an entry after you signed it', JSON.stringify([first.length, result]));
+  assert(late.clear(clearOrder([left.id])).gone.length === 1, 'and says when an entry is no longer kept by itself');
+
+  const cycles: LineageEvent[] = [];
+  const often = new LineageTracker({ maxNodes: 100, directives, onEvent: (x) => cycles.push(x) });
+  for (let round = 0; round < 40; round++) {
+    for (const a of ['a', 'b', 'c']) often.taintAgent(a);
+    for (let i = 0; i < 150; i++) often.wroteEntry(['a', 'b', 'c'][i % 3]!, e(`k${i}`, ['a', 'b', 'c'][i % 3]!, round));
+    for (const a of ['a', 'b', 'c']) { often.releaseAgent(a); often.startContext(a); }
+    for (let i = 0; i < 150; i++) often.wroteEntry(['a', 'b', 'c'][i % 3]!, e(`x${i}`, ['a', 'b', 'c'][i % 3]!, round));
+    often.clear(clearOrder(often.tainted().map((x) => x.id)));
+  }
+  assert(often.exportState().nodes.filter((x) => x.kind === 'earlier').length <= 6 && !cycles.some((x) => x.action === 'forgotten'), 'many quarantines leave nothing behind that has to be forgotten', String(often.exportState().nodes.filter((x) => x.kind === 'earlier').length));
 }
 
 async function testAttempts(): Promise<void> {

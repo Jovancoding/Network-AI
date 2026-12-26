@@ -1225,7 +1225,7 @@ export class SwarmOrchestrator implements OpenClawSkill {
 export default SwarmOrchestrator;
 
 // Named exports for direct usage (re-exported from extracted modules)
-export { SharedBlackboard } from './lib/shared-blackboard';
+export { SharedBlackboard, storedBlackboardKey } from './lib/shared-blackboard';
 export { AuthGuardian } from './lib/auth-guardian';
 export type { JustificationMode } from './lib/auth-guardian';
 export { TaskDecomposer } from './lib/task-decomposer';
@@ -1885,6 +1885,8 @@ export {
 export type { McpToolProvider, McpSseServerOptions } from './lib/mcp-transport-sse';
 
 // Fixed agent identities for MCP connections
+export { InfluenceFileInUseError, InfluenceRefusedError, McpInfluence, startInfluenceServer } from './lib/mcp-influence';
+export type { InfluenceBridge, InfluenceEvent, InfluenceServerOptions, InfluenceStatus, McpInfluenceOptions } from './lib/mcp-influence';
 export { McpIdentityRegistry, bindMcpIdentity, loadMcpAgents, mcpAgentIdentity } from './lib/mcp-identity';
 export type { McpAgentCredential, McpAgentIdentity, McpCaller } from './lib/mcp-identity';
 

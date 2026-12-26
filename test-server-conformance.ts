@@ -39,6 +39,7 @@ import { DirectiveVerifier, EscalationLedger, startEscalationServer } from './li
 import { LegacyMediator } from './lib/legacy-shield';
 import { DashboardServer } from './lib/dashboard-server';
 import { WorkTreeDashboard } from './lib/work-tree-dashboard';
+import { McpInfluence, startInfluenceServer } from './lib/mcp-influence';
 import { McpSseServer } from './lib/mcp-transport-sse';
 import { McpStreamableServer } from './lib/mcp-transport-http';
 import { TopologyTracker } from './lib/topology';
@@ -312,6 +313,21 @@ const TABLE: Entry[] = [
     probe: (port, h) => request(port, 'POST', '/v1/reports', h, '{"id":"conformance-report-1","kind":"probe","severity":"low","subject":"x","summary":"x"}'),
     refused: reject401,
     big: (port, auth) => oversized(port, 'POST', '/v1/reports', 400_000, auth),
+  },
+  {
+    file: 'mcp-influence.ts', name: 'InfluenceServer',
+    async start() {
+      const influence = new McpInfluence({ file: path.join(fs.mkdtempSync(path.join(os.tmpdir(), 'nai-conf-')), 'influence.jsonl'), create: true, agents: ['ann'], operatorPublicKey: generateSigningKeyPair().publicKey, readEntry: () => null });
+      const key = secret();
+      const server = startInfluenceServer(influence, { port: 0, secret: key });
+      await listening(server);
+      return { server, auth: { Authorization: `Bearer ${key}` }, stop: async () => { await new Promise<void>((r) => server.close(() => r())); influence.close(); } };
+    },
+    // It has no option for another host (test-mcp-influence.ts checks the address), so this only tries it without a secret.
+    openBind: async () => startInfluenceServer({} as McpInfluence, { port: 0, secret: '' }),
+    probe: (port, h) => request(port, 'POST', '/v1/quarantine', h, '{"agentId":"ann","reason":"probe"}'),
+    refused: reject401,
+    big: (port, auth) => oversized(port, 'POST', '/v1/quarantine', 1_200_000, auth),
   },
 ];
 

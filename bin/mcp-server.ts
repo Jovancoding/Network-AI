@@ -55,6 +55,12 @@ import { ContextMcpTools } from '../lib/mcp-tools-context';
 import { PACKAGE_VERSION } from '../lib/package-version';
 import { handleWithIdentity, loadMcpAgents, mcpAgentIdentity } from '../lib/mcp-identity';
 import type { McpAgentCredential, McpAgentIdentity } from '../lib/mcp-identity';
+import { InfluenceFileInUseError, McpInfluence, startInfluenceServer, type InfluenceEvent, type McpInfluenceOptions } from '../lib/mcp-influence';
+import type { LineageEntry } from '../lib/governance/lineage';
+import type { PublicKeyLike } from '../lib/pq-crypto';
+import { BlackboardMCPTools } from '../lib/mcp-blackboard-tools';
+import { readPublicKey } from '../lib/perpetual';
+import { createHash } from 'crypto';
 
 // ============================================================================
 // ARGUMENT PARSING
@@ -77,15 +83,20 @@ interface ServerArgs {
   agent?: string;
   agentTools?: string;
   agentsFile?: string;
+  influence?: string;
+  influenceNew: boolean;
+  influencePort: number;
+  operatorPub?: string;
   help: boolean;
 }
 
 /** Flags that take a value, also written as `--flag=value` */
 const VALUE_FLAGS: ReadonlySet<string> = new Set([
   '--port', '--host', '--board', '--ceiling', '--audit-log', '--heartbeat', '--secret', '--agent', '--agent-tools', '--agents-file',
+  '--influence', '--influence-port', '--operator-pub',
 ]);
 /** Flags that decide who may do what: a missing value must stop the server, not be guessed */
-const IDENTITY_FLAGS: ReadonlySet<string> = new Set(['--secret', '--agent', '--agent-tools', '--agents-file']);
+const IDENTITY_FLAGS: ReadonlySet<string> = new Set(['--secret', '--agent', '--agent-tools', '--agents-file', '--influence', '--influence-port', '--operator-pub']);
 
 /**
  * Split `--flag=value`. Refuse a flag that would swallow the next one as its
@@ -98,7 +109,7 @@ function normalizeArgs(argv: readonly string[]): string[] {
     const arg = argv[i]!;
     const eq = arg.indexOf('=');
     const flag = arg.startsWith('--') && eq > 0 ? arg.slice(0, eq) : arg;
-    if (/^-+agent/i.test(flag) && !IDENTITY_FLAGS.has(flag)) throw new Error(`unknown option ${flag}`);
+    if (/^-+(agent|influence|operator)/i.test(flag) && !IDENTITY_FLAGS.has(flag) && arg !== '--influence-new') throw new Error(`unknown option ${flag}`);
     if (!VALUE_FLAGS.has(flag)) { out.push(arg); continue; }
     const value = flag === arg ? argv[++i] : arg.slice(eq + 1);
     if ((value === undefined && IDENTITY_FLAGS.has(flag)) || (flag === arg && value?.startsWith('--'))) throw new Error(`${flag} needs a value`);
@@ -124,6 +135,8 @@ function parseArgs(argv: string[]): ServerArgs {
     auditLog: './data/audit_log.jsonl',
     heartbeat: 15000,
     stdio: false,
+    influenceNew: false,
+    influencePort: 4716,
     // Load from env var first; CLI flag overrides
     secret: process.env['NETWORK_AI_MCP_SECRET'] ?? '',
     help: false,
@@ -143,6 +156,10 @@ function parseArgs(argv: string[]): ServerArgs {
       case '--agent':       args.agent = next ?? ''; i++; break;
       case '--agent-tools': args.agentTools = next ?? ''; i++; break;
       case '--agents-file': args.agentsFile = next ?? ''; i++; break;
+      case '--influence':      args.influence = next ?? ''; i++; break;
+      case '--influence-new':  args.influenceNew = true; break;
+      case '--influence-port': args.influencePort = Number(next); i++; break;
+      case '--operator-pub':   args.operatorPub = next ?? ''; i++; break;
       case '--no-budget':    args.noBudget = true; break;
       case '--no-token':     args.noToken = true; break;
       case '--no-extended':  args.noExtended = true; break;
@@ -150,6 +167,7 @@ function parseArgs(argv: string[]): ServerArgs {
       case '--no-audit':     args.noAudit = true; break;
       case '--stdio':          args.stdio = true; break;
       case '--help': case '-h': args.help = true; break;
+      default: process.stderr.write(`[network-ai-server] ${arg?.startsWith('-') ? `Unknown option ignored: ${JSON.stringify(arg.split('=')[0]!.slice(0, 100))}` : 'A value without an option was ignored'}\n`); // The value could be a secret
     }
   }
   return args;
@@ -170,6 +188,12 @@ Options:
   --agent-tools <a,b>  Stdio mode: tools that --agent may use (default: all)
   --agents-file <path> SSE mode: one secret and fixed name per agent, in place of --secret
                        JSON: [{ "agentId": "...", "secretSha256": "...", "tools": ["..."] }]
+  --influence <file>   With --agents-file: record which agent read what, so that you can quarantine an agent
+                       and hold back what it influenced. Needs --operator-pub and the environment variable
+                       NETWORK_AI_INFLUENCE_SECRET (at least 32 characters). Commands: network-ai influence
+  --influence-new      First start: create that file
+  --influence-port <n> Port for your commands, on this computer only (default: 4716)
+  --operator-pub <path> Your public key; it checks releases and orders to clear entries
   --board <name>       Named blackboard to expose (default: main)
   --ceiling <n>        Budget token ceiling (default: 1000000)
   --audit-log <path>   Audit log path (default: ./data/audit_log.jsonl)
@@ -246,6 +270,33 @@ async function runStdio(combined: McpCombinedBridge, identity: McpAgentIdentity 
   });
 }
 
+/** Open the record. After a crash the lock of the last run needs up to a minute to expire. */
+async function openInfluence(options: McpInfluenceOptions): Promise<McpInfluence> {
+  for (let tries = 0; ; tries++) {
+    try {
+      return new McpInfluence(options);
+    } catch (err) {
+      if (!(err instanceof InfluenceFileInUseError) || tries >= 14) throw err;
+      if (tries === 0) console.log(`[network-ai-server] ${err.message}; waiting`);
+      await new Promise((r) => setTimeout(r, 5_000));
+    }
+  }
+}
+
+/** One line for each event. An agent that keeps trying to write appears once a minute. */
+function influenceLog(): (e: InfluenceEvent) => void {
+  const refused = new Map<string, number>();
+  return (e) => {
+    if (e.type === 'lineage' && e.action === 'refused') {
+      if (e.at - (refused.get(e.agentId ?? '') ?? -Infinity) < 60_000) return;
+      refused.set(e.agentId ?? '', e.at);
+    }
+    const what = e.type === 'lineage' ? `${e.action} ${e.count} entries` : e.type;
+    const reason = 'reason' in e && e.reason !== undefined ? ` ${JSON.stringify(e.reason)}` : '';
+    process.stderr.write(`[network-ai-server] influence: ${what}${'agentId' in e && e.agentId ? ` (${e.agentId})` : ''}${reason}\n`);
+  };
+}
+
 // ============================================================================
 // MAIN
 // ============================================================================
@@ -266,6 +317,8 @@ async function main(): Promise<void> {
 
   let identity: McpAgentIdentity | null = null;
   let agents: McpAgentCredential[] | undefined;
+  let influenceSecret = '';
+  let operatorKey: PublicKeyLike | undefined;
   try {
     if (args.stdio && args.agentsFile !== undefined) throw new Error('--agents-file is for SSE mode; with --stdio use --agent <name>');
     if (!args.stdio && args.agent !== undefined) throw new Error('--agent is for --stdio; in SSE mode use --agents-file <path>');
@@ -276,6 +329,20 @@ async function main(): Promise<void> {
     if (args.agentsFile !== undefined) {
       if (args.secret) throw new Error('use either --agents-file or a shared secret (--secret, NETWORK_AI_MCP_SECRET), not both');
       agents = loadMcpAgents(args.agentsFile);
+    }
+    if (args.influence === undefined) {
+      const extra = args.influenceNew ? '--influence-new' : args.operatorPub !== undefined ? '--operator-pub' : process.argv.some((a) => a.startsWith('--influence-port')) ? '--influence-port' : null;
+      if (extra) throw new Error(`${extra} needs --influence <file>`);
+    } else {
+      if (args.influence === '') throw new Error('--influence needs a file');
+      if (!agents) throw new Error('--influence needs --agents-file: without a fixed name for every agent, the record would prove nothing');
+      if (!args.operatorPub) throw new Error('--influence needs --operator-pub <path>');
+      if (!Number.isInteger(args.influencePort) || args.influencePort < 1 || args.influencePort > 65_535 || args.influencePort === args.port) throw new Error('--influence-port must be a free port from 1 to 65535, not the one for agents');
+      influenceSecret = process.env['NETWORK_AI_INFLUENCE_SECRET'] ?? '';
+      if (!/^[\x21-\x7e]{32,}$/.test(influenceSecret)) throw new Error('set NETWORK_AI_INFLUENCE_SECRET (at least 32 characters, without spaces)');
+      const digest = createHash('sha256').update(influenceSecret).digest('hex');
+      if (agents.some((a) => a.secretSha256?.toLowerCase() === digest)) throw new Error('an agent has the same secret as NETWORK_AI_INFLUENCE_SECRET');
+      operatorKey = readPublicKey(args.operatorPub);
     }
   } catch (err) {
     process.stderr.write(`[network-ai-server] ERROR: ${err instanceof Error ? err.message : String(err)}\n`);
@@ -299,10 +366,19 @@ async function main(): Promise<void> {
     orchestrator.getBlackboard(args.board) as unknown as IdentityRegisteringBlackboard,
   );
 
+  // Optional: record influence between agents
+  const influence = args.influence !== undefined && agents && operatorKey
+    ? await openInfluence({
+      file: args.influence, create: args.influenceNew, agents: agents.map((a) => a.agentId), operatorPublicKey: operatorKey,
+      readEntry: (key) => blackboard.read(key) as LineageEntry | null, onEvent: influenceLog(),
+    })
+    : null;
+  const lineage = influence ? { lineage: influence.lineage } : {};
+
   // --------------------------------------------------------------------------
   // 2. Create MCP bridge for blackboard tools (5 tools)
   // --------------------------------------------------------------------------
-  const blackboardBridge = new McpBlackboardBridge(blackboard, { name: args.board });
+  const blackboardBridge = new McpBlackboardBridge(new BlackboardMCPTools(blackboard, lineage), { name: args.board });
   const blackboardAdapter = new McpBlackboardBridgeAdapter(blackboardBridge);
 
   // --------------------------------------------------------------------------
@@ -359,6 +435,7 @@ async function main(): Promise<void> {
     controlTools = new ControlMcpTools({
       config: configProxy,
       blackboard: blackboard as unknown as import('../lib/mcp-tools-control').IControlBlackboard,
+      ...lineage,
     });
 
     console.log(`[network-ai-server] Control tools: config (2), agent (3), fsm (1), info (1)`);
@@ -376,6 +453,7 @@ async function main(): Promise<void> {
   // (lexical ranking out of the box; embed a SemanticMemory for semantic mode)
   const contextTools = new ContextMcpTools({
     blackboard: blackboard as unknown as import('../lib/mcp-blackboard-tools').IBlackboard,
+    ...lineage,
   });
   combined.register(contextTools);
   console.log(`[network-ai-server] Context tools: context_pack, blackboard_search (lexical mode)`);
@@ -405,7 +483,14 @@ async function main(): Promise<void> {
     process.exit(1);
   }
 
-  const server = new McpSseServer(combined, {
+  // The operator's door opens first, so that agents are never served without it.
+  const door = influence ? startInfluenceServer(influence, { port: args.influencePort, secret: influenceSecret }) : null;
+  if (door) {
+    await new Promise<void>((ready, failed) => { door.once('listening', ready); door.once('error', failed); });
+    console.log(`[network-ai-server] Influence is recorded in ${args.influence}; your commands go to 127.0.0.1:${args.influencePort}`);
+  }
+
+  const server = new McpSseServer(influence ? influence.protect(combined) : combined, {
     port: args.port,
     host: args.host,
     heartbeatMs: args.heartbeat,
@@ -431,7 +516,9 @@ async function main(): Promise<void> {
   // --------------------------------------------------------------------------
   const shutdown = async (signal: string): Promise<void> => {
     console.log(`\n[network-ai-server] Received ${signal} — shutting down...`);
+    door?.close();
     await server.close();
+    influence?.close();
     console.log('[network-ai-server] Server stopped. Goodbye.\n');
     process.exit(0);
   };

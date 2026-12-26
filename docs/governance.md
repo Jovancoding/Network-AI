@@ -113,11 +113,43 @@ const quarantine = new QuarantineManager({ lineage, operatorPublicKey });
 - Nobody else is stopped automatically. `lineage.affected()` lists the agents that read tainted material, and pausing them is your decision.
 - Such an agent can commit again when you clear what it read, or when it starts again with an empty context. Whatever starts your agents then calls `lineage.startContext(agentId)`. Agents must not be able to call it.
 - Only an operator-signed order clears taint, for the entries and messages it names: `signDirective({ issuer, ttlMs, body: { kind: 'clear-taint', ids } }, operatorKey)` and `lineage.clear(order)`. Each order works once, is valid for at most a day, and does not cover what was tainted again after you signed it. A release from quarantine clears nothing, and the agent needs a new context before it can commit. The times of your machine and the tracker's are compared, so keep both clocks right: when yours is behind, an order may clear nothing.
-- Keep `exportState()` across restarts. Beyond `maxNodes` (200,000) the oldest untainted entries are forgotten, which is reported as `forgotten`. Tainted and recent ones are kept, so the tracker can grow beyond that (`large`).
+- Keep `exportState()` across restarts. Beyond `maxNodes` (200,000) the oldest untainted entries of the authors with the most are merged into one for each author (`merged`). They are still traced, but whoever read one of them counts as having read all. Tainted and recent ones are kept, so the tracker can grow beyond that (`large`). With more authors than an eighth of `maxNodes`, the oldest of these are forgotten (`forgotten`).
 - Names have to be certain: give the board an `identity` authenticator, so that agents propose with `proposeAs()` and read with `readAs()`, and let the MCP server authenticate `agent_id`. Keep `write()`, `read()`, `getSnapshot()`, and `listPendingChanges()` away from agents: they record nobody.
-- `ContextMcpTools` takes `lineage` too. The ready-made MCP server (`network-ai-server`) has no option for it yet; build your own with these classes.
+- `ContextMcpTools` takes `lineage` too. The ready-made MCP server does all of this with one option, see below.
 
 Use one tracker for everything that belongs together. Agents in other processes need to go through a shared board, message channel, or MCP server that has it.
+
+### On `network-ai-server`
+
+The server can record influence between the agents that connect to it, and refuse work based on an agent that you quarantined. It is off by default. You need a file with a fixed name and secret for each agent (`--agents-file`, see the README) and your operator key pair (`network-ai perpetual keygen`).
+
+```bash
+export NETWORK_AI_INFLUENCE_SECRET="$(openssl rand -hex 32)"   # yours only, at least 32 characters
+network-ai-server --agents-file agents.json --influence /srv/operator/influence.jsonl --influence-new --operator-pub operator.pub
+```
+
+`--influence-new` creates the file and is for the first start only. Later, leave it out: a missing or damaged file is then an error, because the quarantines in it would be forgotten.
+
+| Command (`network-ai influence …`) | What it does |
+|---|---|
+| `quarantine <agent> --reason <text>` | Refuses every tool call of the agent, and holds back whoever read what it wrote |
+| `status` | Quarantined agents, and the agents they affect |
+| `tainted` | The entries concerned, with their ids |
+| `sign-release <quarantineId> <agent> --note <text> --key <file> --out <file>`, then `release <file>` | Ends a quarantine |
+| `sign-clear --entries <file> --issuer <name> --key <file> --out <file>`, then `clear <file>` | Clears entries you checked. `<file>` is the output of `tainted` without the entries that should stay held back |
+| `restarted <agent>` | You started the agent again with an empty memory, so what it read before no longer counts |
+
+- Only you can quarantine an agent. The server does not look for compromised agents.
+- An agent that read tainted material can still read, but not write. It can write again after `clear`, or after `restarted`. A released agent needs `restarted` as well.
+- An FSM with a tainted state cannot be changed until you clear that entry.
+- The commands go to a port of their own (`--influence-port`, default 4716) that only this computer can reach. Agents must not have the secret, the private key, or access to the file. An agent on the same computer cannot use the port, but it can block it with many connections, so run agents elsewhere or under a firewall rule if that matters.
+- The file is written before an agent gets its answer. When that fails, for example because the disk is full, the server refuses every tool call until you restart it. If that happens during one of your commands, the command says that the order was not kept: give it again after the restart. The file holds names, keys, and times of entries, and your reasons, but not what the entries say.
+- After a crash, the server waits up to a minute until the lock of the last run has expired.
+- With `--influence`, tasks, stop records, and FSM entries carry the name of the agent that made them instead of `mcp-control`, `agent_list` shows only stops that could be written, and `context_pack` counts the entries it left out (`excluded_count`) without naming them.
+- The server keeps 50,000 entries one by one. Older ones are merged by author, so after a long time a quarantine can hold back more agents than necessary, but not fewer. In `tainted` such a line has the kind `earlier`, and clearing it clears everything merged for that author, also for agents that read an entry which you left out. Leave it out too when you are not sure.
+- **Limits.** Only the blackboard, context, FSM, and agent tools are followed. What agents pass on through budgets, the configuration, the audit log, `blackboard_exists`, or outside of this server is not. Tasks and stop records from before you turned this on do not say who wrote them, so start with an empty board or check those yourself. `blackboard_list` returns every value, so it counts as reading all of them. `--stdio` is not supported, because there each agent has a server of its own.
+
+To add it to your own server, use `McpInfluence` and `startInfluenceServer`.
 
 ## Checking the monitors
 

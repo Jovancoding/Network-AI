@@ -50,6 +50,13 @@ export interface QuarantineRecord extends QuarantineTarget {
   releasedBy?: string;
 }
 
+/** Persisted {@link QuarantineManager} state. */
+export interface QuarantineState {
+  v: 'nai-quarantines-v1';
+  records: QuarantineRecord[];
+  usedNonces: string[];
+}
+
 /** Event for the audit trail / SIEM. */
 export interface QuarantineEvent {
   action: 'quarantine' | 'release' | 'release-refused';
@@ -213,6 +220,36 @@ export class QuarantineManager {
     if (o.freeze) await run('freeze', () => o.freeze!(t));
     this.emit({ action: 'quarantine', id: rec.id, agentId: t.agentId, ...(t.runId ? { runId: t.runId } : {}), at: rec.at, reason, steps: [...rec.steps] });
     return rec;
+  }
+
+  /** Plain data to keep across a restart. */
+  exportState(): QuarantineState {
+    return JSON.parse(JSON.stringify({ v: 'nai-quarantines-v1', records: [...this.records.values()], usedNonces: [...this.usedNonces] })) as QuarantineState;
+  }
+
+  /**
+   * Continue from {@link exportState}. Only on a new manager. It restores the
+   * decisions, not the steps: put the governor halt, lease, or egress block
+   * back yourself when these do not keep their own state.
+   */
+  restoreState(input: QuarantineState): void {
+    if (this.records.size > 0) throw new Error('QuarantineManager.restoreState: the manager is already in use');
+    const s = JSON.parse(JSON.stringify(input)) as QuarantineState;
+    const text = (v: unknown): v is string => typeof v === 'string' && v.length <= 512;
+    const active = new Map<string, string>();
+    const ok = s?.v === 'nai-quarantines-v1' && Array.isArray(s.records) && Array.isArray(s.usedNonces) && s.usedNonces.every((n) => typeof n === 'string' && /^[0-9a-f]{32}$/.test(n))
+      && s.records.every((r) => {
+        if (!r || typeof r.id !== 'string' || !QID.test(r.id) || typeof r.agentId !== 'string' || !GOVERNED_AGENT_ID.test(r.agentId) || !Number.isFinite(r.at) || !text(r.reason) || !text(r.source) || !Array.isArray(r.steps)) return false;
+        if (r.runId !== undefined && (typeof r.runId !== 'string' || !RUN_ID.test(r.runId))) return false;
+        if (r.releasedAt !== undefined) return Number.isFinite(r.releasedAt);
+        if (active.has(r.agentId)) return false;
+        active.set(r.agentId, r.id);
+        return true;
+      });
+    if (!ok) throw new TypeError('QuarantineManager.restoreState: malformed state');
+    for (const r of s.records) this.records.set(r.id, r);
+    for (const [agentId, id] of active) this.active.set(agentId, id);
+    for (const n of s.usedNonces) this.usedNonces.add(n);
   }
 
   /** Whether `agentId` is in quarantine. */

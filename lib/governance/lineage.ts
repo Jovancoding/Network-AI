@@ -35,7 +35,8 @@ export interface LineageEntry {
 /** Something an agent wrote. */
 export interface LineageNode {
   id: string;
-  kind: 'entry' | 'message';
+  /** `earlier` stands for old entries and messages of its author that are no longer kept one by one, see `maxNodes` */
+  kind: 'entry' | 'message' | 'earlier';
   author: string;
   /** Blackboard key, or the recipient of a message */
   label: string;
@@ -46,6 +47,8 @@ export interface LineageNode {
     /** Why, the first cause first (at most 5) */
     causes: string[];
   };
+  /** Read after it was merged: what it is based on is known only to the `earlier` nodes of its author */
+  merged?: true;
 }
 
 /** An agent with tainted material in its current context. */
@@ -59,7 +62,7 @@ export interface AffectedAgent {
 /** What a tracker reports. */
 export interface LineageEvent {
   at: number;
-  action: 'tainted' | 'cleared' | 'refused' | 'forgotten' | 'large';
+  action: 'tainted' | 'cleared' | 'refused' | 'merged' | 'forgotten' | 'large';
   /** The agent whose quarantine caused it, or whose commit was refused */
   agentId?: string;
   /** Ids (at most 1,000) and how many there are */
@@ -72,10 +75,14 @@ export interface LineageTrackerOptions {
   /** Verifies orders to clear taint; without it nothing can be cleared */
   directives?: DirectiveVerifier;
   /**
-   * Entries and messages remembered (default 200,000). Beyond it the oldest
-   * untainted ones are forgotten (`forgotten`): influence through them can no
-   * longer be traced. Tainted and recent ones are always kept, so the tracker
-   * can grow beyond this, which is reported as `large` each time it doubles.
+   * Entries and messages remembered one by one (default 200,000). Beyond it,
+   * the oldest untainted ones of the authors with the most are merged into one
+   * `earlier` node for each author (`merged`). Influence through them is
+   * still traced, but only by author: who read one of them counts as having
+   * read all. Tainted and recent ones are kept (tainted ones as long as the
+   * number of their readers allows it), so the tracker can grow beyond this, which is reported as `large` each time it doubles. Only when there
+   * are more authors than an eighth of this, the oldest `earlier` nodes are
+   * forgotten, and what went through them can no longer be traced (`forgotten`).
    */
   maxNodes?: number;
   onEvent?: (event: LineageEvent) => void;
@@ -139,6 +146,13 @@ export class LineageTracker {
   private readonly sources = new Set<string>();
   /** Clearing orders already applied */
   private readonly used = new Set<string>();
+  /** Author → its `earlier` nodes */
+  private readonly earlier = new Map<string, Set<string>>();
+  private earlierNodes = 0;
+  /** Entries in `known` of all contexts */
+  private pairs = 0;
+  /** Size of `pairs` at which it is worth merging again */
+  private lookAtPairs = 0;
   private taintedNodes = 0;
   private readonly maxNodes: number;
   private warnAt: number;
@@ -158,6 +172,23 @@ export class LineageTracker {
     const id = lineageEntryId(entry);
     this.read(name(agentId), { id, kind: 'entry', author: name(entry.source_agent ?? entry.sourceAgent), label: name(entry.key), at: this.now() });
     return id;
+  }
+
+  /** Whether `agentId` has read or written this entry since its context began. Reading it again would add nothing. */
+  hasRead(agentId: string, entry: LineageEntry): boolean {
+    const known = this.contexts.get(name(agentId))?.at(-1)?.known;
+    if (!known) return false;
+    const id = lineageEntryId(entry);
+    const n = this.nodes.get(id);
+    if (n && !n.merged) return known.has(id);
+    const author = name(entry.source_agent ?? entry.sourceAgent);
+    const old = this.earlier.get(author);
+    return (n ? known.has(id) : !!old && !this.sources.has(author)) && [...(old ?? [])].every((o) => known.has(o));
+  }
+
+  /** Whether anything by or about `agentId` is recorded. */
+  knowsAgent(agentId: string): boolean {
+    return this.byAuthor.has(name(agentId)) || this.contexts.has(name(agentId));
   }
 
   /** `agentId` wrote a blackboard entry. `basis` is from {@link basisOf}; without it, everything the agent knows now counts. */
@@ -233,9 +264,9 @@ export class LineageTracker {
    * Clear the entries and messages named in an operator-signed order
    * (`clear-taint`). Each order works once. It does not cover what was tainted
    * again after it was signed: the operator did not know about that. Those ids
-   * are returned as `newer`.
+   * are returned as `newer`, and unknown ones as `gone`: those were merged since.
    */
-  clear(signed: unknown): { cleared: string[]; newer: string[] } {
+  clear(signed: unknown): { cleared: string[]; newer: string[]; gone: string[] } {
     if (!this.options.directives) throw new Error('LineageTracker.clear: no operator keys configured');
     const v = this.options.directives.verify(signed);
     if (!v.ok) throw new Error(`LineageTracker.clear: ${v.reason}`);
@@ -245,8 +276,11 @@ export class LineageTracker {
     this.used.add(id);
     const cleared: string[] = [];
     const newer: string[] = [];
+    const gone: string[] = [];
+    const authors = new Set<string>();
     for (const nodeId of new Set(body.ids)) {
       const n = this.nodes.get(nodeId);
+      if (!n) gone.push(nodeId);
       if (!n?.taint) continue;
       if (n.taint.at > issuedAt) {
         newer.push(nodeId);
@@ -256,14 +290,28 @@ export class LineageTracker {
       this.taintedNodes--;
       for (const c of this.knownBy.get(nodeId) ?? []) c.tainted.delete(nodeId);
       cleared.push(nodeId);
+      if (n.kind === 'earlier') authors.add(n.author);
     }
+    // Otherwise each quarantine would leave one more of them behind.
+    if (authors.size > 0) this.merge([...authors].flatMap((a) => [...this.earlier.get(a)!]));
     if (cleared.length > 0) this.emit({ action: 'cleared' }, cleared);
-    return { cleared, newer };
+    return { cleared, newer, gone };
   }
 
   /** Why an entry or message is tainted, or `null`. */
   taintOf(id: string): string | null {
     return this.nodes.get(id)?.taint?.causes[0] ?? null;
+  }
+
+  /** Why this entry is tainted, or `null`. Unlike {@link taintOf}, it also finds one that is no longer kept one by one. */
+  taintOfEntry(entry: LineageEntry): string | null {
+    const id = lineageEntryId(entry);
+    const n = this.nodes.get(id);
+    if (n && (n.taint || !n.merged)) return this.taintOf(id);
+    const author = name(entry.source_agent ?? entry.sourceAgent);
+    if (this.sources.has(author)) return `written by ${author.slice(0, 100)}`;
+    for (const old of this.earlier.get(author) ?? []) if (this.taintOf(old) !== null) return this.taintOf(old);
+    return null;
   }
 
   /** Tainted entries and messages, the newest `limit` of them, oldest first. */
@@ -303,8 +351,9 @@ export class LineageTracker {
     const str = (v: unknown): v is string => typeof v === 'string' && v.length <= MAX_NAME && v !== '';
     const pairs = (v: unknown): boolean => Array.isArray(v) && v.every((p) => Array.isArray(p) && NODE_ID.test(String(p[0])) && Number.isInteger(p[1]) && p[1] >= 0);
     const ok = s?.v === 'nai-lineage-v1' && [s.nodes, s.contexts, s.sources, s.used].every(Array.isArray) && s.sources.every(str) && s.used.every(str)
-      && s.nodes.every((n) => n && NODE_ID.test(String(n.id)) && str(n.author) && str(n.label) && (n.kind === 'entry' || n.kind === 'message') && Number.isFinite(n.at)
-        && (n.taint === undefined || (n.taint !== null && Number.isFinite(n.taint.at) && Array.isArray(n.taint.causes) && n.taint.causes.every((c) => typeof c === 'string'))))
+      && s.nodes.every((n) => n && NODE_ID.test(String(n.id)) && str(n.author) && str(n.label) && (n.kind === 'entry' || n.kind === 'message' || n.kind === 'earlier') && Number.isFinite(n.at)
+        && (n.taint === undefined || (n.taint !== null && Number.isFinite(n.taint.at) && Array.isArray(n.taint.causes) && n.taint.causes.every((c) => typeof c === 'string')))
+        && (n.merged === undefined || n.merged === true))
       && s.contexts.every((c) => c && CONTEXT_ID.test(String(c.id)) && str(c.agent) && Number.isInteger(c.clock) && Array.isArray(c.ends) && c.ends.every((n) => Number.isInteger(n)) && typeof c.bad === 'boolean' && pairs(c.known) && pairs(c.writes));
     if (!ok) throw new TypeError('LineageTracker.restoreState: malformed state');
     for (const n of s.nodes) this.insert(n);
@@ -315,6 +364,7 @@ export class LineageTracker {
       this.contexts.set(c.agent, [...(this.contexts.get(c.agent) ?? []), c]);
       this.byId.set(c.id, c);
       for (const id of c.known.keys()) this.knowersOf(id).add(c);
+      this.pairs += c.known.size;
     }
     for (const a of s.sources) this.sources.add(a);
     for (const u of s.used) this.used.add(u);
@@ -358,23 +408,36 @@ export class LineageTracker {
     let mine = this.byAuthor.get(n.author);
     if (!mine) this.byAuthor.set(n.author, mine = new Set());
     mine.add(n.id);
+    if (n.kind === 'earlier') {
+      this.earlier.set(n.author, (this.earlier.get(n.author) ?? new Set()).add(n.id));
+      this.earlierNodes++;
+    }
   }
 
   private learn(c: Context, id: string): void {
     // Reading it again adds nothing: the first time is what later writes depend on.
     if (c.known.has(id)) return;
     c.known.set(id, ++c.clock);
+    this.pairs++;
     if (this.nodes.get(id)!.taint) c.tainted.set(id, c.clock);
     this.knowersOf(id).add(c);
   }
 
   private read(agent: string, node: LineageNode): void {
+    const c = this.current(agent);
+    const old = this.earlier.get(node.author);
+    if (old && (this.nodes.get(node.id)?.merged ?? !this.nodes.has(node.id))) {
+      // Probably one of those that were merged, so it stands for all of them.
+      for (const id of old) this.learn(c, id);
+      node.merged = true;
+    }
     if (!this.nodes.has(node.id)) {
+      if (node.merged && !this.sources.has(node.author)) return this.makeRoom();
       // Written before tracking began, or in another process.
       if (this.sources.has(node.author)) node.taint = { at: this.now(), causes: [`written by ${node.author.slice(0, 100)}`] };
       this.insert(node);
     }
-    this.learn(this.current(agent), node.id);
+    this.learn(c, node.id);
     this.makeRoom();
   }
 
@@ -441,48 +504,176 @@ export class LineageTracker {
     return fresh;
   }
 
-  /** Forget a tenth, the oldest untainted nodes first, and never one of the newest half. */
+  /**
+   * Merge a tenth: the oldest untainted nodes of the authors with the most.
+   * An agent that writes a lot therefore blurs its own trail and not that of
+   * others, and can never erase it.
+   */
   private makeRoom(): void {
-    if (this.nodes.size <= this.maxNodes) return;
+    const maxPairs = Math.min(this.maxNodes * 40, 4_000_000);
+    const full = this.nodes.size > this.maxNodes;
+    const wide = this.pairs > maxPairs;
+    if (!full && !wide) return;
     if (this.nodes.size >= this.warnAt) {
       this.warnAt *= 2;
       this.emit({ action: 'large' }, []);
     }
-    // Looking again for every new node would be slow when most of the old ones are tainted.
-    if (this.nodes.size < this.lookAt || this.nodes.size - this.taintedNodes <= this.maxNodes / 2) return;
-    const drop = new Set<string>();
-    const goal = Math.max(1, Math.floor(this.maxNodes / 10));
-    let left = Math.floor(this.nodes.size / 2);
-    for (const n of this.nodes.values()) {
-      if (drop.size >= goal || left-- <= 0) break;
-      if (!n.taint) drop.add(n.id);
+    // Looking again for every new node would be slow when there is little to merge.
+    if (!(full && this.nodes.size >= this.lookAt) && !(wide && this.pairs >= this.lookAtPairs)) return;
+    // Tainted ones are kept one by one, so that you can clear them one by one, unless they would take too much memory.
+    const all = this.pairs > maxPairs * 1.5;
+    const byAuthor: string[][] = [];
+    let total = 0;
+    for (const mine of this.byAuthor.values()) {
+      const ids = [...mine].filter((id) => { const n = this.nodes.get(id)!; return (all || !n.taint) && n.kind !== 'earlier'; });
+      if (ids.length > 0) byAuthor.push(ids);
+      total += ids.length;
     }
-    if (drop.size < goal / 2) {
-      this.lookAt = this.nodes.size + goal;
-      return;
+    const goal = Math.max(1, Math.floor((full ? this.maxNodes : total) / 10));
+    if (total > (full ? this.maxNodes / 2 : 0)) {
+      // The largest number that each author may keep, so that enough is merged.
+      let [keep, most] = [0, byAuthor.reduce((m, ids) => Math.max(m, ids.length), 0)];
+      while (keep < most) {
+        const mid = Math.ceil((keep + most) / 2);
+        if (byAuthor.reduce((sum, ids) => sum + Math.max(0, ids.length - mid), 0) >= goal) keep = mid;
+        else most = mid - 1;
+      }
+      this.merge(byAuthor.flatMap((ids) => ids.slice(0, Math.max(0, ids.length - keep))));
     }
-    this.lookAt = 0;
-    const touched = new Set<Context>();
-    for (const id of drop) {
+    if (this.earlierNodes > this.maxNodes / 4) this.forgetEarlier(goal);
+    this.lookAt = this.nodes.size > this.maxNodes ? this.nodes.size + goal : 0;
+    this.lookAtPairs = this.pairs > maxPairs * 0.9 ? this.pairs + maxPairs / 10 : 0;
+  }
+
+  /** Put nodes into the `earlier` node of their author, tainted ones into a tainted one. What was known or written before stays so. */
+  private merge(given: readonly string[]): void {
+    // The `earlier` nodes of an author are joined as well, except that tainted and clean ones stay apart.
+    const ids = new Set(given);
+    for (const id of given) for (const old of this.earlier.get(this.nodes.get(id)!.author) ?? []) ids.add(old);
+    const moved: string[] = [];
+
+    const into = new Map<string, string>();
+    const authors = new Set<string>();
+    for (const id of ids) {
       const n = this.nodes.get(id)!;
+      const old = this.earlierOf(n);
+      if (old === id) continue;
+      moved.push(id);
+      authors.add(n.author);
+      into.set(id, old);
+      if (n.taint) {
+        this.taintedNodes--;
+        const { taint } = this.nodes.get(old)!;
+        // An order that was signed before this did not mean what is added now.
+        taint!.at = this.now();
+        for (const x of n.taint.causes) if (taint!.causes.length < 5 && !taint!.causes.includes(x)) taint!.causes.push(x);
+      }
       this.nodes.delete(id);
-      const mine = this.byAuthor.get(n.author)!;
-      mine.delete(id);
-      if (mine.size === 0) this.byAuthor.delete(n.author);
+      this.byAuthor.get(n.author)!.delete(id);
+      if (n.kind === 'earlier') {
+        this.earlier.get(n.author)!.delete(id);
+        this.earlierNodes--;
+      }
       for (const c of this.knownBy.get(id) ?? []) {
+        const seq = c.known.get(id)!;
         c.known.delete(id);
-        touched.add(c);
+        this.pairs--;
+        const before = c.known.get(old);
+        if (before === undefined) this.pairs++;
+        if (before === undefined || seq < before) c.known.set(old, seq);
+        c.tainted.delete(id);
+        if (n.taint) c.tainted.set(old, c.known.get(old)!);
+        this.knowersOf(old).add(c);
       }
       this.knownBy.delete(id);
     }
-    for (const c of touched) c.writes = c.writes.filter((w) => !drop.has(w.id));
-    for (const c of touched) {
-      const list = this.contexts.get(c.agent)!;
-      if (c.known.size > 0 || c.bad || list[list.length - 1] === c) continue;
-      this.contexts.set(c.agent, list.filter((x) => x !== c));
-      this.byId.delete(c.id);
+    for (const author of authors) {
+      for (const c of this.contexts.get(author) ?? []) {
+        // Of all writes that are now one, the last counts: it is based on the most.
+        const last = new Map<string, number>();
+        const rest: Context['writes'] = [];
+        for (const w of c.writes) {
+          const old = into.get(w.id) ?? (this.nodes.get(w.id)?.kind === 'earlier' ? w.id : undefined);
+          if (old === undefined) rest.push(w);
+          else last.set(old, Math.max(last.get(old) ?? 0, w.after));
+        }
+        for (const [id, after] of last) rest.push({ id, after });
+        c.writes = rest.sort((x, y) => x.after - y.after);
+      }
     }
-    this.emit({ action: 'forgotten' }, [...drop]);
+    for (const agent of new Set([...this.contexts.keys()])) this.joinOldContexts(agent);
+    if (moved.length > 0) this.emit({ action: 'merged' }, moved);
+  }
+
+  /** The `earlier` node of the author of `n`, tainted if `n` is. */
+  private earlierOf(n: LineageNode): string {
+    for (const id of this.earlier.get(n.author) ?? []) if (!this.nodes.get(id)!.taint === !n.taint) return id;
+    // The same after a restart, so that an order to clear it still fits.
+    let id: string;
+    let i = 0;
+    do id = canonicalHash({ v: 'nai-lineage-earlier-v1', author: n.author, i: i++ }); while (this.nodes.has(id));
+    this.insert({ id, kind: 'earlier', author: n.author, label: 'entries', at: n.at, ...(n.taint ? { taint: { at: n.taint.at, causes: [...n.taint.causes] } } : {}) });
+    return id;
+  }
+
+  /** Past contexts that know only `earlier` nodes become one, or an agent that is started again and again would add one each time. */
+  private joinOldContexts(agent: string): void {
+    const list = this.contexts.get(agent)!;
+    const old = list.slice(0, -1).filter((c) => !c.bad && [...c.known.keys(), ...c.writes.map((w) => w.id)].every((id) => this.nodes.get(id)?.kind === 'earlier'));
+    if (old.length < 2) return;
+    const [first, ...others] = old as [Context, ...Context[]];
+    const writes = new Set<string>();
+    for (const c of old) {
+      for (const w of c.writes) writes.add(w.id);
+      for (const id of c.known.keys()) {
+        if (!first.known.has(id)) this.pairs++;
+        first.known.set(id, 0);
+        if (this.nodes.get(id)!.taint) first.tainted.set(id, 0);
+        this.knowersOf(id).add(first);
+      }
+    }
+    first.writes = [...writes].map((id) => ({ id, after: first.clock }));
+    for (const c of others) this.dropContext(c);
+    const gone = new Set(others);
+    this.contexts.set(agent, list.filter((c) => !gone.has(c)));
+  }
+
+  private dropContext(c: Context): void {
+    for (const id of c.known.keys()) this.knownBy.get(id)?.delete(c);
+    this.pairs -= c.known.size;
+    this.byId.delete(c.id);
+  }
+
+  /** Forget the `count` oldest untainted `earlier` nodes. Only with very many authors. */
+  private forgetEarlier(count: number): void {
+    const drop: string[] = [];
+    for (const ids of this.earlier.values()) {
+      for (const id of ids) if (drop.length < count && !this.nodes.get(id)!.taint) drop.push(id);
+      if (drop.length >= count) break;
+    }
+    const gone = new Set(drop);
+    for (const id of drop) {
+      const { author } = this.nodes.get(id)!;
+      this.nodes.delete(id);
+      this.earlierNodes--;
+      for (const map of [this.earlier, this.byAuthor]) {
+        const mine = map.get(author)!;
+        mine.delete(id);
+        if (mine.size === 0) map.delete(author);
+      }
+      for (const c of this.knownBy.get(id) ?? []) {
+        c.known.delete(id);
+        this.pairs--;
+      }
+      this.knownBy.delete(id);
+      const list = this.contexts.get(author) ?? [];
+      for (const c of list) c.writes = c.writes.filter((w) => !gone.has(w.id));
+      const left = list.filter((c) => c.known.size > 0 || c.bad);
+      for (const c of list) if (!left.includes(c)) this.dropContext(c);
+      if (left.length > 0) this.contexts.set(author, left);
+      else this.contexts.delete(author);
+    }
+    if (drop.length > 0) this.emit({ action: 'forgotten' }, drop);
   }
 
   private emit(e: Omit<LineageEvent, 'at' | 'ids' | 'count'>, ids: string[]): void {

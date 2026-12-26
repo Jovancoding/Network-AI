@@ -24,6 +24,12 @@ import type { BlackboardEntry } from './orchestrator-types';
 /** Deepest nesting of a value. */
 const MAX_NESTING = 500;
 
+/** The name under which `SharedBlackboard` stores `key`. */
+export function storedBlackboardKey(key: string): string {
+  // Keys must be safe for markdown headings -- no #, newlines, or markdown syntax
+  return key.replace(/[#\n\r\u2028\u2029|`]/g, '_').slice(0, 256);
+}
+
 /**
  * Namespace-scoped, identity-verified shared state for multi-agent coordination.
  *
@@ -143,8 +149,7 @@ export class SharedBlackboard {
    * Sanitize a key to prevent markdown injection.
    */
   private sanitizeKey(key: string): string {
-    // Keys must be safe for markdown headings -- no #, newlines, or markdown syntax
-    return key.replace(/[#\n\r\u2028\u2029|`]/g, '_').slice(0, 256);
+    return storedBlackboardKey(key);
   }
 
   /**

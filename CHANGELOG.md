@@ -13,6 +13,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Tasks of `spawn_parallel_agents` go through the injection check**, as those of `delegate_task` do. A refused task fails with `Prompt injection detected` and the rules it matched; the other tasks run.
 - **The rules for `code:` entries of `update_blackboard` now see the real text**, so some decisions change. For example, `const token = 'abc'` is now found as a hardcoded credential; until now the escaped quotes hid it.
 
+### Changed
+- `LineageTracker` no longer forgets old entries beyond `maxNodes`: it merges them by author, so an agent cannot lose its trail by writing a lot. The new node kind `earlier` and event `merged` show this. `forgotten` remains for very many authors. Older versions cannot read a saved state with such a node.
+- `network-ai-server` names options it does not know in a warning.
+- `blackboard_delete` with `lineage` is refused for an agent that read tainted material.
+
 ### Fixed
 - **What agents send each other arrives unchanged.** `delegate_task`, `spawn_parallel_agents`, `update_blackboard`, `SharedBlackboard.write()`, and the MCP tool `blackboard_write` changed text on the way: `a < b` became `a lt b`, `../lib` became `lib`, `;`, `&`, `|`, `$`, and backticks disappeared, the word `constructor` was deleted, and each text was cut after 10,000 characters. Tasks, results, and entries now keep their exact text and keys. The keys `__proto__`, `constructor`, and `prototype` are still dropped.
 - The injection check of `delegate_task` reads the whole instruction, both as it is and without characters that could hide a phrase. An instruction with a tag such as `<system>` or `<context>` is now refused as `PROMPT_INJECTION_BLOCKED`; until now the tag was escaped before the check.
@@ -24,6 +29,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - A result that is too large for the blackboard is returned and not cached, instead of failing the task.
 
 ### Added
+- **Influence between agents on `network-ai-server`** (opt-in). With `--influence <file>`, the server records which agent read and wrote what, across restarts. After `network-ai influence quarantine <agent>`, every tool call of that agent is refused, and agents that read what it wrote can no longer write, however many steps away, until you clear the entries or start them again. It needs `--agents-file` and your public key. See [docs/governance.md](docs/governance.md#on-network-ai-server).
+- `McpInfluence` and `startInfluenceServer` for your own server, `lineage` for `ControlMcpTools`, `storedBlackboardKey()`, `LineageTracker.taintOfEntry()`, `hasRead()`, and `knowsAgent()`, and `exportState()` / `restoreState()` on `QuarantineManager`.
 - `InputSanitizer.dropUnsafeKeys()`, and `exactParams` beside `sanitizedParams` in the answer of `SecureSwarmGateway.handleSecureRequest()`.
 
 ## [8.6.0] - 2026-12-25

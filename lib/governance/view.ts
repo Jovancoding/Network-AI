@@ -17,7 +17,7 @@ export interface GovernanceView {
   taintedAgents: string[];
   /** Sources that could not be read; what they would show is missing, not empty */
   unavailable: ('principals' | 'lineage' | 'escalations')[];
-  tainted: { id: string; kind: 'entry' | 'message'; author: string; label: string; reason: string }[];
+  tainted: { id: string; kind: 'entry' | 'message' | 'earlier'; author: string; label: string; reason: string }[];
   /** Total number of tainted entries and messages */
   taintedCount: number;
   /** Total number of escalation groups */

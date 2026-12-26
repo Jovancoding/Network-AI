@@ -33,6 +33,7 @@ import { hostname } from 'os';
 import { dirname, resolve } from 'path';
 import { canonicalHash, canonicalHmac, hexEqual } from '../asi/canonical';
 import type { SecurityEvent, SecuritySeverity } from '../defence/siem';
+import { LOCK_STALE_MS, ProcessLock } from './process-lock';
 import { DirectiveVerifier, GROUP_ID, type Directive, type SignedDirective } from './directives';
 
 const GENESIS = '0'.repeat(64);
@@ -51,10 +52,6 @@ const MESSAGE_CHARS = 3_500;
 const CRITICAL_REPEAT_MS = 60_000;
 /** Failed alerts in a row that mean the channel is down, and not that one message is bad */
 const OUTAGE = 3;
-const LOCK_REFRESH_MS = 10_000;
-const LOCK_STALE_MS = 60_000;
-/** A lock refreshed within this time is respected, whatever its process id says */
-const LOCK_FRESH_MS = 25_000;
 const MAX_PENDING = 50;
 const DAY_MS = 24 * 60 * 60_000;
 /** Bytes one caller may add per day. A monitor may go over it with critical reports, up to twice as much. */
@@ -352,115 +349,11 @@ function readLedger(fd: number, secret: string, each: (e: LedgerEntry, offset: n
   return { head, valid, size, problem: expected ? null : `entry ${expect!.seq} is missing or differs from the one recorded elsewhere` };
 }
 
-/** Ledger files open in this process. */
-const openHere = new Set<string>();
-
 /** Thrown when another process has the ledger open. */
 export class LedgerInUseError extends Error {
   constructor(file: string, lock: string) {
     super(`escalation ledger: ${file} is in use (${lock}); after a crash it can be opened again within ${LOCK_STALE_MS / 1000} s`);
     this.name = 'LedgerInUseError';
-  }
-}
-
-/**
- * Only one process may write a ledger. The holder refreshes the time of the
- * lock file, so a lock that is not refreshed was left behind, whatever its
- * process id says: after a restart another program, or the ledger itself in a
- * new container, can have the same one.
- */
-class LedgerLock {
-  private readonly path: string;
-  private readonly marker = `${process.pid}@${hostname()} ${randomBytes(12).toString('hex')}`;
-  private readonly timer: ReturnType<typeof setInterval>;
-
-  constructor(private readonly file: string, lost: () => void) {
-    this.path = `${file}.lock`;
-    if (openHere.has(file)) throw new LedgerInUseError(file, this.path);
-    for (let attempt = 0; ; attempt++) {
-      try {
-        const fd = openSync(this.path, 'wx', 0o600);
-        try {
-          writeSync(fd, this.marker);
-        } finally {
-          closeSync(fd);
-        }
-        break;
-      } catch (err) {
-        if ((err as NodeJS.ErrnoException).code !== 'EEXIST') throw err;
-        if (attempt >= 3 || !this.removeStale()) throw new LedgerInUseError(file, this.path);
-      }
-    }
-    openHere.add(file);
-    let missing = 0;
-    this.timer = setInterval(() => {
-      // Twice in a row, because reading a file can fail for many reasons.
-      missing = this.mine() ? 0 : missing + 1;
-      if (missing >= 2) {
-        clearInterval(this.timer);
-        lost();
-        return;
-      }
-      try {
-        const now = new Date();
-        utimesSync(this.path, now, now);
-      } catch {
-        // The next one may work; there is time for several.
-      }
-    }, LOCK_REFRESH_MS);
-    this.timer.unref?.();
-  }
-
-  release(): void {
-    clearInterval(this.timer);
-    openHere.delete(this.file);
-    try {
-      if (this.mine()) unlinkSync(this.path);
-    } catch {
-      // It becomes stale by itself.
-    }
-  }
-
-  private mine(): boolean {
-    try {
-      return readFileSync(this.path, 'utf8') === this.marker;
-    } catch (err) {
-      // Only a lock that is gone is lost; "too many open files" says nothing about it.
-      return (err as NodeJS.ErrnoException).code !== 'ENOENT';
-    }
-  }
-
-  /** Whether the lock is gone now. */
-  private removeStale(): boolean {
-    try {
-      const holder = readFileSync(this.path, 'utf8');
-      const age = Date.now() - statSync(this.path).mtimeMs;
-      const [, pid, host] = /^(\d+)@(\S+) /.exec(holder) ?? [];
-      let gone = age > LOCK_STALE_MS || age < -LOCK_STALE_MS || (holder === '' && age > 5_000);
-      // On this machine there can be a faster answer: no such process, or this very one, which has not opened it.
-      if (!gone && age > LOCK_FRESH_MS && pid && host === hostname()) gone = Number(pid) === process.pid || !alive(Number(pid));
-      if (!gone) return false;
-      // Moved away first: if another process was faster, this is its new lock, and it gets it back.
-      const aside = `${this.path}.${randomBytes(6).toString('hex')}`;
-      renameSync(this.path, aside);
-      if (readFileSync(aside, 'utf8') !== holder) {
-        renameSync(aside, this.path);
-        return false;
-      }
-      unlinkSync(aside);
-      return true;
-    } catch (err) {
-      return (err as NodeJS.ErrnoException).code === 'ENOENT';
-    }
-  }
-}
-
-function alive(pid: number): boolean {
-  try {
-    process.kill(pid, 0);
-    return true;
-  } catch (err) {
-    return (err as NodeJS.ErrnoException).code !== 'ESRCH';
   }
 }
 
@@ -492,7 +385,7 @@ export class EscalationLedger {
   /** Caller → bytes added in the current period */
   private readonly spent = new Map<string, { since: number; bytes: number; told: boolean }>();
   private readonly quota: { monitor: number; agent: number };
-  private readonly lock: LedgerLock;
+  private readonly lock: ProcessLock;
   private size = 0;
   private digestAt = 0;
   /** Page of the last digest when more was left over, otherwise 0 */
@@ -533,7 +426,7 @@ export class EscalationLedger {
     this.now = options.now ?? Date.now;
     const file = resolve(options.file);
     mkdirSync(dirname(file), { recursive: true, mode: 0o700 });
-    this.lock = new LedgerLock(file, () => this.stopWorking('another process took over the file'));
+    this.lock = new ProcessLock(file, () => this.stopWorking('another process took over the file'), (lock) => new LedgerInUseError(file, lock));
     let fd: number | undefined;
     try {
       fd = this.fd = openSync(file, fsConstants.O_RDWR | fsConstants.O_CREAT | NOFOLLOW, 0o600);

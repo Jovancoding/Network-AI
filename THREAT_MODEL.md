@@ -200,7 +200,7 @@ or hijack another agent's goal.
 
 **Residual risk**: a model may still follow text it reads; a monitor may miss a problem; reworded rules escape the spread report; agents started without `PopulationGuard` are not counted.
 
-**After a compromise (v8.4.0+)**: `LineageTracker` finds what a quarantined agent influenced through recorded reads and refuses commits based on it. `MonitorPanel` and `MemoryIntegrityCheck` show whether monitors can be relied on and whether agents rewrote their copies of escalations. Influence without a recorded read stays invisible, and monitors can share a blind spot.
+**After a compromise (v8.4.0+)**: `LineageTracker` finds what a quarantined agent influenced through recorded reads and refuses commits based on it. `MonitorPanel` and `MemoryIntegrityCheck` show whether monitors can be relied on and whether agents rewrote their copies of escalations. Influence without a recorded read stays invisible, and monitors can share a blind spot. `network-ai-server --influence` does the same for agents that connect over MCP: only the operator can quarantine, on a port that agents cannot use from another computer, and a record that cannot be written stops every tool call. An agent that runs under the operator's own account can read the secret and the file, so run agents under another account.
 
 ---
 

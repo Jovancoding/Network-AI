@@ -18,7 +18,10 @@ import { packValue } from './plain-data';
 import type { LineageEntry, LineageTracker } from './governance/lineage';
 
 /** What the tools need of a `LineageTracker`. */
-export type McpLineage = Pick<LineageTracker, 'readEntry' | 'wroteEntry' | 'commitProblem'>;
+export type McpLineage = Pick<LineageTracker, 'readEntry' | 'wroteEntry' | 'commitProblem'> & {
+  /** Called before a write, so that one that is cut off by a crash can still be traced. When it throws, nothing is written. */
+  willWrite?(agentId: string, key: string): void;
+};
 
 // ============================================================================
 // TYPES (MCP-compatible, no external dependency required)
@@ -287,6 +290,7 @@ export class BlackboardMCPTools {
 
     const tainted = this.options.lineage?.commitProblem(agentId) ?? null;
     if (tainted) return { ok: false, tool: 'blackboard_write', error: `Refused: ${tainted}` };
+    this.options.lineage?.willWrite?.(agentId, key);
     const entry = this.blackboard.write(key, value, agentId, ttl, agentToken);
     this.options.lineage?.wroteEntry(agentId, entry);
     return { ok: true, tool: 'blackboard_write', data: entry };
@@ -325,6 +329,10 @@ export class BlackboardMCPTools {
       return { ok: false, tool: 'blackboard_delete', error: 'Delete operation not supported by this blackboard instance' };
     }
 
+    if (this.options.lineage) {
+      const tainted = this.options.lineage.commitProblem(this._requireString(args, 'agent_id'));
+      if (tainted) return { ok: false, tool: 'blackboard_delete', error: `Refused: ${tainted}` };
+    }
     const existed = this.blackboard.exists(key);
     if (!existed) {
       return { ok: false, tool: 'blackboard_delete', error: `Key "${key}" not found` };
