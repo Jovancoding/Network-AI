@@ -44,12 +44,16 @@ const operator = generateSigningKeyPair();
 const stranger = generateSigningKeyPair();
 const AGENTS = ['ann', 'ben', 'cat', 'dan', 'eve', 'fay'];
 
+/** Records that were created */
+const started = new Set<string>();
+
 /** The tools of `network-ai-server`, behind the gate. */
 function open(dir: string, over: Partial<McpInfluenceOptions> = {}) {
   const board = createServerIdentityBlackboard(new SharedBlackboard(new FileBackend(path.join(dir, 'board'))) as never);
   const events: InfluenceEvent[] = [];
   const file = path.join(dir, 'record', 'influence.jsonl');
-  const influence = new McpInfluence({ file, create: !fs.existsSync(file), agents: AGENTS, operatorPublicKey: operator.publicKey, readEntry: (k) => board.read(k) as LineageEntry | null, onEvent: (e) => events.push(e), ...over });
+  const influence = new McpInfluence({ file, create: !started.has(file), agents: AGENTS, operatorPublicKey: operator.publicKey, readEntry: (k) => board.read(k) as LineageEntry | null, onEvent: (e) => events.push(e), ...over });
+  started.add(file);
   const { lineage } = influence;
   const config = { maxParallelAgents: 1, defaultTimeout: 1, enableTracing: false };
   const combined = new McpCombinedBridge('test');
@@ -152,9 +156,9 @@ async function testRecord(): Promise<void> {
   let s = open(dir);
   await s.write('ann', 'note');
   await s.read('ben', 'note');
-  const size = fs.statSync(s.file).size;
+  const size = fs.readFileSync(s.file).length;
   for (let i = 0; i < 20; i++) { await s.read('ben', 'note'); await s.call('ben', 'blackboard_list'); }
-  assert(fs.statSync(s.file).size === size, 'reading the same entry again does not fill the disk');
+  assert(fs.readFileSync(s.file).length === size, 'reading the same entry again does not fill the disk');
   const copy = fs.readFileSync(s.file);
   assert(/in use/.test(await errorOf(() => open(dir))), 'a second server cannot use the same file');
   s.influence.close();
