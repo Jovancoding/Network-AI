@@ -11,6 +11,7 @@
 
 import type { AgentPayload, AgentContext, AgentResult } from '../types/agent-adapter';
 import type { AdapterRegistry } from '../adapters/adapter-registry';
+import { passCaution } from './caution';
 
 // ============================================================================
 // TYPES
@@ -153,6 +154,10 @@ export class FanOutFanIn {
    * @param options Concurrency and timeout settings
    */
   async fanOut(steps: FanOutStep[], options: FanOutOptions = {}): Promise<TaggedResult[]> {
+    return passCaution(this.baseContext?.agentId, null, () => this.runSteps(steps, options));
+  }
+
+  private async runSteps(steps: FanOutStep[], options: FanOutOptions): Promise<TaggedResult[]> {
     if (steps.length === 0) return [];
 
     const maxConcurrency = Math.max(1, options.concurrency ?? steps.length);

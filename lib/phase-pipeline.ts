@@ -11,6 +11,7 @@
 
 import type { AgentPayload, AgentContext, AgentResult } from '../types/agent-adapter';
 import type { AdapterRegistry } from '../adapters/adapter-registry';
+import { passCaution } from './caution';
 import { writeFileSync, readFileSync, existsSync, mkdirSync } from 'fs';
 import { dirname, resolve } from 'path';
 
@@ -262,6 +263,10 @@ export class PhasePipeline {
    * 4. Otherwise move to the next phase
    */
   async run(defaultPayload?: AgentPayload): Promise<PipelineResult> {
+    return passCaution(this.baseContext?.agentId, null, () => this.runPhases(defaultPayload));
+  }
+
+  private async runPhases(defaultPayload?: AgentPayload): Promise<PipelineResult> {
     const pipelineStart = Date.now();
     this._status = 'running';
     this.phaseResults = [];

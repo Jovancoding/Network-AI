@@ -14,7 +14,10 @@ import { createSwarmOrchestrator, SwarmOrchestrator } from './index';
 import { AgentRuntime, type ApprovalRequest } from './lib/agent-runtime';
 import { AuthGuardian } from './lib/auth-guardian';
 import { cautionFor, withCaution, type CautionSetting } from './lib/caution';
+import { FanOutFanIn } from './lib/fan-out';
 import { createElicitationApprovalCallback, type ElicitationCreateParams } from './lib/mcp-elicitation';
+import { PhasePipeline } from './lib/phase-pipeline';
+import { SkillComposer } from './lib/skill-composer';
 import type { AgentPayload } from './types/agent-adapter';
 
 let passed = 0;
@@ -98,6 +101,11 @@ async function testRuntime(): Promise<void> {
     assert(yes.asked.length === 1 && !read.success, 'reading needs no approval');
   });
   assert(await outcome(auto.rt.exec(COMMAND, 'worker')) === 'ran', 'afterwards autoApproveAll works again');
+  const slow = runtime(false);
+  Object.assign(slow.rt, { checkProof: () => pause(20) });
+  let calls: Promise<string>[] = [];
+  await withCaution('worker', 'x', async () => { calls = [outcome(slow.rt.exec(COMMAND, 'worker')), slow.rt.writeFile('a.txt', 'x', 'worker').then((r) => (r.success ? 'ran' : 'refused'))]; });
+  assert((await Promise.all(calls)).every((c) => c !== 'ran') && slow.asked.length === 2 && slow.asked.every((r) => r.caution === 'x'), 'a task that ends while a proof is checked does not free the call');
 }
 
 async function testScope(): Promise<void> {
@@ -158,6 +166,67 @@ async function testScope(): Promise<void> {
   await withCaution('custom:worker', 'retry', () => retrying.executeAgent('custom:worker', { action: 'execute', params: {} }, { agentId: 'a' }));
   await leftovers.at(-1);
   assert(tries === 2 && left.at(-1) === 'retry', 'nor what a first attempt still does after a second one worked', `${tries} ${String(left.at(-1))}`);
+  await withCaution('outer', 'outer first', async () => {
+    let start = (): void => undefined;
+    const go = new Promise<void>((r) => { start = r; });
+    let passed: Promise<unknown> = Promise.resolve();
+    await withCaution('inner', 'inner', async () => {
+      passed = go.then(() => { tries = 0; return retrying.executeAgent('custom:worker', { action: 'execute', params: {} }, { agentId: 'a' }); });
+    });
+    start();
+    await passed;
+  });
+  await leftovers.at(-1);
+  assert(left.at(-1) === 'outer first', 'also when an inner task had passed the work on and ended', String(left.at(-1)));
+
+  const byRegistry = new CustomAdapter();
+  await byRegistry.initialize({});
+  let release = (): void => undefined;
+  byRegistry.registerHandler('helper', () => new Promise((r) => { release = () => r('done'); }));
+  const direct = new AdapterRegistry();
+  await direct.addAdapter(byRegistry);
+  const pass = async (): Promise<string | null> => {
+    const call = direct.executeAgent('custom:helper', { action: 'execute', params: {} }, { agentId: 'worker' });
+    await pause(10);
+    const outside = cautionFor('helper');
+    release();
+    await call;
+    return outside;
+  };
+  const caller = withCaution('worker', 'passed on', () => pause(60));
+  assert(await pass() === 'passed on', 'work passed on through the registry is under caution by its name too');
+  await caller;
+  assert(await pass() === null && cautionFor('helper') === null, 'and only then');
+  const heard: (string | null)[] = [];
+  const listener = new CustomAdapter();
+  await listener.initialize({});
+  listener.registerHandler('helper', async () => { await pause(5); heard.push(cautionFor('nobody')); return 'done'; });
+  const step = { agentId: 'custom:helper', payload: { action: 'execute', params: {} } };
+  const base = { agentId: 'worker' };
+  const ways: Record<string, (r: AdapterRegistry) => Promise<unknown>> = {
+    'the registry with a deferred adapter': (r) => r.executeAgent('custom:helper', step.payload, base),
+    'delegate_task': (r) => new SwarmOrchestrator(tmp(), r).execute('delegate_task', { targetAgent: 'custom:helper', taskPayload: { instruction: 'Sum up' } }, base),
+    'spawn_parallel_agents': (r) => new SwarmOrchestrator(tmp(), r).execute('spawn_parallel_agents', { tasks: [1, 2, 3].map((n) => ({ agentType: 'custom:helper', taskPayload: { instruction: `Sum up ${n}` } })) }, base),
+    'FanOutFanIn': (r) => new FanOutFanIn(r, base).run([step, step], 'merge', { concurrency: 1 }),
+    'SkillComposer.chain': (r) => new SkillComposer(r, base).chain([step, step]),
+    'SkillComposer.batch': (r) => new SkillComposer(r, base).batch([step, step], 1),
+    'SkillComposer.loop': (r) => new SkillComposer(r, base).loop(step, { condition: (_, i) => i < 1 }),
+    'SkillComposer.verify': (r) => new SkillComposer(r, base).verify(step, { validator: () => false, maxRetries: 1 }),
+    'PhasePipeline': (r) => new PhasePipeline(r, base, { phases: [1, 2].map((n) => ({ name: `p${n}`, agents: ['custom:helper'] })) }).run(step.payload),
+  };
+  for (const [name, way] of Object.entries(ways)) {
+    heard.length = 0;
+    const lazy = new AdapterRegistry();
+    lazy.registerDeferred('custom', () => listener);
+    let passed: Promise<unknown> = Promise.resolve();
+    await withCaution('worker', 'x', async () => { passed = way(lazy); });
+    await passed;
+    assert(heard.length > 0 && heard.every((h) => h === 'x') && cautionFor('helper') === null, `without waiting for it, through ${name}`, JSON.stringify(heard));
+  }
+  const long = 'w'.repeat(64);
+  const cut = withCaution(long, 'x', () => pause(20));
+  assert(cautionFor(`${long}x`) === 'x', 'a longer name that AuthGuardian cuts to the same one does not help');
+  await cut;
   await withCaution('outer', 'outer', async () => {
     await withCaution('inner', 'inner', async () => { leave(); });
     await leftovers.at(-1);

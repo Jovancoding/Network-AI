@@ -17,7 +17,7 @@ import { attachRequest, detached, type OriginalRequest, type OriginalRequestStor
 import { SharedBlackboard } from './shared-blackboard';
 import { checkMaterial, contextCheckOf, cautionReason, contextWarning, type ContextCheck, type MaterialResult } from './task-material';
 import { AuthGuardian } from './auth-guardian';
-import { cautionFor, cautionSettingOf, withCaution, type CautionSetting } from './caution';
+import { cautionFor, cautionSettingOf, passCaution, withCaution, type CautionSetting } from './caution';
 import { CONFIG } from './orchestrator-types';
 import type {
   SkillContext,
@@ -110,6 +110,15 @@ export class TaskDecomposer {
     if (!context || typeof context !== 'object' || !context.agentId) {
       throw new ValidationError('context is required and must include agentId');
     }
+    return passCaution(context.agentId, null, () => this.runParallel(tasks, synthesisStrategy, context, request));
+  }
+
+  private async runParallel(
+    tasks: ParallelTask[],
+    synthesisStrategy: SynthesisStrategy,
+    context: SkillContext,
+    request?: ParallelRequest
+  ): Promise<ParallelExecutionResult> {
     // No hard parallel limit — caller controls concurrency via task count
 
     const startTime = Date.now();

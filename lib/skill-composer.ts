@@ -12,6 +12,7 @@
 
 import type { AgentPayload, AgentContext, AgentResult } from '../types/agent-adapter';
 import type { AdapterRegistry } from '../adapters/adapter-registry';
+import { passCaution } from './caution';
 
 // ============================================================================
 // TYPES
@@ -107,6 +108,10 @@ export class SkillComposer {
    * Stops on first failure unless `continueOnError` is true.
    */
   async chain(steps: ComposableStep[], continueOnError = false): Promise<ComposedResult> {
+    return passCaution(this.baseContext?.agentId, null, () => this.runChain(steps, continueOnError));
+  }
+
+  private async runChain(steps: ComposableStep[], continueOnError: boolean): Promise<ComposedResult> {
     const start = Date.now();
     const results: AgentResult[] = [];
     let successCount = 0;
@@ -152,6 +157,10 @@ export class SkillComposer {
    * @param concurrency Max parallel executions (default: all at once)
    */
   async batch(steps: ComposableStep[], concurrency?: number): Promise<ComposedResult> {
+    return passCaution(this.baseContext?.agentId, null, () => this.runBatch(steps, concurrency));
+  }
+
+  private async runBatch(steps: ComposableStep[], concurrency?: number): Promise<ComposedResult> {
     const start = Date.now();
     const limit = concurrency ?? steps.length;
     const results: AgentResult[] = new Array(steps.length);
@@ -194,6 +203,10 @@ export class SkillComposer {
    * @param options Loop options (condition + maxIterations)
    */
   async loop(step: ComposableStep, options: LoopOptions): Promise<ComposedResult> {
+    return passCaution(this.baseContext?.agentId, null, () => this.runLoop(step, options));
+  }
+
+  private async runLoop(step: ComposableStep, options: LoopOptions): Promise<ComposedResult> {
     const start = Date.now();
     const maxIter = options.maxIterations ?? 10;
     const results: AgentResult[] = [];
@@ -235,6 +248,10 @@ export class SkillComposer {
    * @param options Verify options (validator + maxRetries)
    */
   async verify(step: ComposableStep, options: VerifyOptions): Promise<AgentResult> {
+    return passCaution(this.baseContext?.agentId, null, () => this.runVerify(step, options));
+  }
+
+  private async runVerify(step: ComposableStep, options: VerifyOptions): Promise<AgentResult> {
     const maxRetries = options.maxRetries ?? 3;
 
     for (let attempt = 0; attempt <= maxRetries; attempt++) {

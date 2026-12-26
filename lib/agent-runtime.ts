@@ -1175,6 +1175,7 @@ export class AgentRuntime extends EventEmitter {
    * Returns ShellResult on success, throws on policy violation.
    */
   async exec(command: string, agentId: string, opts: ShellOptions = {}): Promise<ShellResult> {
+    const cautionAtCall = cautionFor(agentId); // the task may end during an await below
     this.asi?.halt?.assertNotHalted();
     this.lease?.assertActive({ tool: 'shell_exec' });
     const refusedExec = this.governed({ agentId, kind: 'shell', resource: command.slice(0, 512) }, 'shell_execute', command);
@@ -1189,7 +1190,7 @@ export class AgentRuntime extends EventEmitter {
     await this.checkProof('shell_exec', this.shellProofArgs(command), agentId, command, opts.proof);
 
     // Approval check
-    const caution = cautionFor(agentId);
+    const caution = cautionAtCall ?? cautionFor(agentId);
     const needsApproval = caution !== null || (opts.requiresApproval ?? this.policy.requiresApproval(command));
     if (needsApproval) {
       const decision = await this.gate.request({
@@ -1264,6 +1265,7 @@ export class AgentRuntime extends EventEmitter {
    * @param opts.proof  ASI strict mode: proof for a gated `file_write` (see {@link writeProofArgs}).
    */
   async writeFile(filePath: string, content: string, agentId: string, opts: { proof?: FormalProof } = {}): Promise<FileResult> {
+    const cautionAtCall = cautionFor(agentId); // the task may end during an await below
     this.asi?.halt?.assertNotHalted();
     // Resolved once: the checks below, the approval, and the write all concern this one file.
     const target = realPathOf(resolve(this.policy.basePath, filePath));
@@ -1295,7 +1297,7 @@ export class AgentRuntime extends EventEmitter {
       throw err;
     }
 
-    const caution = cautionFor(agentId);
+    const caution = cautionAtCall ?? cautionFor(agentId);
     const decision = await this.gate.request({
       type: 'file_write', target: filePath, agentId, risk: 'medium', timestamp: Date.now(), ...(caution === null ? {} : { caution }),
     });

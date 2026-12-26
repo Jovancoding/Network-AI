@@ -3,7 +3,7 @@
  * its commands and file changes need a person's approval, and its permission
  * requests are refused, as are requests of a run with its name to the proxy.
  *
- * `SwarmOrchestrator` starts and ends it. `AgentRuntime`, `AuthGuardian`, and
+ * `SwarmOrchestrator` starts and ends it, and `AdapterRegistry` passes it on. `AgentRuntime`, `AuthGuardian`, and
  * `EgressProxy` ask {@link cautionFor}. They find the agent in two ways: the
  * call was made while the agent's adapter ran the task in this process, or the
  * agent has the name (or, for the proxy, the run id) the task was sent to.
@@ -37,9 +37,9 @@ export function cautionFor(agentId: string): string | null {
   return null;
 }
 
-/** A name, and how `AuthGuardian` writes it: without signs, so that another spelling does not help. */
+/** A name, and how `AuthGuardian` writes it: without signs and cut, so that another spelling does not help. */
 function namesOf(agentId: string): Set<string> {
-  const plain = agentId.replace(/[^a-zA-Z0-9_-]/g, '');
+  const plain = agentId.replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 64);
   return new Set(plain === '' ? [agentId] : [agentId, plain]);
 }
 
@@ -67,12 +67,16 @@ export async function withCaution<T>(agentId: string, reason: string, work: () =
 }
 
 /**
- * Run one attempt of a task. What a failed attempt left behind stays under
- * caution, also when the next attempt succeeds.
+ * Pass work on: if the caller is under caution, so is all of `work`, also when
+ * the caller does not wait for it. Call it before the first `await`.
+ *
+ * @param callerId - The agent that passes the work on
+ * @param agentId - The agent that gets it, or `null` for several steps that each pass it on
  */
-export function cautiousAttempt<T>(work: () => Promise<T>): Promise<T> {
-  const parent = running.getStore();
-  return parent?.active ? settle({ reason: parent.reason, active: true, parent }, work) : work();
+export function passCaution<T>(callerId: string | undefined, agentId: string | null, work: () => Promise<T>): Promise<T> {
+  const reason = cautionFor(String(callerId ?? ''));
+  if (reason === null) return work();
+  return agentId === null ? settle({ reason, active: true, parent: running.getStore() }, work) : withCaution(agentId, reason, work);
 }
 
 /** Run `work` for `task`, which ends with it unless it fails. */

@@ -22,7 +22,7 @@ import type {
   AdapterEventHandler,
   AdapterEventType,
 } from '../types/agent-adapter';
-import { cautiousAttempt } from '../lib/caution';
+import { passCaution } from '../lib/caution';
 import { AdapterAlreadyRegisteredError, AdapterNotFoundError, ValidationError } from '../lib/errors';
 import { CircuitBreaker, CircuitOpenError } from '../lib/circuit-breaker';
 import type { CircuitBreakerConfig, CircuitState } from '../lib/circuit-breaker';
@@ -444,6 +444,14 @@ export class AdapterRegistry {
     payload: AgentPayload,
     context: AgentContext
   ): Promise<AgentResult> {
+    return passCaution(context?.agentId, agentId, () => this.route(agentId, payload, context));
+  }
+
+  private async route(
+    agentId: string,
+    payload: AgentPayload,
+    context: AgentContext
+  ): Promise<AgentResult> {
     if (this.governor) {
       // The calling agent is the one being governed; the target agent is the resource it touches.
       const verdict = governorVerdict(this.governor, { agentId: context?.agentId || agentId, kind: 'agent', resource: agentId });
@@ -521,7 +529,8 @@ export class AdapterRegistry {
     payload: AgentPayload,
     context: AgentContext
   ): Promise<AgentResult> {
-    return cautiousAttempt(() => this.attempt(adapter, agentId, payload, context));
+    // One task for each attempt: what a failed one left behind stays under caution
+    return passCaution(context?.agentId, agentId, () => this.attempt(adapter, agentId, payload, context));
   }
 
   private async attempt(

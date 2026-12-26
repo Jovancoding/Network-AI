@@ -32,7 +32,7 @@ import { SharedBlackboard } from './lib/shared-blackboard';
 import { AuthGuardian, type JustificationMode } from './lib/auth-guardian';
 import { checkInstruction, injectionMessage, instructionProblem } from './lib/instruction-limit';
 import { checkMaterial, contextCheckOf, cautionReason, contextWarning, type ContextCheck, type MaterialResult } from './lib/task-material';
-import { cautionFor, cautionSettingOf, withCaution, type CautionSetting } from './lib/caution';
+import { cautionFor, cautionSettingOf, passCaution, withCaution, type CautionSetting } from './lib/caution';
 import { attachRequest, detached, OriginalRequestStore, type OriginalRequest } from './lib/original-request';
 import { ExplainabilityTracer } from './lib/explainability';
 import type { DecisionCard, DecisionFactor } from './lib/explainability';
@@ -314,6 +314,10 @@ export class SwarmOrchestrator implements OpenClawSkill {
         },
       };
     }
+    return passCaution(context.agentId, null, () => this.executeChecked(action, params, context));
+  }
+
+  private async executeChecked(action: string, params: Record<string, unknown>, context: SkillContext): Promise<SkillResult> {
     const traceId = randomUUID();
 
     // P0: Route through SecureSwarmGateway -- sanitization + rate limiting
