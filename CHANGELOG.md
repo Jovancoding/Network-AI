@@ -7,15 +7,26 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
-### Changed
-- **The approval request of a file change shows what will be written.** `ApprovalRequest.content` has a preview, the size, and the SHA-256 of the content. The approval inbox, the MCP prompt, and the console show it. Secrets that Network-AI recognizes are hidden, invisible and control characters are shown as escapes, and the preview says how many characters it leaves out (it shows the first 20,000). The events and history of `AgentRuntime`, the history of the inbox, and the audit log keep only size and hash; the inbox event `new` has the preview, because a page of your own needs it. The content can be private in other ways, so give access to approvals only to people who may see it.
-- **Stopping one agent ends the programs it runs.** `AgentRuntime.stopAgent(agentId, reason)` ends its commands together with the programs they started, and withdraws what still waits for approval, also from the inbox. A program whose starter has already ended cannot be found this way: `leftRunning` counts the ones that still hold the output of their command, and one that detached itself completely is not noticed. Use a sandbox when that matters. Pass the runtime to `QuarantineManager` as `runtime`, and a quarantine does this too, as the new step `programs`, which fails when something is left.
-- `AgentRuntime.halt()`, an aborted `signal`, and `ShellExecutor.killAll()` also end the programs that a command started. `halt()` and `signal` also end commands in a sandbox. If you wrote your own `ISandboxRunner`, end the run when `request.signal` is aborted, and leave the signal out if you send the request to another process or thread.
-- A command or file operation that was approved after its agent was halted in the governor is refused. Your own `ActionGovernor` can support this with `haltedReason(agentId)`.
-- File names, reasons, and agent names in the MCP prompt and the console are shown on one line, with misleading characters as escapes.
-- **An approved command is refused if its script changed in the meantime.** When a command needs approval, `AgentRuntime` records the program, the scripts that the command names, and the `package.json` or `Makefile` a runner reads. If one of them is different, gone, or new when the command is about to start, the command is refused and has to be approved again. `ApprovalRequest.scripts` lists the files with their SHA-256. Commands of the Legacy Shield that need approval get the same check. Files that a script loads by itself are not covered.
+## [9.1.0] - 2026-12-27
+
+You see what a file change will write before you approve it, an approval counts only for the script you approved, and stopping an agent also ends the programs it started. You may get more approval questions than before, so read the next part first.
+
+### Before you update
 - **In enforce mode, the Claude Code hook also asks before a change of instruction files, settings of other coding agents, and git hooks:** `CLAUDE.md`, `AGENTS.md`, `GEMINI.md`, rules of Cursor, Windsurf, Cline and Copilot, `.claude/rules`, `.claude/output-styles`, `.codex`, `.gemini`, `.cursor`, `.windsurf`, `.git/hooks`, `.git/config`, and `.husky`. An `--allow` pattern does not skip this. Reading them, and a plain `git add` or `git commit` that names an instruction file, do not ask.
+- **An approved command is refused if its script changed in the meantime.** When a command needs approval, `AgentRuntime` records the program, the scripts that the command names, and the `package.json` or `Makefile` a runner reads. If one of them is different, gone, or new when the command is about to start, the command is refused and has to be approved again. `ApprovalRequest.scripts` lists the files with their SHA-256. Commands of the Legacy Shield that need approval get the same check. Files that a script loads by itself are not covered.
+- A command or file operation that was approved after its agent was halted in the governor is refused. Your own `ActionGovernor` can support this with `haltedReason(agentId)`.
+- **The approval request of a file change shows what will be written**, so approvals can now contain private text. `ApprovalRequest.content` has a preview, the size, and the SHA-256 of the content. The approval inbox, the MCP prompt, and the console show it. Secrets that Network-AI recognizes are hidden, invisible and control characters are shown as escapes, and the preview says how many characters it leaves out (it shows the first 20,000). The events and history of `AgentRuntime`, the history of the inbox, and the audit log keep only size and hash; the inbox event `new` has the preview, because a page of your own needs it. The content can be private in other ways, so give access to approvals only to people who may see it.
+- `AgentRuntime.halt()`, an aborted `signal`, and `ShellExecutor.killAll()` also end the programs that a command started. `halt()` and `signal` also end commands in a sandbox. If you wrote your own `ISandboxRunner`, end the run when `request.signal` is aborted, and leave the signal out if you send the request to another process or thread.
 - `AgentRuntime.writeFile()` refuses content that is not a string.
+
+### Known limits
+- The check of an approved command covers the program, the scripts that the command names, and the `package.json` or `Makefile` a runner reads. It does not cover files that a script loads by itself.
+- Outside a sandbox, a program whose starter has already ended cannot be found when its agent is stopped. `leftRunning` counts the ones that still hold the output of their command.
+- The preview of a file change hides only secrets that Network-AI recognizes.
+
+### Changed
+- **Stopping one agent ends the programs it runs.** `AgentRuntime.stopAgent(agentId, reason)` ends its commands together with the programs they started, and withdraws what still waits for approval, also from the inbox. A program whose starter has already ended cannot be found this way: `leftRunning` counts the ones that still hold the output of their command, and one that detached itself completely is not noticed. Use a sandbox when that matters. Pass the runtime to `QuarantineManager` as `runtime`, and a quarantine does this too, as the new step `programs`, which fails when something is left.
+- File names, reasons, and agent names in the MCP prompt and the console are shown on one line, with misleading characters as escapes.
 - `ContainerSandboxRunner` tries again to kill a container that did not exist yet when its time ran out.
 
 ### Added
