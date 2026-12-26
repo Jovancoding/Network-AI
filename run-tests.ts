@@ -54,6 +54,7 @@ const SUITES = [
   'test-phase22.ts',
   'test-value-types.ts',
   'test-exact-text.ts',
+  'test-task-material.ts',
   'test-governance.ts',
   'test-influence.ts',
   'test-asi.ts',

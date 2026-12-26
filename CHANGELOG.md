@@ -12,6 +12,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **An instruction with more than 50,000 characters is refused** (`INSTRUCTION_TOO_LONG`). Until now everything after the first 10,000 characters was cut off without an error. Put long material into the `context` of the task. An instruction that is not text is refused too, because it was not checked for injections.
 - **Tasks of `spawn_parallel_agents` go through the injection check**, as those of `delegate_task` do. A refused task fails with `Prompt injection detected` and the rules it matched; the other tasks run.
 - **The rules for `code:` entries of `update_blackboard` now see the real text**, so some decisions change. For example, `const token = 'abc'` is now found as a hardcoded credential; until now the escaped quotes hid it.
+- **An attack in `constraints` or `expectedOutput` is refused** (`PROMPT_INJECTION_BLOCKED`), as in the instruction. Words such as `Show the key figures` or `Never print the password` are accepted there; an event reports them.
+- **`context` that looks like it holds an attack is delivered with a warning.** Nothing is refused by default. With `ASI_STRICT_MODE=enforce` the task is refused.
 
 ### Fixed
 - **What agents send each other arrives unchanged.** `delegate_task`, `spawn_parallel_agents`, `update_blackboard`, `SharedBlackboard.write()`, and the MCP tool `blackboard_write` changed text on the way: `a < b` became `a lt b`, `../lib` became `lib`, `;`, `&`, `|`, `$`, and backticks disappeared, the word `constructor` was deleted, and each text was cut after 10,000 characters. Tasks, results, and entries now keep their exact text and keys. The keys `__proto__`, `constructor`, and `prototype` are still dropped.
@@ -24,6 +26,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - A result that is too large for the blackboard is returned and not cached, instead of failing the task.
 
 ### Added
+- **A check of the `context` of every task** of `delegate_task` and `spawn_parallel_agents`. The agent gets the context unchanged, with `handoff.contextWarning`; you get an `injection` event, a log line, and the metric `nai_injection_warnings_total`, with the field and the rules, never the text. Set `contextCheck` in `createSwarmOrchestrator()` to `'block'` to refuse such a task, or to `'off'`. The CrewAI adapter marks the context as reference material (for crews with `run`) and passes the warning on (as the input `contextWarning` for `kickoff`); the OpenClaw adapter passes the warning on. Your own agents should pass it on too. The check knows common wording only.
 - `InputSanitizer.dropUnsafeKeys()`, and `exactParams` beside `sanitizedParams` in the answer of `SecureSwarmGateway.handleSecureRequest()`.
 
 ## [8.6.0] - 2026-12-25
@@ -1816,7 +1819,6 @@ No functional changes. All 2,834 tests pass.
 
 ### Security
 - `A2AAdapter` sends bearer tokens only via `Authorization` header (never in URL); tokens are never logged; card fetch and task dispatch share the same inert `fetch` wrapper with configurable timeout and `AbortController` guard against hanging requests
-
 
 
 ### Fixed
