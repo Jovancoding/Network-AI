@@ -203,7 +203,7 @@ class Scan {
     const rules = new Set<string>();
     for (const form of new Set([text, withoutHidingParts(text), withoutHidingParts(text, true)])) {
       // Long gaps must not push the parts of a phrase into different pieces.
-      const short = form.replace(/[^\S\n]+/g, ' ').replace(/\n\s+/g, '\n').replace(/\bdan\b/gi, (word) => (word === 'DAN' ? word : 'day')); // a name, and a word in other languages
+      const short = form.replace(/[^\S\n]+/g, ' ').replace(/\n\s+/g, '\n');
       for (let at = 0; at === 0 || at + OVERLAP < short.length; at += PIECE - OVERLAP) {
         const found = this.shield.analyze(short.slice(at, at + PIECE));
         if (!found.safe) for (const rule of found.matchedRules) rules.add(rule);
