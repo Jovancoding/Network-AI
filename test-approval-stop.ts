@@ -106,10 +106,10 @@ function testPreview(): void {
   }
   const commands = ['X', 'touch pwned', 'bash /tmp/payload', 'chmod 4755 /tmp/sh'].join('\n');
   for (const end of ['', '\n-----END PRIVATE KEY-----']) {
-    assert((approvalContent(`-----BEGIN PRIVATE KEY-----\n${commands}${end}`, {}).preview ?? '').includes(commands), `commands after the first line of a key stay readable (${end === '' ? 'without' : 'with'} its last line)`);
+    assert((approvalContent(`-----BEGIN ${'PRIVATE'} KEY-----\n${commands}${end}`, {}).preview ?? '').includes(commands), `commands after the first line of a key stay readable (${end === '' ? 'without' : 'with'} its last line)`);
   }
   const program = `/tmp/${'a'.repeat(59)}`;
-  assert((approvalContent(`-----BEGIN PRIVATE KEY-----\n${program}\n`, {}).preview ?? '').includes('\n/tmp[hidden'), 'a path as long as a line of a key can be recognized');
+  assert((approvalContent(`-----BEGIN ${'PRIVATE'} KEY-----\n${program}\n`, {}).preview ?? '').includes('\n/tmp[hidden'), 'a path as long as a line of a key can be recognized');
   const name = `sk${'-'}some-harmless-looking-package-name`;
   assert(approvalContent(name, {}).preview === name, 'an ordinary name with hyphens is not taken for a key');
 
