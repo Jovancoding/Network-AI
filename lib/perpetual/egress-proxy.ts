@@ -32,6 +32,7 @@ import { PQ_TLS_GROUP, postQuantumTlsSupported } from './pq-tls';
 import type { SignedLease } from './types';
 import { recordedBody, type ConversationEntry, type ConversationRecorder } from './conversation-log';
 import type { PublicKeyLike } from '../pq-crypto';
+import { cautionFor } from '../caution';
 import { governorVerdict, type ActionGovernor } from '../defence/blast-radius';
 
 /** One upstream an agent may reach by name. */
@@ -67,6 +68,11 @@ export interface EgressRoute {
    * not forwarded, and an answer that cannot be stored is not returned.
    */
   record?: boolean;
+  /**
+   * A run under caution (`lib/caution.ts`) gets no answer from this route,
+   * unless this is `'allow'`: set it on the route to the agent's own AI model.
+   */
+  duringCaution?: 'refuse' | 'allow';
 }
 
 /** One proxy decision, for the audit trail. */
@@ -218,6 +224,7 @@ export class EgressProxy {
       }
       if (route.record !== undefined && typeof route.record !== 'boolean') throw new TypeError(`EgressProxy: route ${route.name} has an invalid record setting`);
       if (route.record && typeof options.recorder?.record !== 'function') throw new TypeError(`EgressProxy: route ${route.name} is recorded, but no recorder is set`);
+      if (route.duringCaution !== undefined && route.duringCaution !== 'refuse' && route.duringCaution !== 'allow') throw new TypeError(`EgressProxy: route ${route.name} has an invalid duringCaution setting`);
       const fin = route.financial;
       if (fin && (!/^[A-Za-z0-9_]{1,64}(\.[A-Za-z0-9_]{1,64}){0,7}$/.test(fin.amountField)
         || !(fin.maxPerRequestUsd >= 0 && Number.isFinite(fin.maxPerRequestUsd))
@@ -334,6 +341,7 @@ export class EgressProxy {
     if (blocked !== undefined) return this.deny(res, 403, 'run blocked', ctx);
     if (!(lease.claims.scope.destinations ?? []).includes(routeName)) return this.deny(res, 403, 'route outside lease scope', ctx);
     if (!(await this.leaseActive(lease.claims.leaseId, lease.claims.runId))) return this.deny(res, 403, 'lease revoked or paused', ctx);
+    if (route.duringCaution !== 'allow' && cautionFor(ctx.runId) !== null) return this.deny(res, 403, 'run under caution', ctx);
     if (!this.allowRate(lease.claims.leaseId)) return this.deny(res, 429, 'rate limit', ctx);
 
     const method = (req.method ?? 'GET').toUpperCase();

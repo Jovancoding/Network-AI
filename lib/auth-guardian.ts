@@ -26,6 +26,7 @@ import {
   type SignatureAlg,
 } from './pq-crypto';
 import { InputSanitizer } from '../security';
+import { cautionFor } from './caution';
 import { ValidationError } from './errors';
 import {
   CONFIG,
@@ -258,6 +259,12 @@ export class AuthGuardian {
     }
 
     this.log('permission_request', { agentId: safeAgentId, resourceType, justification: safeJustification, scope });
+
+    const caution = cautionFor(agentId);
+    if (caution !== null) {
+      this.log('permission_denied', { agentId: safeAgentId, resourceType, reason: 'under_caution' });
+      return { granted: false, grantToken: null, expiresAt: null, restrictions: [], reason: `Refused until the current task ends, because ${caution}` };
+    }
 
     // Check if agent is allowed to access this resource type
     const agentConfig = this.agentTrustConfigs.get(safeAgentId);

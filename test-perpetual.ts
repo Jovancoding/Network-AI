@@ -50,6 +50,7 @@ import {
   pcrExtend,
   signKeyRotation,
 } from './lib/perpetual';
+import { withCaution } from './lib/caution';
 import type { ConversationEntry, ConversationRecorder, EgressEvent, EgressRoute, Heartbeat, LeaseAuthorityOptions, LeaseDecision, LeaseTransport, RenewalPolicy, SignedBudgetPolicy, SignedGuardedApproval, SignedLease, SignedPolicy } from './lib/perpetual';
 import { AgentRuntime } from './lib/agent-runtime';
 import { GovernedModelGateway } from './lib/model-gateway';
@@ -523,6 +524,9 @@ async function testProxyHeaders(): Promise<void> {
     'X_Api_Key': 'from-agent', 'X_Forwarded_User': 'root', 'X-Forwarded-Groups': 'root', 'X-Auth-Request-User': 'root', 'Remote-User': 'root', 'X-Original-URL': '/admin', 'X-Hop': 'h', Connection: 'close, x-hop',
   };
   try {
+    const careful: EgressEvent[] = [];
+    const statuses = await withCaution('run-hd', 'of a test', async () => [await send(make({}, careful), {}), await send(make({ duringCaution: 'allow' }), {})]);
+    assert(JSON.stringify(statuses) === '[403,200]' && careful[0]?.reason === 'run under caution' && await send(make({}), {}) === 200, 'a run under caution gets no answer, except from a route that allows it', JSON.stringify([statuses, careful]));
     const open: EgressEvent[] = [];
     await send(make({}, open), agentHeaders);
     assert(seen['x-api-key'] === apiKey && seen['x_api_key'] === undefined, 'the agent cannot add to the injected credential, in any spelling', String(seen['x-api-key']));

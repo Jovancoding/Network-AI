@@ -22,6 +22,7 @@ import type {
   AdapterEventHandler,
   AdapterEventType,
 } from '../types/agent-adapter';
+import { cautiousAttempt } from '../lib/caution';
 import { AdapterAlreadyRegisteredError, AdapterNotFoundError, ValidationError } from '../lib/errors';
 import { CircuitBreaker, CircuitOpenError } from '../lib/circuit-breaker';
 import type { CircuitBreakerConfig, CircuitState } from '../lib/circuit-breaker';
@@ -514,7 +515,16 @@ export class AdapterRegistry {
   /**
    * Single adapter execution attempt with event emission.
    */
-  private async executeOnce(
+  private executeOnce(
+    adapter: IAgentAdapter,
+    agentId: string,
+    payload: AgentPayload,
+    context: AgentContext
+  ): Promise<AgentResult> {
+    return cautiousAttempt(() => this.attempt(adapter, agentId, payload, context));
+  }
+
+  private async attempt(
     adapter: IAgentAdapter,
     agentId: string,
     payload: AgentPayload,

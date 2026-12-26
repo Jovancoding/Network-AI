@@ -31,7 +31,8 @@ import type { IAgentAdapter, AgentPayload, AgentContext, AdapterConfig } from '.
 import { SharedBlackboard } from './lib/shared-blackboard';
 import { AuthGuardian, type JustificationMode } from './lib/auth-guardian';
 import { checkInstruction, injectionMessage, instructionProblem } from './lib/instruction-limit';
-import { checkMaterial, contextCheckOf, contextWarning, type ContextCheck, type MaterialResult } from './lib/task-material';
+import { checkMaterial, contextCheckOf, cautionReason, contextWarning, type ContextCheck, type MaterialResult } from './lib/task-material';
+import { cautionFor, cautionSettingOf, withCaution, type CautionSetting } from './lib/caution';
 import { attachRequest, detached, OriginalRequestStore, type OriginalRequest } from './lib/original-request';
 import { ExplainabilityTracer } from './lib/explainability';
 import type { DecisionCard, DecisionFactor } from './lib/explainability';
@@ -143,6 +144,7 @@ export class SwarmOrchestrator implements OpenClawSkill {
   private readonly originalRequests = new OriginalRequestStore();
   private readonly requireOriginalRequest: boolean;
   private readonly contextCheck: ContextCheck;
+  private readonly caution: CautionSetting;
   /** Root workspace path -- used as the parent for named board subdirectories */
   private _workspacePath: string;
 
@@ -167,6 +169,12 @@ export class SwarmOrchestrator implements OpenClawSkill {
        * unchanged with a warning, `'block'` refuses the task, `'off'` does not check. `ASI_STRICT_MODE=enforce` always blocks.
        */
       contextCheck?: ContextCheck;
+      /**
+       * Which tasks put their agent under caution until they end: `'flagged'` (default), those with a warning about
+       * their context; `'always'`, every task with context; `'off'`, none. Under caution, commands and file changes
+       * through {@link AgentRuntime} need approval, and requests to {@link AuthGuardian} are refused.
+       */
+      caution?: CautionSetting;
     }
   ) {
     if (workspacePath !== undefined && typeof workspacePath !== 'string') {
@@ -180,6 +188,7 @@ export class SwarmOrchestrator implements OpenClawSkill {
     }
     this.requireOriginalRequest = options?.requireOriginalRequest ?? false;
     this.contextCheck = contextCheckOf(options?.contextCheck);
+    this.caution = cautionSettingOf(options?.caution);
     this._workspacePath = workspacePath;
     this.blackboard = new SharedBlackboard(workspacePath);
     this.authGuardian = new AuthGuardian({
@@ -194,6 +203,7 @@ export class SwarmOrchestrator implements OpenClawSkill {
       injectionShield: this.injectionShield,
       onInjection: (result, agentId) => this.reportInjection(result, agentId),
       contextCheck: this.contextCheck,
+      caution: this.caution,
       onMaterial: (result, agentId, targetAgent) => this.reportMaterial(result, agentId, targetAgent),
     });
     this.gateway = new SecureSwarmGateway();
@@ -621,8 +631,12 @@ export class SwarmOrchestrator implements OpenClawSkill {
       };
 
       const otelSpan = this.otel.startDelegation(context.agentId, targetAgent, handoff.handoffId);
+      const execute = () => this.adapters.executeAgent(targetAgent, agentPayload, agentContext);
+      // An agent under caution cannot shake it off by passing the work on.
+      const caution = cautionReason(material, taskPayload, this.caution) ?? cautionFor(context.agentId);
       const result = await Promise.race([
-        this.adapters.executeAgent(targetAgent, agentPayload, agentContext),
+        // Until the adapter is done, also when the caller stops waiting.
+        caution === null ? execute() : withCaution(targetAgent, caution, execute),
         this.timeoutPromise(timeout),
       ]);
       otelSpan.setAttribute('agent.result.success', result.success);
@@ -1266,6 +1280,8 @@ export { SharedBlackboard, storedBlackboardKey } from './lib/shared-blackboard';
 export { AuthGuardian } from './lib/auth-guardian';
 export type { JustificationMode } from './lib/auth-guardian';
 export type { ContextCheck, MaterialFinding, MaterialResult } from './lib/task-material';
+export { cautionFor, withCaution } from './lib/caution';
+export type { CautionSetting } from './lib/caution';
 export { TaskDecomposer } from './lib/task-decomposer';
 export { ExplainabilityTracer } from './lib/explainability';
 export type { DecisionCard, DecisionFactor } from './lib/explainability';
@@ -1848,12 +1864,14 @@ export function createSwarmOrchestrator(config?: Partial<typeof CONFIG> & {
   requireOriginalRequest?: boolean;
   /** See the option of the same name of {@link SwarmOrchestrator} */
   contextCheck?: ContextCheck;
+  /** See the option of the same name of {@link SwarmOrchestrator} */
+  caution?: CautionSetting;
 }): SwarmOrchestrator {
   if (config !== undefined && (typeof config !== 'object' || config === null || Array.isArray(config))) {
     throw new ValidationError('config must be a plain object');
   }
   if (config) {
-    const { adapters: adapterList, adapterRegistry, trustLevels, resourceProfiles, validationConfig, qualityThreshold, aiReviewCallback, justificationMode, requireOriginalRequest, contextCheck, ...rest } = config;
+    const { adapters: adapterList, adapterRegistry, trustLevels, resourceProfiles, validationConfig, qualityThreshold, aiReviewCallback, justificationMode, requireOriginalRequest, contextCheck, caution, ...rest } = config;
     Object.assign(CONFIG, rest);
 
     const registry = adapterRegistry ?? new AdapterRegistry();
@@ -1866,6 +1884,7 @@ export function createSwarmOrchestrator(config?: Partial<typeof CONFIG> & {
       justificationMode,
       requireOriginalRequest,
       contextCheck,
+      caution,
     });
 
     // Initialize adapters if provided

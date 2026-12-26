@@ -12,6 +12,7 @@
  */
 
 import { isAsiEnforcing } from './asi/config';
+import type { CautionSetting } from './caution';
 import { ValidationError } from './errors';
 import { withoutHidingParts } from './instruction-limit';
 import type { TaskPayload } from './orchestrator-types';
@@ -95,6 +96,18 @@ export function contextWarning(check: MaterialResult): string | undefined {
 function isAttack(finding: MaterialFinding): boolean {
   const rules = finding.rules.filter((rule) => !WEAK_RULE.test(rule));
   return rules.length > 1 || rules.some((rule) => !PARTIAL_RULE.test(rule));
+}
+
+/**
+ * Why the agent must work under caution (see `withCaution`), or `null`.
+ *
+ * @param setting - `'always'` covers every task that has a context
+ */
+export function cautionReason(check: MaterialResult, task: TaskPayload, setting: CautionSetting): string | null {
+  if (setting === 'off') return null;
+  if (contextWarning(check) !== undefined) return 'the context of its task may hold an attack';
+  const empty = task.context === undefined || task.context === null || (isPlain(task.context) && Object.keys(task.context).length === 0);
+  return setting === 'always' && !empty ? 'its task has context from outside' : null;
 }
 
 function refusalOf(finding: MaterialFinding): string {

@@ -15,8 +15,9 @@ import { ValidationError } from './errors';
 import { checkInstruction, injectionMessage, instructionProblem } from './instruction-limit';
 import { attachRequest, detached, type OriginalRequest, type OriginalRequestStore } from './original-request';
 import { SharedBlackboard } from './shared-blackboard';
-import { checkMaterial, contextCheckOf, contextWarning, type ContextCheck, type MaterialResult } from './task-material';
+import { checkMaterial, contextCheckOf, cautionReason, contextWarning, type ContextCheck, type MaterialResult } from './task-material';
 import { AuthGuardian } from './auth-guardian';
+import { cautionFor, cautionSettingOf, withCaution, type CautionSetting } from './caution';
 import { CONFIG } from './orchestrator-types';
 import type {
   SkillContext,
@@ -46,6 +47,7 @@ export class TaskDecomposer {
   private readonly injectionShield: PromptInjectionShield;
   private readonly onInjection: ((result: PromptInjectionResult, agentId: string) => void) | undefined;
   private readonly contextCheck: ContextCheck;
+  private readonly caution: CautionSetting;
   private readonly onMaterial: ((result: MaterialResult, agentId: string, targetAgent: string) => void) | undefined;
 
   constructor(
@@ -61,6 +63,8 @@ export class TaskDecomposer {
       onInjection?: (result: PromptInjectionResult, agentId: string) => void;
       /** What to do when `context` looks like it holds an attack (default `'flag'`) */
       contextCheck?: ContextCheck;
+      /** Which tasks put their agent under caution (default `'flagged'`) */
+      caution?: CautionSetting;
       /** Told when `context`, `constraints`, or `expectedOutput` is flagged or refused, with the sender and the agent it is for */
       onMaterial?: (result: MaterialResult, agentId: string, targetAgent: string) => void;
     }
@@ -82,6 +86,7 @@ export class TaskDecomposer {
     this.injectionShield = options?.injectionShield ?? new PromptInjectionShield();
     this.onInjection = options?.onInjection;
     this.contextCheck = contextCheckOf(options?.contextCheck);
+    this.caution = cautionSettingOf(options?.caution);
     this.onMaterial = options?.onMaterial;
   }
 
@@ -237,7 +242,10 @@ export class TaskDecomposer {
         ...(request ? { requestId: request.id } : {}),
       };
 
-      const result = await this.adapterRegistry.executeAgent(task.agentType, agentPayload, agentContext);
+      const execute = () => this.adapterRegistry.executeAgent(task.agentType, agentPayload, agentContext);
+      // An agent under caution cannot shake it off by passing the work on.
+      const caution = cautionReason(material, task.taskPayload, this.caution) ?? cautionFor(context.agentId);
+      const result = await (caution === null ? execute() : withCaution(task.agentType, caution, execute));
 
       // Drop unsafe keys from adapter output before returning/caching; its text stays as it is
       let sanitizedData = result.data;

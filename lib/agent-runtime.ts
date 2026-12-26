@@ -16,6 +16,7 @@
  */
 
 import { spawn } from 'child_process';
+import { cautionFor } from './caution';
 import { resolveProgram } from './program-path';
 import type { ChildProcess } from 'child_process';
 import { createHash } from 'crypto';
@@ -172,6 +173,8 @@ export interface ApprovalRequest {
   agentId: string;
   /** Why the agent needs this */
   justification?: string;
+  /** Why this needs approval although it normally may not: the agent is under caution (`lib/caution.ts`) */
+  caution?: string;
   /** Risk assessment */
   risk: 'low' | 'medium' | 'high';
   /** Timestamp of request */
@@ -1066,7 +1069,8 @@ export class ApprovalGate extends EventEmitter {
   async request(req: ApprovalRequest): Promise<ApprovalDecision> {
     this.emit('requested', req);
 
-    if (this.autoApproveAll) {
+    // Under caution a person decides, not a setting.
+    if (this.autoApproveAll && req.caution === undefined) {
       const decision: ApprovalDecision = { approved: true, approvedBy: 'auto-approve-all' };
       this.history.push({ request: req, decision });
       this.emit('decided', req, decision);
@@ -1074,7 +1078,7 @@ export class ApprovalGate extends EventEmitter {
     }
 
     if (!this.callback) {
-      const decision: ApprovalDecision = { approved: false, reason: 'No approval callback configured' };
+      const decision: ApprovalDecision = { approved: false, reason: req.caution === undefined ? 'No approval callback configured' : `A person must approve this, because ${req.caution}, but no approval callback is configured` };
       this.history.push({ request: req, decision });
       this.emit('decided', req, decision);
       return decision;
@@ -1185,7 +1189,8 @@ export class AgentRuntime extends EventEmitter {
     await this.checkProof('shell_exec', this.shellProofArgs(command), agentId, command, opts.proof);
 
     // Approval check
-    const needsApproval = opts.requiresApproval ?? this.policy.requiresApproval(command);
+    const caution = cautionFor(agentId);
+    const needsApproval = caution !== null || (opts.requiresApproval ?? this.policy.requiresApproval(command));
     if (needsApproval) {
       const decision = await this.gate.request({
         type: 'shell',
@@ -1193,6 +1198,7 @@ export class AgentRuntime extends EventEmitter {
         agentId,
         risk: this.policy.assessRisk(command),
         timestamp: Date.now(),
+        ...(caution === null ? {} : { caution }),
       });
       if (!decision.approved) {
         this.audit({ action: 'shell_execute', agentId, target: command, result: 'denied', details: { reason: decision.reason } });
@@ -1289,8 +1295,9 @@ export class AgentRuntime extends EventEmitter {
       throw err;
     }
 
+    const caution = cautionFor(agentId);
     const decision = await this.gate.request({
-      type: 'file_write', target: filePath, agentId, risk: 'medium', timestamp: Date.now(),
+      type: 'file_write', target: filePath, agentId, risk: 'medium', timestamp: Date.now(), ...(caution === null ? {} : { caution }),
     });
     if (!decision.approved) {
       this.audit({ action: 'file_write', agentId, target: filePath, result: 'denied' });
