@@ -19,12 +19,16 @@
 import { EventEmitter } from 'events';
 import { IncomingMessage, ServerResponse, Server } from 'http';
 import { randomBytes } from 'crypto';
+import { withoutPreview } from './approval-content';
 import type { ApprovalRequest, ApprovalDecision, ApprovalCallback } from './agent-runtime';
 import { assertAuthenticatedBind, bearerToken, createHardenedServer, matchesSecret, parseJsonObject, parseRequestTarget, readRequestBody, RequestBodyTooLargeError, secretDigest } from './server-guards';
 
 // ============================================================================
 // TYPES
 // ============================================================================
+
+/** Reason of a request whose action was stopped before anybody decided */
+const WITHDRAWN = 'Withdrawn: the action was stopped';
 
 /** Status of an approval entry */
 export type ApprovalStatus = 'pending' | 'approved' | 'denied' | 'expired';
@@ -165,16 +169,18 @@ export class ApprovalInbox extends EventEmitter {
    * Each call enqueues a pending approval and waits for resolution.
    */
   callback(): ApprovalCallback {
-    return (request: ApprovalRequest): Promise<ApprovalDecision> => {
-      return this.enqueue(request);
+    return (request: ApprovalRequest, signal?: AbortSignal): Promise<ApprovalDecision> => {
+      return this.enqueue(request, undefined, signal);
     };
   }
 
   /**
    * Enqueue an approval request. Returns a promise that resolves when
-   * the request is approved, denied, or expires.
+   * the request is approved, denied, or expires. It is denied when `signal`
+   * is aborted, because the action was stopped.
    */
-  enqueue(request: ApprovalRequest, timeoutMs?: number): Promise<ApprovalDecision> {
+  enqueue(request: ApprovalRequest, timeoutMs?: number, signal?: AbortSignal): Promise<ApprovalDecision> {
+    if (signal?.aborted) return Promise.resolve({ approved: false, reason: WITHDRAWN });
     if (this.pending.size >= this.maxPending) {
       return Promise.resolve({ approved: false, reason: 'Approval queue is full' });
     }
@@ -190,7 +196,13 @@ export class ApprovalInbox extends EventEmitter {
       timeoutMs: timeout,
     };
 
-    return new Promise<ApprovalDecision>((resolve) => {
+    return new Promise<ApprovalDecision>((settle) => {
+      const withdraw = (): void => { this.deny(id, undefined, WITHDRAWN); };
+      signal?.addEventListener('abort', withdraw, { once: true });
+      const resolve = (decision: ApprovalDecision): void => {
+        signal?.removeEventListener('abort', withdraw);
+        settle(decision);
+      };
       const timer = timeout > 0
         ? setTimeout(() => this.expire(id), timeout)
         : null;
@@ -403,6 +415,9 @@ export class ApprovalInbox extends EventEmitter {
     record.entry.status = status;
     record.entry.decision = decision;
     record.entry.resolvedAt = Date.now();
+
+    // The preview is for the decision only.
+    record.entry.request = withoutPreview(record.entry.request);
 
     this.pending.delete(id);
     this.addToHistory(record.entry);

@@ -22,6 +22,7 @@ import {
   RuntimePolicyError,
   RuntimeApprovalError,
 } from '../lib/agent-runtime';
+import { formatApprovalContent, visibleLine } from '../lib/approval-content';
 import { LockedBlackboard } from '../lib/locked-blackboard';
 import { FederatedBudget } from '../lib/federated-budget';
 import { JourneyFSM } from '../lib/fsm-journey';
@@ -131,9 +132,10 @@ async function main(): Promise<void> {
           approved: false,
           reason: `Operation requires approval ([${req.type}] ${req.target}); pipe mode has no interactive approver. Re-run with --auto-approve to permit it.`,
         })
-      : async (req) => {
+      : async (req, signal) => {
       // Interactive approval via console
-      ui.log(`APPROVAL NEEDED: [${req.type}] ${req.target} (risk: ${req.risk})${req.caution ? ` because ${req.caution}` : ''}`, 'approval');
+      ui.log(`APPROVAL NEEDED: [${req.type}] ${visibleLine(req.target)} (risk: ${req.risk})${req.caution ? ` because ${visibleLine(req.caution)}` : ''}`, 'approval');
+      if (req.content) ui.log(formatApprovalContent(req.content), 'approval');
       ui.log(`Type 'approve' or 'deny <reason>'`, 'approval');
 
       // Store pending approval for the approve/deny commands
@@ -144,6 +146,13 @@ async function main(): Promise<void> {
 
       return new Promise<{ approved: boolean; approvedBy?: string; reason?: string }>((resolve) => {
         pendingApproval = { resolve, request: req };
+        const mine = pendingApproval;
+        signal?.addEventListener('abort', () => {
+          if (pendingApproval !== mine) return;
+          pendingApproval = null;
+          ui.updateStatus({ pendingApprovals: Math.max(0, ui.getStatus().pendingApprovals - 1) });
+          ui.log(`No longer needs approval: [${req.type}] ${visibleLine(req.target)}`, 'approval');
+        }, { once: true });
       });
     },
   });
@@ -535,7 +544,7 @@ async function main(): Promise<void> {
   });
 
   runtime.on('policy:violation', (agentId: string, target: string, reason: string) => {
-    ui.log(`BLOCKED: ${agentId} tried ${target} — ${reason}`, 'error');
+    ui.log(`BLOCKED: ${agentId} tried ${visibleLine(target)} — ${reason}`, 'error');
   });
 
   runtime.on('approval:requested', () => {

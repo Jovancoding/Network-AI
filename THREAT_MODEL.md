@@ -323,6 +323,7 @@ operators must address them at the infrastructure layer:
 | Shared hardened HTTP servers, bounded bodies, canonical parsers; conformance test over every server | `lib/server-guards.ts`, `test-server-conformance.ts` | Adversary 3.1 |
 | Durable blackboard commits (fsync) and network-filesystem lock detection | `lib/locked-blackboard.ts` | Adversary 3.5, crash consistency |
 | Blast-radius governor at every choke point; automatic quarantine with operator-signed release | `lib/defence/blast-radius.ts`, `lib/defence/quarantine.ts` | Adversary 3.2, 3.6 |
+| Approval requests that show the content of a file change, with secrets hidden and what is left out counted; stopping an agent ends its programs. A program that detached itself from the one that started it is only ended with its sandbox | `lib/approval-content.ts`, `lib/agent-runtime.ts`, `lib/process-tree.ts` | Adversary 3.2, 3.6 |
 | Sender-bound capability handles instead of credentials | `lib/defence/capabilities.ts` | Adversary 3.2, 3.3 |
 | MCP tool pinning, result scanning, server launch allowlist | `lib/defence/tool-supply-chain.ts`, `lib/mcp-tool-consumer.ts` | Adversary 3.3, 3.4 |
 | Runtime detection (exfiltration, unusual destinations, credentials outside plan, message injection, probing) | `lib/defence/detection.ts` | Adversary 3.2, 3.3, 3.9 |

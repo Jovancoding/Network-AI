@@ -7,6 +7,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+- **The approval request of a file change shows what will be written.** `ApprovalRequest.content` has a preview, the size, and the SHA-256 of the content. The approval inbox, the MCP prompt, and the console show it. Secrets that Network-AI recognizes are hidden, invisible and control characters are shown as escapes, and the preview says how many characters it leaves out (it shows the first 20,000). The events and history of `AgentRuntime`, the history of the inbox, and the audit log keep only size and hash; the inbox event `new` has the preview, because a page of your own needs it. The content can be private in other ways, so give access to approvals only to people who may see it.
+- **Stopping one agent ends the programs it runs.** `AgentRuntime.stopAgent(agentId, reason)` ends its commands together with the programs they started, and withdraws what still waits for approval, also from the inbox. A program whose starter has already ended cannot be found this way: `leftRunning` counts the ones that still hold the output of their command, and one that detached itself completely is not noticed. Use a sandbox when that matters. Pass the runtime to `QuarantineManager` as `runtime`, and a quarantine does this too, as the new step `programs`, which fails when something is left.
+- `AgentRuntime.halt()`, an aborted `signal`, and `ShellExecutor.killAll()` also end the programs that a command started. `halt()` and `signal` also end commands in a sandbox. If you wrote your own `ISandboxRunner`, end the run when `request.signal` is aborted, and leave the signal out if you send the request to another process or thread.
+- A command or file operation that was approved after its agent was halted in the governor is refused. Your own `ActionGovernor` can support this with `haltedReason(agentId)`.
+- File names, reasons, and agent names in the MCP prompt and the console are shown on one line, with misleading characters as escapes.
+- `AgentRuntime.writeFile()` refuses content that is not a string.
+- `ContainerSandboxRunner` tries again to kill a container that did not exist yet when its time ran out.
+
+### Added
+- `approvalContent()`, `formatApprovalContent()`, and `visibleLine()`, for approval prompts of your own. An approval callback gets an `AbortSignal` as second argument, which is aborted when no decision is needed any more.
+
 ## [9.0.0] - 2026-12-26
 
 Text between agents now arrives exactly as it was sent, what comes with a task is checked for attacks, and an agent that read something suspicious works under caution. On the MCP server you can stop an agent and hold back the work it influenced. This is a major version because text from agents is no longer made safe for web pages, and because some checks are stricter than before. Read the next part before you update.

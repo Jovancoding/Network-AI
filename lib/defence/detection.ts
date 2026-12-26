@@ -186,6 +186,7 @@ export class DetectionEngine implements ActionGovernor {
    */
   guard(inner: ActionGovernor): ActionGovernor {
     return {
+      haltedReason: (agentId: string): string | null => inner.haltedReason?.(agentId) ?? null,
       check: (action: GovernedAction): GovernorVerdict => {
         const verdict = governorVerdict(inner, action);
         if (!verdict.allowed) {

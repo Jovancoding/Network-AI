@@ -824,6 +824,7 @@ const KNOWN_SINKS: Record<string, number> = {
   'lib/perpetual/tpm-anchor.ts': 1,
   'lib/perpetual/tpm-counter.ts': 1,
   'lib/perpetual/vsock-relay.ts': 3,
+  'lib/process-tree.ts': 1,
   'lib/swarm-transport.ts': 1,
 };
 

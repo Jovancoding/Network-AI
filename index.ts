@@ -1626,7 +1626,10 @@ export type {
   RuntimeAuditEntry,
   RuntimeEvents,
   AgentRuntimeOptions,
+  StopResult,
 } from './lib/agent-runtime';
+export { approvalContent, formatApprovalContent, visibleLine } from './lib/approval-content';
+export type { ApprovalContent } from './lib/approval-content';
 export type { ExecutionReceipt } from './security';
 
 // Console UI — Interactive terminal dashboard (Phase 9b)

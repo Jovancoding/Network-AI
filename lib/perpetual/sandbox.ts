@@ -41,6 +41,8 @@ export interface SandboxRequest {
   network?: SandboxNetwork;
   /** Max combined stdout+stderr bytes kept (default 1 MiB) */
   maxOutputBytes?: number;
+  /** Ends the run at once when aborted; the result then has the exit code of the ended program */
+  signal?: AbortSignal;
 }
 
 /** Evidence of what ran, under which limits, with which outcome. */
@@ -77,7 +79,11 @@ export interface SandboxResult {
  */
 export type SandboxIsolation = 'microvm' | 'gvisor' | 'shared-kernel';
 
-/** A sandbox backend. Implementations must destroy the environment after each run. */
+/**
+ * A sandbox backend. Implementations must destroy the environment after each
+ * run, and end it early when `request.signal` is aborted: this is how
+ * `AgentRuntime` stops an agent.
+ */
 export interface ISandboxRunner {
   readonly name: string;
   /** Isolation class; runners that leave it unset are treated as `shared-kernel` */
@@ -345,9 +351,11 @@ export class ContainerSandboxRunner implements ISandboxRunner {
     return [program, ...hardenedNodeArgs(this.options.nodeHardening), ...rest];
   }
 
-  /** Run one command in a fresh container; the container is removed afterwards (and killed on timeout). */
+  /** Run one command in a fresh container; the container is removed afterwards (and killed on timeout, or when `request.signal` is aborted). */
   run(request: SandboxRequest): Promise<SandboxResult> {
     const req = normalizeSandboxRequest(request);
+    const signal = request.signal;
+    if (signal?.aborted) return Promise.reject(new Error('sandbox: aborted before the program was started'));
     const containerName = `nai-sbx-${randomBytes(8).toString('hex')}`;
     const args = this.buildArgs(req, containerName);
     const startedAt = Date.now();
@@ -367,15 +375,33 @@ export class ContainerSandboxRunner implements ISandboxRunner {
       };
       child.stdout?.on('data', (c: Buffer) => take(c, 'out'));
       child.stderr?.on('data', (c: Buffer) => take(c, 'err'));
-      const timer = setTimeout(() => {
-        timedOut = true;
-        const killer = spawn(engine, [...(this.options.engineArgs ?? []), 'kill', containerName], { argv0: this.engine, stdio: 'ignore', windowsHide: true, shell: false, env: minimalEnv() });
-        killer.on('error', () => undefined);
-        setTimeout(() => { if (child.exitCode === null) child.kill('SIGKILL'); }, 2_000);
-      }, req.limits.timeoutMs);
-      child.on('error', (err) => { clearTimeout(timer); reject(new Error(`sandbox: failed to start ${this.engine}: ${err.message}`)); });
-      child.on('close', (code) => {
+      const tell = (...command: string[]): void => {
+        const engineCall = spawn(engine, [...(this.options.engineArgs ?? []), ...command, containerName], { argv0: this.engine, stdio: 'ignore', windowsHide: true, shell: false, env: minimalEnv() });
+        engineCall.on('error', () => undefined);
+      };
+      let ending: ReturnType<typeof setInterval> | undefined;
+      /** Kill the container. It may not exist yet, so try again; after 2 s also end the engine's client. */
+      const end = (): void => {
+        if (ending) return;
+        let tries = 0;
+        tell('kill');
+        ending = setInterval(() => {
+          if (++tries < 4) return tell('kill');
+          clearInterval(ending);
+          child.kill('SIGKILL');
+          tell('rm', '-f');
+        }, 500);
+      };
+      const timer = setTimeout(() => { timedOut = true; end(); }, req.limits.timeoutMs);
+      signal?.addEventListener('abort', end, { once: true });
+      const settle = (): void => {
         clearTimeout(timer);
+        clearInterval(ending);
+        signal?.removeEventListener('abort', end);
+      };
+      child.on('error', (err) => { settle(); reject(new Error(`sandbox: failed to start ${this.engine}: ${err.message}`)); });
+      child.on('close', (code) => {
+        settle();
         const endedAt = Date.now();
         const exitCode = code ?? (timedOut ? 124 : 1);
         resolvePromise({

@@ -5,8 +5,8 @@
  * is revoked, its directory card and prekeys are withdrawn (no one accepts
  * its messages any more), the egress proxy blocks its run and optionally
  * revokes the credentials it could reach, the blast-radius governor refuses
- * all its actions, and an optional host hook freezes its process (cgroup
- * freeze, container pause). Each step runs independently; a failing step is
+ * all its actions, `AgentRuntime` ends the programs it runs, and an optional
+ * host hook freezes its process (cgroup freeze, container pause). Each step runs independently; a failing step is
  * recorded and never stops the others.
  *
  * Release needs a human: an operator-signed {@link SignedQuarantineRelease}
@@ -36,7 +36,7 @@ export interface QuarantineTarget {
 
 /** Outcome of one containment step. */
 export interface QuarantineStep {
-  step: 'governor' | 'lease' | 'directory' | 'egress' | 'credentials' | 'freeze' | 'lineage';
+  step: 'governor' | 'programs' | 'lease' | 'directory' | 'egress' | 'credentials' | 'freeze' | 'lineage';
   ok: boolean;
   error?: string;
 }
@@ -72,6 +72,8 @@ export interface QuarantineEvent {
 export interface QuarantineOptions {
   /** `BlastRadiusGovernor` (or anything with halt/release) */
   governor?: { halt(agentId: string, reason: string): void; release(agentId: string): void };
+  /** `AgentRuntime`: the running commands of the agent end, and what waits for approval is refused. New ones are refused by the governor, so give both. */
+  runtime?: { stopAgent(agentId: string, reason: string): { leftRunning: number } };
   /** `LeaseAuthority`; revoked as `leaseRole` (default `sentry`); with a sentry quorum a critical alert is raised instead */
   leases?: { revoke(target: { runId: string }, role: ControlRole, reason?: string): void; reportAlert?(level: 'critical', source: string, role: ControlRole): void };
   leaseRole?: ControlRole;
@@ -170,7 +172,7 @@ export class QuarantineManager {
 
   /**
    * Quarantine an agent. Idempotent: an agent already in quarantine keeps its
-   * record (the governor halt is re-applied). Never throws for a failing
+   * record (the governor halt and the end of its programs are re-applied). Never throws for a failing
    * step; check `steps`.
    */
   async quarantine(target: QuarantineTarget): Promise<QuarantineRecord> {
@@ -183,6 +185,11 @@ export class QuarantineManager {
     if (existing) {
       const rec = this.records.get(existing) as QuarantineRecord;
       this.options.governor?.halt(t.agentId, `quarantined: ${rec.reason}`);
+      try {
+        this.options.runtime?.stopAgent(t.agentId, `quarantined: ${rec.reason}`);
+      } catch {
+        // As in the first call, a failing step does not throw; the governor refuses the agent already.
+      }
       return rec;
     }
     const rec: QuarantineRecord = { ...t, id: `q-${randomBytes(12).toString('hex')}`, at: this.now(), steps: [] };
@@ -201,6 +208,12 @@ export class QuarantineManager {
     const o = this.options;
     // Cheapest, most local step first: the governor stops new actions in this process immediately.
     if (o.governor) await run('governor', () => o.governor!.halt(t.agentId, `quarantined: ${reason}`));
+    if (o.runtime) {
+      await run('programs', () => {
+        const { leftRunning } = o.runtime!.stopAgent(t.agentId, `quarantined: ${reason}`);
+        if (leftRunning > 0) throw new Error(`${leftRunning} command(s) left a program behind that may still run`);
+      });
+    }
     // Before anybody can commit something based on what the agent wrote.
     if (o.lineage) await run('lineage', () => { o.lineage!.taintAgent(t.agentId, reason); });
     if (o.egress && t.runId) await run('egress', () => o.egress!.blockRun(t.runId!, `quarantined: ${reason}`));

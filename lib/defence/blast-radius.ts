@@ -46,6 +46,8 @@ export interface GovernorVerdict {
 /** Anything a choke point can ask before acting. Must be synchronous. */
 export interface ActionGovernor {
   check(action: GovernedAction): GovernorVerdict;
+  /** Why every action of `agentId` is refused, or `null`. Asked again, without counting anything, when an action waited for approval. */
+  haltedReason?(agentId: string): string | null;
   /** The verdict without counting the action, for a governor that counts */
   peek?(action: GovernedAction): GovernorVerdict;
 }
@@ -165,6 +167,13 @@ export function composeGovernors(...governors: ActionGovernor[]): ActionGovernor
   };
   return {
     peek,
+    haltedReason(agentId: string): string | null {
+      for (const g of list) {
+        const reason = g.haltedReason?.(agentId) ?? null;
+        if (reason !== null) return reason;
+      }
+      return null;
+    },
     check(action: GovernedAction): GovernorVerdict {
       const before = peek(action);
       if (!before.allowed) return before;

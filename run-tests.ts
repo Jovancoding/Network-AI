@@ -56,6 +56,7 @@ const SUITES = [
   'test-exact-text.ts',
   'test-task-material.ts',
   'test-caution.ts',
+  'test-approval-stop.ts',
   'test-governance.ts',
   'test-influence.ts',
   'test-mcp-influence.ts',
