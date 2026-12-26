@@ -255,7 +255,7 @@ const client = new SwarmTransportClient({ url: 'https://bob:4000', channel, serv
 
 ### 🚨 Active defence (opt-in)
 
-Assume an agent will be compromised, then limit what it can do and how fast you notice. One `BlastRadiusGovernor` sits at every choke point (egress proxy, `AgentRuntime`, `LockedBlackboard`, `AgentChannel`, `AdapterRegistry`) and caps each agent's actions per minute, distinct secrets, resources and destinations, and bytes sent out. `DetectionEngine` watches for exfiltration, unusual destinations, credentials outside the plan, injected messages, and probing; in `enforce` mode it refuses the action and calls `QuarantineManager`, which revokes the agent's lease and directory card, blocks its egress, and can freeze its process. Release needs an operator signature. Agents hold short-lived capability handles instead of credentials (`CapabilityStore`), MCP tools are pinned by hash and their results scanned (`ToolPinStore`, `scanToolResult`), MCP servers launch only from an allowlist (`McpServerAllowList`), and security events stream to your SIEM as OCSF, CEF, syslog, or OTLP (`SiemSink`).
+Assume an agent will be compromised, then limit what it can do and how fast you notice. One `BlastRadiusGovernor` sits at every choke point (egress proxy, `AgentRuntime`, `LockedBlackboard`, `AgentChannel`, `AdapterRegistry`) and caps each agent's actions per minute, distinct secrets, resources and destinations, and bytes sent out. `DetectionEngine` watches for exfiltration, unusual destinations, credentials outside the plan, injected messages, and probing; in `enforce` mode it refuses the action and calls `QuarantineManager`, which revokes the agent's lease and directory card, blocks its egress, ends the programs it runs through `AgentRuntime` (`runtime` option), and can freeze its process. Release needs an operator signature. Agents hold short-lived capability handles instead of credentials (`CapabilityStore`), MCP tools are pinned by hash and their results scanned (`ToolPinStore`, `scanToolResult`), MCP servers launch only from an allowlist (`McpServerAllowList`), and security events stream to your SIEM as OCSF, CEF, syslog, or OTLP (`SiemSink`).
 
 ```bash
 network-ai incident contain <runId>                          # revoke the run's lease at the authority
@@ -796,6 +796,7 @@ npx ts-node test-perpetual-fuzz.ts    # Seeded fuzzing of every control door (NA
 npm run test:pq                       # Post-quantum signatures (Ed25519 + ML-DSA-65)
 npm run test:assurance                # Adversarial assurance (veto chain at commit)
 npm run test:conformance              # Same attacks against every HTTP server in lib/
+npm run test:approval-stop            # Content in approval requests, stopping an agent
 npm run test:defence                  # Active defence (blast radius, quarantine, tool supply chain)
 npm run test:adversarial              # Compromised-agent attack suite
 npm run test:owasp                    # OWASP Agentic Top 10 evidence checks
@@ -852,6 +853,7 @@ npm run owasp:evidence                # Regenerate docs/owasp-evidence.md
 | `test-exact-text.ts` | 152 | Tasks, results, and blackboard entries arrive unchanged; the attack check and the removal of unsafe keys stay; checks stay fast on long text |
 | `test-task-material.ts` | 93 | The `context` of a task is delivered unchanged with a warning when it looks like an attack; `constraints` and `expectedOutput` are refused; settings, limits, adapters |
 | `test-caution.ts` | 48 | After a warning about its context, an agent's commands and file changes need approval and its permission requests are refused, until the task ends |
+| `test-approval-stop.ts` | 66 | What a person sees before approving a file change; stopping an agent ends its programs, also in a sandbox, and refuses what waits for approval |
 | `test-governance.ts` | 260 | Governance for large groups: escalation ledger and its server, signed directives and mutes, spread detection, group and sponsor caps, population limits, authority labels |
 | `test-influence.ts` | 135 | Tracing influence after a quarantine, monitor panels, integrity of escalation notes, the governance view of the dashboard |
 | `test-mcp-influence.ts` | 86 | Influence on the MCP server: what a quarantine holds back, every tool that passes text on, the record across crashes, the operator's port, the commands |

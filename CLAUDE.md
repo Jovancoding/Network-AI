@@ -34,6 +34,8 @@ All tests must pass before any commit. No test should be skipped or marked `.onl
 - `lib/phase-pipeline.ts` — PhasePipeline: multi-phase workflows with approval gates
 - `lib/confidence-filter.ts` — ConfidenceFilter: multi-agent result scoring and filtering
 - `lib/fan-out.ts` — FanOutFanIn: parallel agent spawning with pluggable aggregation
+- `lib/approval-content.ts` — What a person sees of a file before approving it: preview, hidden secrets, visible control characters
+- `lib/process-tree.ts` — Ends a program together with the programs it started
 - `lib/agent-runtime.ts` — AgentRuntime: sandboxed execution with SandboxPolicy, ShellExecutor, FileAccessor, ApprovalGate
 - `lib/console-ui.ts` — ConsoleUI: interactive terminal dashboard with ANSI TUI
 - `lib/strategy-agent.ts` — StrategyAgent: meta-orchestrator with AgentPool, WorkloadPartitioner, adaptive scaling

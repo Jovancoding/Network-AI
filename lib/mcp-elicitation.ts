@@ -30,6 +30,7 @@
  * @version 1.0.0
  */
 
+import { formatApprovalContent, visibleLine } from './approval-content';
 import type { ApprovalRequest, ApprovalDecision } from './agent-runtime';
 
 // ============================================================================
@@ -102,17 +103,18 @@ export function createElicitationApprovalCallback(
   return async (request: ApprovalRequest): Promise<ApprovalDecision> => {
     const params: ElicitationCreateParams = {
       message:
-        `Approval required — agent "${request.agentId}" requests ${request.type} ` +
-        `on "${request.target}" (risk: ${request.risk})` +
-        (request.caution ? `\nCaution: ${request.caution}` : '') +
-        (request.justification ? `\nJustification: ${request.justification}` : ''),
+        `Approval required — agent "${visibleLine(request.agentId)}" requests ${request.type} ` +
+        `on "${visibleLine(request.target)}" (risk: ${request.risk})` +
+        (request.caution ? `\nCaution: ${visibleLine(request.caution)}` : '') +
+        (request.justification ? `\nJustification: ${visibleLine(request.justification)}` : '') +
+        (request.content ? `\n${formatApprovalContent(request.content)}` : ''),
       requestedSchema: {
         type: 'object',
         properties: {
           approve: {
             type: 'boolean',
             title: 'Approve this action?',
-            description: `Allow ${request.type} on ${request.target}`,
+            description: `Allow ${request.type} on ${visibleLine(request.target)}`,
           },
           reason: {
             type: 'string',

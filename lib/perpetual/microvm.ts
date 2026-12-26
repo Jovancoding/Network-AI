@@ -133,7 +133,9 @@ export class FirecrackerSandboxRunner implements ISandboxRunner {
   async run(request: SandboxRequest): Promise<SandboxResult> {
     if ((this.options.requireLinux ?? true) && process.platform !== 'linux') throw new Error('firecracker: requires Linux with KVM');
     const req = normalizeSandboxRequest(request);
+    const signal = request.signal;
     const drive = await this.options.workspaceDrive(req);
+    if (signal?.aborted) throw new Error('firecracker: aborted before the program was started');
     const dir = mkdtempSync(join(tmpdir(), 'nai-fc-'));
     const configPath = join(dir, 'config.json');
     writeFileSync(configPath, JSON.stringify(this.buildConfig(req, drive)), { mode: 0o600 });
@@ -155,10 +157,13 @@ export class FirecrackerSandboxRunner implements ISandboxRunner {
         child.stdout?.on('data', (c: Buffer) => take(c, 'o'));
         child.stderr?.on('data', (c: Buffer) => take(c, 'e'));
         const timer = setTimeout(() => { timedOut = true; child.kill('SIGKILL'); }, req.limits.timeoutMs);
-        child.on('error', (err) => { clearTimeout(timer); reject(new Error(`firecracker: failed to start ${command}: ${err.message}`)); });
-        child.on('close', (code) => { clearTimeout(timer); resolve({ code: code ?? (timedOut ? 124 : 1), stdout, stderr, timedOut, truncated }); });
+        const onAbort = (): void => { child.kill('SIGKILL'); };
+        signal?.addEventListener('abort', onAbort, { once: true });
+        const settle = (): void => { clearTimeout(timer); signal?.removeEventListener('abort', onAbort); };
+        child.on('error', (err) => { settle(); reject(new Error(`firecracker: failed to start ${command}: ${err.message}`)); });
+        child.on('close', (code) => { settle(); resolve({ code: code ?? (timedOut ? 124 : 1), stdout, stderr, timedOut, truncated }); });
       });
-      const exitCode = !outcome.timedOut && this.options.collectResult ? (await this.options.collectResult(req, drive)).exitCode : outcome.code;
+      const exitCode = !outcome.timedOut && !signal?.aborted && this.options.collectResult ? (await this.options.collectResult(req, drive)).exitCode : outcome.code;
       const endedAt = Date.now();
       return {
         exitCode, stdout: outcome.stdout, stderr: outcome.stderr, timedOut: outcome.timedOut, truncated: outcome.truncated, durationMs: endedAt - startedAt,

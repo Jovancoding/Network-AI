@@ -332,14 +332,16 @@ async function testWhileRunning(): Promise<void> {
   const stopping = child.handle(lease, { template: 'late', values: {} });
   const kids = (child as unknown as { shell: { children: Map<unknown, (s: NodeJS.Signals) => boolean> } }).shell.children;
   await until(() => kids.size === 1);
-  const proc = [...kids.keys()][0] as { kill: (s: NodeJS.Signals) => boolean };
+  const proc = [...kids.keys()][0] as { pid: number; kill: (s: NodeJS.Signals) => boolean };
   const realKill = proc.kill.bind(proc);
   const realGroupKill = process.kill.bind(process);
   proc.kill = (s) => { killed.push(s); return realKill(s); };
   process.kill = ((pid: number, s: NodeJS.Signals) => { killed.push(s); return realGroupKill(pid, s); }) as typeof process.kill;
   child.stop();
-  const atOnce = killed.join();
+  let atOnce = killed.join();
   process.kill = realGroupKill as typeof process.kill;
+  // Windows ends programs through taskkill.exe, not a signal: look whether it is gone.
+  if (process.platform === 'win32') try { realGroupKill(proc.pid, 0); atOnce = 'still runs'; } catch { atOnce = 'SIGKILL'; }
   await stopping;
   assert(atOnce === 'SIGKILL', 'stop() has ended the programs when it returns', atOnce);
 

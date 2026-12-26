@@ -16,7 +16,9 @@
  */
 
 import { spawn } from 'child_process';
+import { approvalContent, SECRET_ENV, withoutPreview, type ApprovalContent } from './approval-content';
 import { cautionFor } from './caution';
+import { killTree } from './process-tree';
 import { resolveProgram } from './program-path';
 import type { ChildProcess } from 'child_process';
 import { createHash } from 'crypto';
@@ -98,12 +100,15 @@ export interface ShellOptions {
   agentId?: string;
   /** ASI strict mode: proof for a gated `shell_exec` call (see `AgentRuntime.shellProofArgs`) */
   proof?: FormalProof;
-  /** Kills the program at once when aborted */
+  /** Ends the program and the programs it started at once when aborted, also in a sandbox */
   signal?: AbortSignal;
 }
 
 /** Options for {@link ShellExecutor.executeArgv}. */
 type ArgvOptions = ShellOptions & { stdin?: string; discardStderr?: boolean; ownGroup?: boolean };
+
+/** For the runtime itself: told when the program is gone, which can be before its output is closed. */
+type LaunchOptions = ArgvOptions & { onExit?: () => void };
 
 /** File operation result */
 export interface FileResult {
@@ -175,6 +180,8 @@ export interface ApprovalRequest {
   justification?: string;
   /** Why this needs approval although it normally may not: the agent is under caution (`lib/caution.ts`) */
   caution?: string;
+  /** What a `file_write` would write: size, hash, and for the approval callback a preview */
+  content?: ApprovalContent;
   /** Risk assessment */
   risk: 'low' | 'medium' | 'high';
   /** Timestamp of request */
@@ -188,8 +195,8 @@ export interface ApprovalDecision {
   reason?: string;
 }
 
-/** Callback function for approval decisions */
-export type ApprovalCallback = (request: ApprovalRequest) => Promise<ApprovalDecision>;
+/** Callback function for approval decisions. `signal` is aborted when the action was stopped and no decision is needed any more. */
+export type ApprovalCallback = (request: ApprovalRequest, signal?: AbortSignal) => Promise<ApprovalDecision>;
 
 /** Audit entry for runtime operations */
 export interface RuntimeAuditEntry {
@@ -642,7 +649,7 @@ export class ShellExecutor {
     this.scrubEnv = opts.scrubEnv ?? false;
   }
 
-  /** Terminate every running child process. Returns how many were signalled. */
+  /** Terminate every running child process and the programs it started. Returns how many child processes were signalled. */
   killAll(): number {
     let n = 0;
     for (const kill of this.children.values()) {
@@ -679,7 +686,7 @@ export class ShellExecutor {
     return this.launch(copy, opts);
   }
 
-  private async launch(argv: string[], opts: ArgvOptions): Promise<ShellResult> {
+  private async launch(argv: string[], opts: LaunchOptions): Promise<ShellResult> {
     if (opts.signal?.aborted) throw new RuntimeExecutionError('Aborted before the program was started');
     // Concurrency check
     if (this.activeProcesses >= this.policy.maxConcurrentProcesses) {
@@ -716,7 +723,7 @@ export class ShellExecutor {
     timeoutMs: number,
     maxBytes: number,
     env?: Record<string, string>,
-    io: ArgvOptions = {},
+    io: LaunchOptions = {},
   ): Promise<ShellResult> {
     const { stdin, signal } = io;
     const group = io.ownGroup === true && process.platform !== 'win32';
@@ -739,13 +746,20 @@ export class ShellExecutor {
         shell: false,
         detached: group,
       });
+      let treeKilled = false;
       const kill = (sig: NodeJS.Signals): boolean => {
-        if (!group || child.pid === undefined) return child.kill(sig);
-        try {
-          return process.kill(-child.pid, sig);
-        } catch {
-          return false; // nothing is left of the group
+        if (group && child.pid !== undefined) {
+          try {
+            return process.kill(-child.pid, sig);
+          } catch {
+            return false; // nothing is left of the group
+          }
         }
+        if (sig !== 'SIGKILL' || child.pid === undefined) return child.kill(sig);
+        // Ending only the program itself would leave those it started running.
+        if (treeKilled || child.exitCode !== null || child.signalCode !== null) return false;
+        treeKilled = true;
+        return killTree(child.pid);
       };
       this.children.set(child, kill);
       if (stdin !== undefined && child.stdin) {
@@ -809,7 +823,7 @@ export class ShellExecutor {
         }
       });
 
-      child.on('exit', () => { exited = true; });
+      child.on('exit', () => { exited = true; io.onExit?.(); });
       child.on('close', (code) => finish(code));
 
       const finish = (code: number | null): void => {
@@ -847,8 +861,6 @@ export class ShellExecutor {
 
 /** Appended to output that was cut at the limit. */
 export const OUTPUT_TRUNCATED = '\n[OUTPUT TRUNCATED — exceeded limit]';
-
-const SECRET_ENV = /(?:^ASI_)|(?:SECRET|TOKEN|PASSW(?:OR)?D|API_?KEY|PRIVATE_?KEY|CREDENTIAL)|(?:_AUTH$)/i;
 
 /** Copy of `env` without secret-like variables. */
 function scrubSecretEnv(env: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
@@ -1053,6 +1065,9 @@ export class FileAccessor {
  * });
  * const decision = await gate.request({ type: 'shell', target: 'npm publish', ... });
  * ```
+ *
+ * The callback gets the whole request. The events and the history get it
+ * without the preview of the content.
  */
 export class ApprovalGate extends EventEmitter {
   private readonly callback: ApprovalCallback | null;
@@ -1065,8 +1080,9 @@ export class ApprovalGate extends EventEmitter {
     this.autoApproveAll = autoApproveAll;
   }
 
-  /** Request approval for an operation */
-  async request(req: ApprovalRequest): Promise<ApprovalDecision> {
+  /** Request approval for an operation. It is denied at once when `signal` is aborted. */
+  async request(request: ApprovalRequest, signal?: AbortSignal): Promise<ApprovalDecision> {
+    const req = withoutPreview(request);
     this.emit('requested', req);
 
     // Under caution a person decides, not a setting.
@@ -1084,7 +1100,7 @@ export class ApprovalGate extends EventEmitter {
       return decision;
     }
 
-    const decision = await this.callback(req);
+    const decision = await (signal ? unlessAborted(signal, () => this.callback!(request, signal)) : this.callback(request));
     this.history.push({ request: req, decision });
     this.emit('decided', req, decision);
     return decision;
@@ -1105,6 +1121,40 @@ export class ApprovalGate extends EventEmitter {
 // ============================================================================
 // AGENT RUNTIME (Facade)
 // ============================================================================
+
+/** The decision of `ask`, or a denial as soon as `signal` is aborted. */
+async function unlessAborted(signal: AbortSignal, ask: () => Promise<ApprovalDecision>): Promise<ApprovalDecision> {
+  const denial = (): ApprovalDecision => ({ approved: false, reason: signal.reason instanceof Error ? signal.reason.message : 'stopped' });
+  if (signal.aborted) return denial();
+  let onAbort: () => void = () => undefined;
+  const aborted = new Promise<ApprovalDecision>((settle) => {
+    onAbort = () => settle(denial());
+    signal.addEventListener('abort', onAbort, { once: true });
+  });
+  try {
+    return await Promise.race([aborted, ask()]);
+  } finally {
+    signal.removeEventListener('abort', onAbort);
+  }
+}
+
+/** What {@link AgentRuntime.stopAgent} did. */
+export interface StopResult {
+  /** Running commands that were told to end */
+  ended: number;
+  /** Commands whose own program was gone already while one that it started goes on. Such a program cannot be ended from here. */
+  leftRunning: number;
+}
+
+/** A command or file operation in progress. */
+interface StoppableAction {
+  readonly agentId: string;
+  readonly controller: AbortController;
+  /** Whether a command runs: not yet, yes, or its own program is gone but its output is still held open */
+  state: 'waiting' | 'running' | 'orphaned';
+  /** Why it was stopped */
+  stopped: string | null;
+}
 
 /**
  * Unified agent execution runtime. Combines policy, shell, file access,
@@ -1138,6 +1188,8 @@ export class AgentRuntime extends EventEmitter {
   private readonly guarded: GuardedCheck | undefined;
   private readonly sandbox: AgentRuntimeOptions['sandbox'];
   private readonly governor: ActionGovernor | undefined;
+  /** Commands and file operations that run or wait for approval */
+  private readonly actions = new Set<StoppableAction>();
 
   constructor(opts: AgentRuntimeOptions) {
     super();
@@ -1174,7 +1226,11 @@ export class AgentRuntime extends EventEmitter {
    * Execute a shell command with policy + approval checks.
    * Returns ShellResult on success, throws on policy violation.
    */
-  async exec(command: string, agentId: string, opts: ShellOptions = {}): Promise<ShellResult> {
+  exec(command: string, agentId: string, opts: ShellOptions = {}): Promise<ShellResult> {
+    return this.stoppable(agentId, (action) => this.execAction(command, agentId, opts, action), opts.signal);
+  }
+
+  private async execAction(command: string, agentId: string, opts: ShellOptions, action: StoppableAction): Promise<ShellResult> {
     const cautionAtCall = cautionFor(agentId); // the task may end during an await below
     this.asi?.halt?.assertNotHalted();
     this.lease?.assertActive({ tool: 'shell_exec' });
@@ -1200,7 +1256,7 @@ export class AgentRuntime extends EventEmitter {
         risk: this.policy.assessRisk(command),
         timestamp: Date.now(),
         ...(caution === null ? {} : { caution }),
-      });
+      }, action.controller.signal);
       if (!decision.approved) {
         this.audit({ action: 'shell_execute', agentId, target: command, result: 'denied', details: { reason: decision.reason } });
         throw new RuntimeApprovalError(`Command denied: ${decision.reason ?? 'no reason given'}`);
@@ -1209,10 +1265,17 @@ export class AgentRuntime extends EventEmitter {
       this.asi?.halt?.assertNotHalted();
       this.lease?.assertActive({ tool: 'shell_exec' });
     }
+    const stopped = this.stopReason(action);
+    if (stopped !== null) {
+      this.audit({ action: 'shell_execute', agentId, target: command, result: 'blocked', details: { stopped } });
+      throw new ActionRefusedError({ agentId, kind: 'shell' }, stopped);
+    }
 
     // Execute
     this.emit('command:start', agentId, command);
-    const result = this.sandbox ? await this.execSandboxed(command, opts) : await this.shell.execute(command, { ...opts, agentId });
+    action.state = 'running';
+    const running = { ...opts, agentId, signal: action.controller.signal, onExit: () => { action.state = 'orphaned'; } };
+    const result = this.sandbox ? await this.execSandboxed(command, running) : await this.shell.execute(command, running);
     this.emit('command:complete', agentId, command, result);
     // Issue outcome-bound receipt — runtime authority, not agent's word
     const outputHash = createHash('sha256')
@@ -1223,15 +1286,19 @@ export class AgentRuntime extends EventEmitter {
       action: 'shell_execute',
       agentId,
       target: command,
-      result: result.exitCode === 0 ? 'success' : (result.timedOut ? 'timeout' : 'error'),
+      result: result.exitCode === 0 && action.stopped === null ? 'success' : (result.timedOut ? 'timeout' : 'error'),
       durationMs: result.durationMs,
-      details: { exitCode: result.exitCode, timedOut: result.timedOut },
+      details: { exitCode: result.exitCode, timedOut: result.timedOut, ...(action.stopped === null ? {} : { stopped: action.stopped }) },
     });
     return result;
   }
 
   /** Read a file with policy + optional approval */
-  async readFile(filePath: string, agentId: string): Promise<FileResult> {
+  readFile(filePath: string, agentId: string): Promise<FileResult> {
+    return this.stoppable(agentId, (action) => this.readAction(filePath, agentId, action));
+  }
+
+  private async readAction(filePath: string, agentId: string, action: StoppableAction): Promise<FileResult> {
     const refused = this.governed({ agentId, kind: 'file-read', resource: resolve(this.policy.basePath, filePath) }, 'file_read', filePath);
     if (refused) return { success: false, path: filePath, error: `Action refused: ${refused}`, durationMs: 0 };
     if (!this.policy.isPathAllowed(filePath)) {
@@ -1244,10 +1311,15 @@ export class AgentRuntime extends EventEmitter {
     if (!this.policy.autoApproveReads) {
       const decision = await this.gate.request({
         type: 'file_read', target: filePath, agentId, risk: 'low', timestamp: Date.now(),
-      });
+      }, action.controller.signal);
       if (!decision.approved) {
         this.audit({ action: 'file_read', agentId, target: filePath, result: 'denied' });
-        return { success: false, path: filePath, error: 'Read denied', durationMs: 0 };
+        return { success: false, path: filePath, error: decision.reason ? `Read denied: ${decision.reason}` : 'Read denied', durationMs: 0 };
+      }
+      const stopped = this.stopReason(action);
+      if (stopped !== null) {
+        this.audit({ action: 'file_read', agentId, target: filePath, result: 'blocked', details: { stopped } });
+        return { success: false, path: filePath, error: `Action refused: ${stopped}`, durationMs: 0 };
       }
     }
 
@@ -1261,10 +1333,16 @@ export class AgentRuntime extends EventEmitter {
   }
 
   /**
-   * Write a file with policy + approval.
+   * Write a file with policy + approval. The approval callback gets a preview
+   * of what is written (`ApprovalRequest.content`).
    * @param opts.proof  ASI strict mode: proof for a gated `file_write` (see {@link writeProofArgs}).
    */
-  async writeFile(filePath: string, content: string, agentId: string, opts: { proof?: FormalProof } = {}): Promise<FileResult> {
+  writeFile(filePath: string, content: string, agentId: string, opts: { proof?: FormalProof } = {}): Promise<FileResult> {
+    return this.stoppable(agentId, (action) => this.writeAction(filePath, content, agentId, opts, action));
+  }
+
+  private async writeAction(filePath: string, content: string, agentId: string, opts: { proof?: FormalProof }, action: StoppableAction): Promise<FileResult> {
+    if (typeof content !== 'string') return { success: false, path: filePath, error: 'The content must be a string', durationMs: 0 };
     const cautionAtCall = cautionFor(agentId); // the task may end during an await below
     this.asi?.halt?.assertNotHalted();
     // Resolved once: the checks below, the approval, and the write all concern this one file.
@@ -1299,8 +1377,8 @@ export class AgentRuntime extends EventEmitter {
 
     const caution = cautionAtCall ?? cautionFor(agentId);
     const decision = await this.gate.request({
-      type: 'file_write', target: filePath, agentId, risk: 'medium', timestamp: Date.now(), ...(caution === null ? {} : { caution }),
-    });
+      type: 'file_write', target: filePath, agentId, content: approvalContent(content), risk: 'medium', timestamp: Date.now(), ...(caution === null ? {} : { caution }),
+    }, action.controller.signal);
     if (!decision.approved) {
       this.audit({ action: 'file_write', agentId, target: filePath, result: 'denied' });
       return { success: false, path: filePath, error: `Write denied: ${decision.reason ?? 'no reason'}`, durationMs: 0 };
@@ -1311,6 +1389,11 @@ export class AgentRuntime extends EventEmitter {
     if (lateRefusal !== null) {
       this.audit({ action: 'file_write', agentId, target: filePath, result: 'blocked', details: { lease: lateRefusal } });
       return { success: false, path: filePath, error: lateRefusal, durationMs: 0 };
+    }
+    const stopped = this.stopReason(action);
+    if (stopped !== null) {
+      this.audit({ action: 'file_write', agentId, target: filePath, result: 'blocked', details: { stopped } });
+      return { success: false, path: filePath, error: `Action refused: ${stopped}`, durationMs: 0 };
     }
 
     this.emit('file:access', agentId, filePath, 'write');
@@ -1400,10 +1483,71 @@ export class AgentRuntime extends EventEmitter {
     };
   }
 
-  /** Kill-switch hook (ASI `HaltCoordinator`): terminate running child processes. */
+  /**
+   * End what one agent does here right now: its running commands with the
+   * programs they started, also in a sandbox, and whatever of it still waits
+   * for approval, which is refused.
+   *
+   * Later actions are not refused. That is the job of the governor, so halt the
+   * agent there first, or let `QuarantineManager` do both (its `runtime` option).
+   *
+   * @param agentId  The agent, exactly as passed to `exec()`.
+   * @param reason  Why, for the audit log and the refused actions.
+   * @returns How many running commands were told to end, and how many left a program behind.
+   */
+  stopAgent(agentId: string, reason: string): StopResult {
+    if (typeof agentId !== 'string' || agentId === '') throw new TypeError('AgentRuntime.stopAgent: agentId must be a non-empty string');
+    const why = String(reason || 'stopped').slice(0, 512);
+    const result = this.stopActions(why, (a) => a.agentId === agentId);
+    this.audit({ action: 'shell_execute', agentId, target: 'stop-agent', result: 'blocked', details: { reason: why, killed: result.ended, leftRunning: result.leftRunning } });
+    return result;
+  }
+
+  /** Mark the matching actions as stopped and end those that run. */
+  private stopActions(reason: string, matches: (action: StoppableAction) => boolean): StopResult {
+    const result: StopResult = { ended: 0, leftRunning: 0 };
+    for (const action of [...this.actions]) {
+      if (action.stopped !== null || !matches(action)) continue;
+      action.stopped = reason;
+      if (action.state === 'running') result.ended++;
+      if (action.state === 'orphaned') result.leftRunning++;
+      action.controller.abort(new Error(`agent stopped: ${reason}`));
+    }
+    return result;
+  }
+
+  /** Keep track of `work` while it runs, so that it can be stopped. `outer` stops it too. */
+  private async stoppable<T>(agentId: string, work: (action: StoppableAction) => Promise<T>, outer?: AbortSignal): Promise<T> {
+    const action: StoppableAction = { agentId, controller: new AbortController(), state: 'waiting', stopped: null };
+    const onAbort = (): void => action.controller.abort(outer?.reason);
+    if (outer?.aborted) onAbort();
+    outer?.addEventListener('abort', onAbort, { once: true });
+    this.actions.add(action);
+    try {
+      return await work(action);
+    } finally {
+      this.actions.delete(action);
+      outer?.removeEventListener('abort', onAbort);
+    }
+  }
+
+  /** Why `action` may no longer go ahead although it was allowed when it began, or `null`. */
+  private stopReason(action: StoppableAction): string | null {
+    if (action.stopped !== null) return `agent stopped: ${action.stopped}`;
+    try {
+      const halted = this.governor?.haltedReason?.(action.agentId) ?? null;
+      return halted === null ? null : `agent halted: ${halted}`;
+    } catch (err) {
+      return `governor failed: ${err instanceof Error ? err.message : String(err)}`;
+    }
+  }
+
+  /** Kill-switch hook (ASI `HaltCoordinator`): terminate the running commands of every agent, also in a sandbox. */
   halt(reason: string): number {
-    const killed = this.shell.killAll();
-    this.audit({ action: 'shell_execute', agentId: 'system', target: 'halt', result: 'blocked', details: { reason, killed } });
+    // Then whatever was started through `shell` directly.
+    const { ended, leftRunning } = this.stopActions(String(reason || 'halted').slice(0, 512), () => true);
+    const killed = ended + this.shell.killAll();
+    this.audit({ action: 'shell_execute', agentId: 'system', target: 'halt', result: 'blocked', details: { reason, killed, ...(leftRunning > 0 ? { leftRunning } : {}) } });
     return killed;
   }
 
@@ -1420,6 +1564,7 @@ export class AgentRuntime extends EventEmitter {
       network: sandbox.network ?? 'none',
       limits: { ...sandbox.limits, ...(opts.timeoutMs ? { timeoutMs: opts.timeoutMs } : {}) },
       maxOutputBytes: opts.maxOutputBytes ?? this.policy.defaultMaxOutputBytes,
+      ...(opts.signal ? { signal: opts.signal } : {}),
     });
     return { exitCode: r.exitCode, stdout: r.stdout, stderr: r.stderr, durationMs: r.durationMs, timedOut: r.timedOut, truncated: r.truncated };
   }
