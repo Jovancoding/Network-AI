@@ -322,7 +322,7 @@ async function testQuarantine(): Promise<void> {
   assert(job.finished().length === 0, 'nothing it started goes on', job.finished().join());
 
   // The program itself ends at once; the one it started keeps its output open.
-  fs.writeFileSync(path.join(dir, 'job.js'), `require('child_process').spawn(process.execPath, ['-e', 'setTimeout(() => {}, 3000)'], { stdio: 'inherit' }); require('fs').writeFileSync('left', String(process.pid)); process.exit(0);`);
+  fs.writeFileSync(path.join(dir, 'job.js'), `require('child_process').spawn(process.execPath, ['-e', 'setTimeout(() => {}, 3000)'], { stdio: 'inherit', detached: true, cwd: require('os').tmpdir() }); require('fs').writeFileSync('left', String(process.pid)); process.exit(0);`);
   const leaves = rt.exec('node job.js x', 'leaves');
   await until(() => fs.existsSync(path.join(dir, 'left')), 'the command runs');
   await pause(500);
