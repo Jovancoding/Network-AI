@@ -4,7 +4,8 @@
 
 | Version | Supported |
 |---------|-----------|
-| 8.6.x   | ✅ Yes — full support (current) |
+| 9.0.x   | ✅ Yes — full support (current) |
+| 8.6.x   | ✅ Security fixes only |
 | 8.5.x   | ✅ Security fixes only |
 | 8.4.x   | ✅ Security fixes only |
 | 8.3.x   | ✅ Security fixes only |
