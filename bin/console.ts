@@ -133,7 +133,7 @@ async function main(): Promise<void> {
         })
       : async (req) => {
       // Interactive approval via console
-      ui.log(`APPROVAL NEEDED: [${req.type}] ${req.target} (risk: ${req.risk})`, 'approval');
+      ui.log(`APPROVAL NEEDED: [${req.type}] ${req.target} (risk: ${req.risk})${req.caution ? ` because ${req.caution}` : ''}`, 'approval');
       ui.log(`Type 'approve' or 'deny <reason>'`, 'approval');
 
       // Store pending approval for the approve/deny commands

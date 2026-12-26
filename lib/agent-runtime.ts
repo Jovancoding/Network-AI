@@ -16,6 +16,7 @@
  */
 
 import { spawn } from 'child_process';
+import { cautionFor } from './caution';
 import { resolveProgram } from './program-path';
 import type { ChildProcess } from 'child_process';
 import { createHash } from 'crypto';
@@ -172,6 +173,8 @@ export interface ApprovalRequest {
   agentId: string;
   /** Why the agent needs this */
   justification?: string;
+  /** Why this needs approval although it normally may not: the agent is under caution (`lib/caution.ts`) */
+  caution?: string;
   /** Risk assessment */
   risk: 'low' | 'medium' | 'high';
   /** Timestamp of request */
@@ -1066,7 +1069,8 @@ export class ApprovalGate extends EventEmitter {
   async request(req: ApprovalRequest): Promise<ApprovalDecision> {
     this.emit('requested', req);
 
-    if (this.autoApproveAll) {
+    // Under caution a person decides, not a setting.
+    if (this.autoApproveAll && req.caution === undefined) {
       const decision: ApprovalDecision = { approved: true, approvedBy: 'auto-approve-all' };
       this.history.push({ request: req, decision });
       this.emit('decided', req, decision);
@@ -1074,7 +1078,7 @@ export class ApprovalGate extends EventEmitter {
     }
 
     if (!this.callback) {
-      const decision: ApprovalDecision = { approved: false, reason: 'No approval callback configured' };
+      const decision: ApprovalDecision = { approved: false, reason: req.caution === undefined ? 'No approval callback configured' : `A person must approve this, because ${req.caution}, but no approval callback is configured` };
       this.history.push({ request: req, decision });
       this.emit('decided', req, decision);
       return decision;
@@ -1171,6 +1175,7 @@ export class AgentRuntime extends EventEmitter {
    * Returns ShellResult on success, throws on policy violation.
    */
   async exec(command: string, agentId: string, opts: ShellOptions = {}): Promise<ShellResult> {
+    const cautionAtCall = cautionFor(agentId); // the task may end during an await below
     this.asi?.halt?.assertNotHalted();
     this.lease?.assertActive({ tool: 'shell_exec' });
     const refusedExec = this.governed({ agentId, kind: 'shell', resource: command.slice(0, 512) }, 'shell_execute', command);
@@ -1185,7 +1190,8 @@ export class AgentRuntime extends EventEmitter {
     await this.checkProof('shell_exec', this.shellProofArgs(command), agentId, command, opts.proof);
 
     // Approval check
-    const needsApproval = opts.requiresApproval ?? this.policy.requiresApproval(command);
+    const caution = cautionAtCall ?? cautionFor(agentId);
+    const needsApproval = caution !== null || (opts.requiresApproval ?? this.policy.requiresApproval(command));
     if (needsApproval) {
       const decision = await this.gate.request({
         type: 'shell',
@@ -1193,6 +1199,7 @@ export class AgentRuntime extends EventEmitter {
         agentId,
         risk: this.policy.assessRisk(command),
         timestamp: Date.now(),
+        ...(caution === null ? {} : { caution }),
       });
       if (!decision.approved) {
         this.audit({ action: 'shell_execute', agentId, target: command, result: 'denied', details: { reason: decision.reason } });
@@ -1258,6 +1265,7 @@ export class AgentRuntime extends EventEmitter {
    * @param opts.proof  ASI strict mode: proof for a gated `file_write` (see {@link writeProofArgs}).
    */
   async writeFile(filePath: string, content: string, agentId: string, opts: { proof?: FormalProof } = {}): Promise<FileResult> {
+    const cautionAtCall = cautionFor(agentId); // the task may end during an await below
     this.asi?.halt?.assertNotHalted();
     // Resolved once: the checks below, the approval, and the write all concern this one file.
     const target = realPathOf(resolve(this.policy.basePath, filePath));
@@ -1289,8 +1297,9 @@ export class AgentRuntime extends EventEmitter {
       throw err;
     }
 
+    const caution = cautionAtCall ?? cautionFor(agentId);
     const decision = await this.gate.request({
-      type: 'file_write', target: filePath, agentId, risk: 'medium', timestamp: Date.now(),
+      type: 'file_write', target: filePath, agentId, risk: 'medium', timestamp: Date.now(), ...(caution === null ? {} : { caution }),
     });
     if (!decision.approved) {
       this.audit({ action: 'file_write', agentId, target: filePath, result: 'denied' });

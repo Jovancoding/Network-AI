@@ -104,6 +104,7 @@ export function createElicitationApprovalCallback(
       message:
         `Approval required — agent "${request.agentId}" requests ${request.type} ` +
         `on "${request.target}" (risk: ${request.risk})` +
+        (request.caution ? `\nCaution: ${request.caution}` : '') +
         (request.justification ? `\nJustification: ${request.justification}` : ''),
       requestedSchema: {
         type: 'object',

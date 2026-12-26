@@ -11,6 +11,7 @@
 
 import type { AgentPayload, AgentContext, AgentResult } from '../types/agent-adapter';
 import type { AdapterRegistry } from '../adapters/adapter-registry';
+import { passCaution } from './caution';
 
 // ============================================================================
 // TYPES
@@ -201,6 +202,10 @@ export class ConfidenceFilter {
    * Returns the updated filter result with re-scored findings.
    */
   async validateRejected(filterResult: FilterResult, validatorAgentId?: string): Promise<FilterResult> {
+    return passCaution(this.baseContext?.agentId, null, () => this.runValidation(filterResult, validatorAgentId));
+  }
+
+  private async runValidation(filterResult: FilterResult, validatorAgentId?: string): Promise<FilterResult> {
     const validated: Finding[] = [];
     for (const f of filterResult.rejected) {
       validated.push(await this.validate(f, validatorAgentId));
