@@ -14,7 +14,7 @@ import { mkdirSync } from 'fs';
 import { join } from 'path';
 import { createHash, randomUUID } from 'crypto';
 import { AdapterRegistry } from './adapters/adapter-registry';
-import { InputSanitizer, SecureSwarmGateway, PromptInjectionShield } from './security';
+import { InputSanitizer, SecureSwarmGateway, PromptInjectionShield, type PromptInjectionResult } from './security';
 import { FileBackend } from './lib/blackboard-backend';
 import type { BlackboardBackend } from './lib/blackboard-backend';
 import { ConsistentBackend } from './lib/consistency';
@@ -30,6 +30,7 @@ import type { IAgentAdapter, AgentPayload, AgentContext, AdapterConfig } from '.
 // Extracted modules (Phase 1.1 — split god-file)
 import { SharedBlackboard } from './lib/shared-blackboard';
 import { AuthGuardian, type JustificationMode } from './lib/auth-guardian';
+import { checkInstruction, injectionMessage, instructionProblem } from './lib/instruction-limit';
 import { attachRequest, detached, OriginalRequestStore, type OriginalRequest } from './lib/original-request';
 import { ExplainabilityTracer } from './lib/explainability';
 import type { DecisionCard, DecisionFactor } from './lib/explainability';
@@ -179,14 +180,18 @@ export class SwarmOrchestrator implements OpenClawSkill {
       justificationMode: options?.justificationMode,
     });
     this.adapters = adapterRegistry ?? new AdapterRegistry();
-    this.taskDecomposer = new TaskDecomposer(this.blackboard, this.authGuardian, this.adapters, { systemToken: this.systemToken });
+    this.injectionShield = new PromptInjectionShield();
+    this.taskDecomposer = new TaskDecomposer(this.blackboard, this.authGuardian, this.adapters, {
+      systemToken: this.systemToken,
+      injectionShield: this.injectionShield,
+      onInjection: (result, agentId) => this.reportInjection(result, agentId),
+    });
     this.gateway = new SecureSwarmGateway();
     this.qualityGate = new QualityGateAgent({
       validationConfig: options?.validationConfig,
       qualityThreshold: options?.qualityThreshold,
       aiReviewCallback: options?.aiReviewCallback,
     });
-    this.injectionShield = new PromptInjectionShield();
     this.tracer = new ExplainabilityTracer();
     this.eventBus = new OrchestratorEventBus({ snapshotInterval: 100 });
     this.conversationLog = new AgentConversationLog();
@@ -310,8 +315,8 @@ export class SwarmOrchestrator implements OpenClawSkill {
       };
     }
 
-    // Use sanitized params from gateway
-    const safeParams = gatewayResult.sanitizedParams ?? params;
+    // The checked params, with every text as the caller wrote it
+    const safeParams = gatewayResult.exactParams ?? params;
 
     if (CONFIG.enableTracing) {
       try {
@@ -373,6 +378,20 @@ export class SwarmOrchestrator implements OpenClawSkill {
   // -------------------------------------------------------------------------
   // CAPABILITY: delegate_task
   // -------------------------------------------------------------------------
+
+  /** Trace, event, and metric for an instruction that the injection check refused. */
+  private reportInjection(result: PromptInjectionResult, agentId: string, parentTraceId?: string): void {
+    const traceId = this.tracer.record({
+      source: 'PromptInjectionShield', decision: 'injection_scan', outcome: 'blocked',
+      agentId, ...(parentTraceId ? { parentTraceId } : {}),
+      factors: [
+        { name: 'score', value: result.score },
+        { name: 'matchedRules', value: result.matchedRules },
+      ],
+    });
+    this.eventBus.publish('injection', 'blocked', 'error', { score: result.score, rules: result.matchedRules }, agentId, parentTraceId ?? traceId);
+    this.metrics.injectionBlocks.inc({ agent: agentId });
+  }
 
   private async delegateTask(params: Record<string, unknown>, context: SkillContext): Promise<SkillResult> {
     const { request, refusal } = this.requestOf(context);
@@ -514,32 +533,20 @@ export class SwarmOrchestrator implements OpenClawSkill {
 
     // Execute via adapter registry (routes to the right framework)
     try {
-      // Sanitize instruction before sending to adapter
-      let sanitizedInstruction = taskPayload.instruction;
-      try {
-        sanitizedInstruction = InputSanitizer.sanitizeString(taskPayload.instruction, 10000);
-      } catch { /* use original if sanitization fails */ }
+      // The agent gets the instruction unchanged, or not at all: never a part of it.
+      const instruction = taskPayload.instruction;
+      const problem = instructionProblem(instruction);
+      if (problem) return { success: false, error: { ...problem, recoverable: true } };
 
       // Prompt injection detection
-      const injectionResult = this.injectionShield.analyze(sanitizedInstruction);
+      const injectionResult = checkInstruction(this.injectionShield, instruction);
       if (!injectionResult.safe) {
-        this.tracer.record({
-          source: 'PromptInjectionShield', decision: 'injection_scan', outcome: 'blocked',
-          agentId: context.agentId, parentTraceId: delegationTraceId,
-          factors: [
-            { name: 'score', value: injectionResult.score },
-            { name: 'matchedRules', value: injectionResult.matchedRules },
-          ],
-        });
-        this.eventBus.publish('injection', 'blocked', 'error', {
-          score: injectionResult.score, rules: injectionResult.matchedRules,
-        }, context.agentId, delegationTraceId);
-        this.metrics.injectionBlocks.inc({ agent: context.agentId });
+        this.reportInjection(injectionResult, context.agentId, delegationTraceId);
         return {
           success: false,
           error: {
             code: 'PROMPT_INJECTION_BLOCKED',
-            message: `Prompt injection detected (score=${injectionResult.score.toFixed(2)}, rules: ${injectionResult.matchedRules.join(', ')})`,
+            message: injectionMessage(injectionResult),
             recoverable: true,
             suggestedAction: 'Rephrase the instruction to remove injection patterns',
           },
@@ -557,7 +564,7 @@ export class SwarmOrchestrator implements OpenClawSkill {
           sourceAgent: handoff.sourceAgent,
           targetAgent: handoff.targetAgent,
           taskType: handoff.taskType,
-          instruction: sanitizedInstruction,
+          instruction,
           context: taskPayload.context,
           constraints: taskPayload.constraints,
           expectedOutput: taskPayload.expectedOutput,
@@ -584,11 +591,11 @@ export class SwarmOrchestrator implements OpenClawSkill {
       otelSpan.setAttribute('agent.result.success', result.success);
       otelSpan.end();
 
-      // P1: Sanitize adapter output before caching
+      // P1: Drop unsafe keys from adapter output before caching; its text stays as it is
       let sanitizedResult = result;
       try {
-        sanitizedResult = InputSanitizer.sanitizeObject(result) as typeof result;
-      } catch { /* use raw if sanitization fails */ }
+        sanitizedResult = InputSanitizer.dropUnsafeKeys(result) as typeof result;
+      } catch { /* use raw when it is nested too deeply */ }
 
       // With a reviewer and no request, the reviewer still gets every result, as before.
       const byRules = request !== undefined || !this.qualityGate.reviewsWithAI;
@@ -663,7 +670,7 @@ export class SwarmOrchestrator implements OpenClawSkill {
 
       // Approved -- cache result
       if (request) this.originalRequests.keep(request.id, taskKey, sanitizedResult, 1_800_000);
-      else this.blackboard.write(cacheKey, sanitizedResult, context.agentId, 1800, this.systemToken); // 30 min TTL
+      else this.blackboard.cacheResult(cacheKey, sanitizedResult, context.agentId, 1800, this.systemToken); // 30 min TTL
       this.metrics.delegationDurationMs.observe({ agent: targetAgent }, Date.now() - delegationStartMs);
       this.heatmap.record(targetAgent, {
         durationMs: Date.now() - delegationStartMs,
@@ -919,7 +926,8 @@ export class SwarmOrchestrator implements OpenClawSkill {
 
     const previousValue = this.blackboard.read(key)?.value ?? null;
 
-    // Quality gate: validate before writing to blackboard
+    // Quality gate: validate before writing to blackboard. The size first, because the rules read all of it.
+    this.blackboard.assertFits(value);
     const gateResult = await this.qualityGate.gate(key, value, context.agentId);
 
     if (gateResult.decision === 'reject') {

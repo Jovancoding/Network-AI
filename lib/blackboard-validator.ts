@@ -649,7 +649,7 @@ export class BlackboardValidator {
       { pattern: /process\.env\.\w+/, name: 'Direct env var access' },
       { pattern: /child_process/, name: 'child_process import' },
       { pattern: /require\s*\(\s*['"]child_process/, name: 'child_process require' },
-      { pattern: /\.exec\s*\(\s*['"`].*\$\{/, name: 'Command injection via template literal' },
+      { pattern: /\.exec\s*\(\s*['"`].{0,500}\$\{/, name: 'Command injection via template literal' },
       { pattern: /(?:password|secret|api_key|token)\s*[:=]\s*['"][^'"]+['"]/i, name: 'Hardcoded credentials' },
     ];
 
@@ -778,51 +778,56 @@ export class BlackboardValidator {
     return null;
   }
 
+  /**
+   * Unmatched brackets. Quotes and comments differ between languages (a Rust
+   * lifetime, an apostrophe in JSX, a quote in a regular expression), so the
+   * code counts as wrong only when brackets do not match in both readings:
+   * without what looks like a string or comment, and with it.
+   */
   private checkCodeSyntax(code: string): ValidationIssue[] {
-    const issues: ValidationIssue[] = [];
+    const unmatched = this.unmatchedBrackets(code, true);
+    if (unmatched.length === 0 || this.unmatchedBrackets(code, false).length === 0) return [];
+    const matchMap: Record<string, string> = { '{': '}', '[': ']', '(': ')' };
+    return unmatched.map(([bracket, count]) => ({
+      rule: 'code.syntax',
+      severity: 'error',
+      message: `Unmatched bracket: ${count > 0 ? 'missing ' + matchMap[bracket] : 'extra ' + bracket} (${Math.abs(count)} unmatched)`,
+      suggestion: 'Check bracket/brace/parenthesis matching',
+    }));
+  }
 
-    // Unmatched brackets/braces/parens
+  /** Brackets that are opened more or less often than closed. `//` comments never count. */
+  private unmatchedBrackets(code: string, skipStrings: boolean): [string, number][] {
     const opens = { '{': 0, '[': 0, '(': 0 };
     const closes: Record<string, keyof typeof opens> = { '}': '{', ']': '[', ')': '(' };
-    let inString = false;
     let stringChar = '';
 
     for (let i = 0; i < code.length; i++) {
-      const ch = code[i];
-
-      // Skip string contents
-      if (inString) {
-        if (ch === stringChar && code[i - 1] !== '\\') inString = false;
+      const ch = code[i]!;
+      if (stringChar) {
+        if (ch === '\\') i++;
+        else if (ch === stringChar) stringChar = '';
         continue;
       }
-      if (ch === '"' || ch === "'" || ch === '`') {
-        inString = true;
+      if (skipStrings && (ch === '"' || ch === "'" || ch === '`')) {
         stringChar = ch;
         continue;
       }
-      // Skip single-line comments
-      if (ch === '/' && code[i + 1] === '/') {
+      // `# ` starts a comment in Python, shell, and YAML; `#x` can be a private field, a colour, or `#define`
+      const hash = skipStrings && ch === '#' && code[i + 1] === ' ' && (i === 0 || /\s/.test(code[i - 1]!));
+      if (hash || (ch === '/' && code[i + 1] === '/')) {
         while (i < code.length && code[i] !== '\n') i++;
         continue;
       }
-
-      if (ch in opens) opens[ch as keyof typeof opens]++;
-      if (ch in closes) opens[closes[ch]]--;
-    }
-
-    for (const [bracket, count] of Object.entries(opens)) {
-      if (count !== 0) {
-        const matchMap: Record<string, string> = { '{': '}', '[': ']', '(': ')' };
-        issues.push({
-          rule: 'code.syntax',
-          severity: 'error',
-          message: `Unmatched bracket: ${count > 0 ? 'missing ' + matchMap[bracket] : 'extra ' + bracket} (${Math.abs(count)} unmatched)`,
-          suggestion: 'Check bracket/brace/parenthesis matching',
-        });
+      if (skipStrings && ch === '/' && code[i + 1] === '*') {
+        const end = code.indexOf('*/', i + 2);
+        i = end === -1 ? code.length : end + 1;
+        continue;
       }
+      if (ch in opens) opens[ch as keyof typeof opens]++;
+      if (ch in closes) opens[closes[ch]!]--;
     }
-
-    return issues;
+    return Object.entries(opens).filter(([, count]) => count !== 0);
   }
 
   private detectHallucinations(value: unknown, metadata?: Record<string, unknown>): ValidationIssue[] {

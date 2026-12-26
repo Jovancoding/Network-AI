@@ -76,7 +76,8 @@ or hijack another agent's goal.
 
 **Mitigations**:
 - `BlackboardValidator` enforces JSON Schema on all values.
-- `InputSanitizer` strips prompt-injection payloads from string values.
+- `SharedBlackboard` drops the keys `__proto__`, `constructor`, and `prototype`. It stores text exactly as it was written, so treat an entry as data from its author, not as an instruction.
+- `PromptInjectionShield` checks the instruction of every task of `delegate_task` and `spawn_parallel_agents` before the agent gets it. It is a tripwire, not a boundary.
 - `_validate_context()` in Python scripts detects injection patterns before use.
 - SKILL.md warns operators: never store secrets in `data/`; clear `data/` between untrusted projects.
 

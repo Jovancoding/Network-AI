@@ -180,6 +180,10 @@ export class BrowserAgentAdapter extends BaseAdapter {
 
     const mode = (payload.params?.mode as BrowserMode) ?? config.mode ?? 'navigate';
     const url = (payload.params?.url as string) ?? (payload.handoff?.instruction as string) ?? payload.action;
+    // Browsers ignore control characters and blanks in the scheme
+    if (typeof url === 'string' && /^javascript:/i.test(url.replace(/[\x00-\x20]/g, ''))) {
+      return this.errorResult('UNSAFE_URL', 'A javascript: address runs code in the page and is refused');
+    }
     const steps = (payload.params?.steps as BrowserStep[]) ?? config.steps;
     const timeoutMs = config.timeoutMs ?? 60_000;
 

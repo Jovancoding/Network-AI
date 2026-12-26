@@ -10,8 +10,9 @@
 
 import { randomUUID } from 'crypto';
 import { AdapterRegistry } from '../adapters/adapter-registry';
-import { InputSanitizer } from '../security';
+import { InputSanitizer, PromptInjectionShield, type PromptInjectionResult } from '../security';
 import { ValidationError } from './errors';
+import { checkInstruction, injectionMessage, instructionProblem } from './instruction-limit';
 import { attachRequest, detached, type OriginalRequest, type OriginalRequestStore } from './original-request';
 import { SharedBlackboard } from './shared-blackboard';
 import { AuthGuardian } from './auth-guardian';
@@ -41,12 +42,21 @@ export class TaskDecomposer {
   /** Maximum number of tasks to run concurrently (0 = unlimited). */
   private maxConcurrency: number;
   private systemToken: string | undefined;
+  private readonly injectionShield: PromptInjectionShield;
+  private readonly onInjection: ((result: PromptInjectionResult, agentId: string) => void) | undefined;
 
   constructor(
     blackboard: SharedBlackboard,
     authGuardian: AuthGuardian,
     adapterRegistry: AdapterRegistry,
-    options?: { maxConcurrency?: number; systemToken?: string }
+    options?: {
+      maxConcurrency?: number;
+      systemToken?: string;
+      /** Checks every instruction (default: a new shield) */
+      injectionShield?: PromptInjectionShield;
+      /** Told when an instruction is refused, with the agent that sent it */
+      onInjection?: (result: PromptInjectionResult, agentId: string) => void;
+    }
   ) {
     if (!blackboard || !(blackboard instanceof SharedBlackboard)) {
       throw new ValidationError('blackboard must be an instance of SharedBlackboard');
@@ -62,6 +72,8 @@ export class TaskDecomposer {
     this.adapterRegistry = adapterRegistry;
     this.maxConcurrency = options?.maxConcurrency ?? 5;
     this.systemToken = options?.systemToken;
+    this.injectionShield = options?.injectionShield ?? new PromptInjectionShield();
+    this.onInjection = options?.onInjection;
   }
 
   /**
@@ -126,7 +138,7 @@ export class TaskDecomposer {
         // Cache successful results
         if (result.success) {
           if (request) request.store.keep(request.id, this.taskKey(task, request), result.result, 3_600_000);
-          else this.blackboard.write(this.cacheKey(task), result.result, context.agentId, 3600, this.systemToken); // 1 hour TTL
+          else this.blackboard.cacheResult(this.cacheKey(task), result.result, context.agentId, 3600, this.systemToken); // 1 hour TTL
         }
       }
     }
@@ -170,11 +182,15 @@ export class TaskDecomposer {
         },
       };
 
-      // Sanitize the instruction before sending to adapter
-      let sanitizedInstruction = task.taskPayload.instruction;
-      try {
-        sanitizedInstruction = InputSanitizer.sanitizeString(task.taskPayload.instruction, 10000);
-      } catch { /* use original if sanitization fails */ }
+      // The agent gets the instruction unchanged, or not at all: never a part of it.
+      const instruction = task.taskPayload.instruction;
+      const problem = instructionProblem(instruction);
+      if (problem) throw new Error(problem.message);
+      const injection = checkInstruction(this.injectionShield, instruction);
+      if (!injection.safe) {
+        this.onInjection?.(injection, context.agentId);
+        throw new Error(injectionMessage(injection));
+      }
 
       // Use namespace-scoped snapshot -- target agent only sees keys it's allowed to see
       const scopedSnapshot = this.blackboard.getScopedSnapshot(task.agentType);
@@ -188,7 +204,7 @@ export class TaskDecomposer {
           sourceAgent: handoff.sourceAgent,
           targetAgent: handoff.targetAgent,
           taskType: handoff.taskType,
-          instruction: sanitizedInstruction,
+          instruction,
           context: handoff.payload.context,
           constraints: handoff.payload.constraints,
           expectedOutput: handoff.payload.expectedOutput,
@@ -209,11 +225,11 @@ export class TaskDecomposer {
 
       const result = await this.adapterRegistry.executeAgent(task.agentType, agentPayload, agentContext);
 
-      // Sanitize adapter output before returning/caching
+      // Drop unsafe keys from adapter output before returning/caching; its text stays as it is
       let sanitizedData = result.data;
       try {
-        sanitizedData = InputSanitizer.sanitizeObject(result.data);
-      } catch { /* use raw if sanitization fails */ }
+        sanitizedData = InputSanitizer.dropUnsafeKeys(result.data);
+      } catch { /* use raw when it is nested too deeply */ }
 
       let refused: string | null = null;
       if (request) {
