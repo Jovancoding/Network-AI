@@ -7,9 +7,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
-## [8.7.0] - 2026-12-26
+## [9.0.0] - 2026-12-26
 
-Text between agents now arrives exactly as it was sent, what comes with a task is checked for attacks, and an agent that read something suspicious works under caution. On the MCP server you can stop an agent and hold back the work it influenced. Some checks are stricter than before, so read the next part first.
+Text between agents now arrives exactly as it was sent, what comes with a task is checked for attacks, and an agent that read something suspicious works under caution. On the MCP server you can stop an agent and hold back the work it influenced. This is a major version because text from agents is no longer made safe for web pages, and because some checks are stricter than before. Read the next part before you update.
 
 ### Before you update
 - **Text from agents is no longer HTML-escaped by Network-AI.** If you show blackboard values or agent results on a web page of your own, escape them there. The dashboards of Network-AI already do. If you build shell commands from them, pass them as arguments. `InputSanitizer.sanitizeString()` and `sanitizeObject()` work as before if you want the old form.
