@@ -298,8 +298,10 @@ operators must address them at the infrastructure layer:
 | AuthGuardian weighted scoring | `lib/auth-guardian.ts` | Adversary 3.2 |
 | Shell-free command execution (`shell: false` + metacharacter rejection) | `lib/agent-runtime.ts` | Adversary 3.2 |
 | Canonicalized command matching (blocklist/allowlist/approval/risk match the tokenized, quote-stripped form the executor runs — GHSA-9v4f-j8cv-fhxw), one glob per argument | `lib/agent-runtime.ts`, `lib/command-policy.ts` | Adversary 3.2 |
+| An approval of a command holds only for the program and scripts as they were when it was requested (files that a script loads by itself are not covered) | `lib/approved-scripts.ts` | Adversary 3.2 |
 | Link-safe file access (real-path containment, no reads through symbolic links, no writes through any link) | `lib/safe-fs.ts` | Adversary 3.2 |
 | Full-target deny/allow pattern matching (no truncation before the security decision — GHSA-743h-jr5x-mpcr) | `lib/claude-hooks.ts` | Adversary 3.2 |
+| Changes of instruction files, coding-agent settings, and git hooks ask a person | `lib/claude-hooks.ts` | Adversary 3.2, 3.3 |
 | Justification hardening | `lib/auth-guardian.ts` | Adversary 3.2, 3.3 |
 | BlackboardValidator schema | `lib/blackboard-validator.ts` | Adversary 3.3 |
 | InputSanitizer | `security.ts` | Adversary 3.3 |

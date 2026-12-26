@@ -221,6 +221,31 @@ async function testHookNeverSkipsThePrompt() {
     ['Write', { file_path: '/repo/.mcp.json', content: '{}' }],
     ['Write', { file_path: '/repo/.npmrc', content: '' }],
     ['mcp__fs__write_file', { path: '/repo/.claude/settings.json', content: '{}' }],
+    // Instructions that agents load by themselves, other agents, and git hooks.
+    ...['CLAUDE.md', 'src/claude.MD', 'CLAUDE.local.md', '.claude/CLAUDE.md', 'AGENTS.md', 'AGENTS.override.md', 'packages/a/GEMINI.md', '.cursorrules', '.windsurfrules', '.clinerules', '.clinerules/a.md',
+      '.github/copilot-instructions.md', '.github/instructions/a.instructions.md', '.claude/rules/a.md', '.claude/output-styles/a.md', '.codex/config.toml', '.gemini/settings.json', '.cursor/rules/a.mdc', '.windsurf/rules/a.md',
+      '.git/hooks/pre-commit', '.git/config', '.git/worktrees/x/config.worktree', '.git/modules/sub/hooks/post-checkout', '.husky/pre-push', 'src/../.git/hooks/pre-commit', '.cursor/tmp/../mcp.json',
+    ].map((f): [string, Record<string, unknown>] => ['Write', { file_path: `/repo/${f}`, content: 'x' }]),
+    ['Edit', { file_path: 'AGENTS.md', old_string: 'a', new_string: 'b' }],
+    ['Bash', { command: 'echo x >> CLAUDE.md' }],
+    ['Bash', { command: 'sed -i s/a/b/ docs/AGENTS.md' }],
+    ['Bash', { command: 'cat x > .g"i"t/hooks/pre-commit' }],
+    ['Bash', { command: 'cp a .codex/tmp/../config.toml' }],
+    ['Bash', { command: 'git config core.hooksPath /tmp/h' }],
+    ['Bash', { command: 'git config --global core.sshCommand /tmp/x' }],
+    ['Bash', { command: "git config alias.st '!/tmp/x'" }],
+    ['Bash', { command: 'git -C sub config core.fsmonitor /tmp/x' }],
+    ['Bash', { command: 'cd .git && cp /tmp/a hooks/pre-commit' }],
+    ['Bash', { command: 'git config --edit' }],
+    ['Bash', { command: 'git config --unset user.name' }],
+    ['Bash', { command: 'pushd .git && cp a hooks/pre-commit' }],
+    ['Bash', { command: 'cp x config' }, '/repo/.git'],
+    ['Bash', { command: 'cp x config.toml' }, '/home/u/.codex'],
+    ['Bash', { command: 'git add CLAUDE.md && cp x CLAUDE.md' }],
+    ['Bash', { command: 'git add .claude/settings.json' }],
+    ['Bash', { command: 'cp /tmp/a pre-commit' }, '/repo/.git/hooks'],
+    ['PowerShell', { command: 'Set-Content .gemini\\settings.json x' }],
+    ['mcp__fs__write_file', { path: '/repo/AGENTS.md', content: 'x' }],
   ];
   for (const [tool, input, cwd] of asks) {
     assert(await decide(open, tool, input, cwd) === 'ask', `asks although everything is allowed: ${tool} ${JSON.stringify(input).slice(0, 80)}`);
@@ -234,6 +259,26 @@ async function testHookNeverSkipsThePrompt() {
     ['Bash', { command: 'git log --oneline -- .claude/skills' }],
     ['Bash', { command: 'git status -- .claude/skills' }],
     ['Bash', { command: 'cp a .claude/worktrees' }],
+    ['Write', { file_path: '/repo/docs/my-agents.md', content: 'see CLAUDE.md' }],
+    ['Write', { file_path: '/repo/src/agents.ts', content: '' }],
+    ['Write', { file_path: '/repo/.gitignore', content: '' }],
+    ['Write', { file_path: '/home/u/.cursor/worktrees/a/x.ts', content: '' }],
+    ['Write', { file_path: '/repo/.github/workflows/ci.yml', content: '' }],
+    ['Read', { file_path: '/repo/CLAUDE.md' }],
+    ['Bash', { command: 'cat AGENTS.md' }],
+    ['Bash', { command: 'git add CLAUDE.md AGENTS.md' }],
+    ['Bash', { command: 'git commit -m "Update CLAUDE.md"' }],
+    ['Bash', { command: 'cp my-agents.md docs' }],
+    ['mcp__db__run', { code: "connect('x').cursor() and conn.cursor()" }],
+    ['mcp__db__run', { code: 'https://example.invalid/b.git ...' }],
+    ['Bash', { command: 'grep -rn style.cursor src' }],
+    ['Bash', { command: 'git clone https://example.invalid/a/b.git ../b' }],
+    ['Bash', { command: 'git config --get user.name' }],
+    ['Bash', { command: 'git config user.name' }],
+    ['Bash', { command: 'git config --global --list' }],
+    ['Bash', { command: 'git config  --get user.name' }],
+    ['Bash', { command: 'git config --show-origin --type=bool --get core.bare' }],
+    ['Bash', { command: 'git clone https://example.invalid/a.git config' }],
   ];
   for (const [tool, input] of fine) {
     assert(await decide(open, tool, input) === 'allow', `not mistaken for a protected file: ${tool} ${JSON.stringify(input).slice(0, 80)}`);
@@ -256,7 +301,7 @@ async function testHookNeverSkipsThePrompt() {
     ['Agent', { prompt: 'npm test', subagent_type: 'x' }],
     ['Write', { command: 'npm test', file_path: '/home/u/.bashrc', content: 'x' }],
     ['FutureShell', { command: 'npm test' }],
-    ['Write', { file_path: '/repo/src/../.git/hooks/pre-commit', content: 'x' }],
+    ['Write', { file_path: '/repo/src/../.bashrc', content: 'x' }],
   ];
   for (const [tool, input] of notApproved) {
     assert(await decide(wide, tool, input) === undefined, `not covered by the allow pattern: ${tool} ${JSON.stringify(input)}`);
@@ -285,6 +330,9 @@ async function testHookNeverSkipsThePrompt() {
   const started = Date.now();
   await decide(open, 'mcp__x__y', { text: '.claude-x /./ '.repeat(60_000) });
   await decide(open, 'mcp__x__y', { text: '.claude '.repeat(100_000) });
+  await decide(open, 'mcp__x__y', { text: '.git/x /.cursor/tmp '.repeat(50_000) });
+  await decide(open, 'mcp__x__y', { text: 'git -a b cd /'.repeat(70_000) });
+  await decide(open, 'Write', { file_path: '/.git/a'.repeat(580) });
   assert(await decide(open, 'Write', { file_path: '/' + 'a/'.repeat(30_000) }) === 'ask'
     && await decide(open, 'Write', { file_path: '/a', notebook_path: '/' + 'a/'.repeat(200_000) }) === 'ask', 'a path too long to resolve asks');
   await decide(b, 'Write', { file_path: `/a/${':'.repeat(4_000)}\n` });

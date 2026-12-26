@@ -35,6 +35,8 @@ All tests must pass before any commit. No test should be skipped or marked `.onl
 - `lib/confidence-filter.ts` — ConfidenceFilter: multi-agent result scoring and filtering
 - `lib/fan-out.ts` — FanOutFanIn: parallel agent spawning with pluggable aggregation
 - `lib/approval-content.ts` — What a person sees of a file before approving it: preview, hidden secrets, visible control characters
+- `lib/approved-scripts.ts` — Ties the approval of a command to the scripts it runs: a file that changed after the question is refused
+- `lib/blackboard-file.ts` — Layout of `swarm-blackboard.md`: a save rewrites only the cache section and keeps every other one
 - `lib/process-tree.ts` — Ends a program together with the programs it started
 - `lib/agent-runtime.ts` — AgentRuntime: sandboxed execution with SandboxPolicy, ShellExecutor, FileAccessor, ApprovalGate
 - `lib/console-ui.ts` — ConsoleUI: interactive terminal dashboard with ANSI TUI

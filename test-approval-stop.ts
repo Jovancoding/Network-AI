@@ -9,6 +9,7 @@ import * as os from 'os';
 import * as path from 'path';
 import { AgentRuntime, ApprovalGate, type ApprovalDecision, type ApprovalRequest } from './lib/agent-runtime';
 import { APPROVAL_PREVIEW_CHARS, approvalContent, formatApprovalContent } from './lib/approval-content';
+import { approvedScripts, changedScript, recordScripts } from './lib/approved-scripts';
 import { ApprovalInbox } from './lib/approval-inbox';
 import { BlastRadiusGovernor, composeGovernors, DetectionEngine, QuarantineManager } from './lib/defence';
 import { createElicitationApprovalCallback } from './lib/mcp-elicitation';
@@ -337,11 +338,166 @@ async function testQuarantine(): Promise<void> {
   assert((await failing.quarantine({ agentId: 'agent', reason: 'again', source: 'test' })).id === first.id, 'and does not throw when repeated');
 }
 
+// ---------------------------------------------------------------------------
+// An approval holds for the script as it was
+// ---------------------------------------------------------------------------
+
+async function testApprovedScripts(): Promise<void> {
+  section('A script that changed after the approval was requested');
+  const dir = tmp();
+  const put = (file: string, text: string): void => { fs.mkdirSync(path.dirname(path.join(dir, file)), { recursive: true }); fs.writeFileSync(path.join(dir, file), text); };
+  const out = (word: string): string => `require('fs').appendFileSync('ran.txt', '${word};')`;
+  const ran = (): string => (fs.existsSync(path.join(dir, 'ran.txt')) ? fs.readFileSync(path.join(dir, 'ran.txt'), 'utf8') : '');
+  let meanwhile: () => void = () => undefined;
+  const asked: ApprovalRequest[] = [];
+  const rt = new AgentRuntime({
+    policy: { basePath: dir, allowedPaths: ['.'], allowedCommands: ['*'], approvalRequired: ['*'] },
+    onApproval: async (r) => { asked.push(r); meanwhile(); return { approved: true }; },
+  });
+
+  put('build.js', out('good'));
+  assert(await outcome(rt.exec('node build.js', 'a')) === 'ran' && ran() === 'good;', 'an unchanged script runs');
+  assert(asked[0]?.scripts?.some((s) => s.path === path.join(dir, 'build.js') && s.sha256 === sha(out('good'))) === true, 'the request names the script and its hash', JSON.stringify(asked[0]));
+  meanwhile = () => put('build.js', out('bad'));
+  const refused = await outcome(rt.exec('node build.js', 'a'));
+  assert(refused.includes('build.js') && refused.includes('changed after') && ran() === 'good;', 'a changed one is refused and does not run', refused);
+  assert(rt.getAuditLog().some((e) => e.result === 'blocked' && String(e.details?.['changedAfterApproval']).endsWith('build.js')), 'the audit log says why');
+  meanwhile = () => undefined;
+  assert(await outcome(rt.exec('node build.js', 'a')) === 'ran' && ran() === 'good;bad;', 'after a new approval the new one runs');
+  meanwhile = () => put('late.js', out('late'));
+  assert((await outcome(rt.exec('node late.js', 'a'))).includes('changed after') && !ran().includes('late'), 'a script that appears only after the approval is refused');
+  meanwhile = () => put('app.log', String(Math.random()));
+  assert(await outcome(rt.exec('node build.js app.log', 'a')) === 'ran', 'a data file may change');
+  put('other/build.js', out('other'));
+  const options = { cwd: '.', env: { X: '1' } };
+  meanwhile = () => { options.cwd = 'other'; };
+  put('build.js', out('here'));
+  await rt.exec('node build.js', 'a', options);
+  assert(ran().endsWith('here;') && !fs.existsSync(path.join(dir, 'other', 'ran.txt')), 'the caller cannot move the command to another directory meanwhile');
+  meanwhile = () => put('build.js', out('open'));
+  assert(await outcome(rt.exec('node build.js', 'a', { requiresApproval: false })) === 'ran', 'without an approval nothing is compared');
+
+  const boxed: SandboxRequest[] = [];
+  const runner: ISandboxRunner = { name: 'fake', run: async (r: SandboxRequest): Promise<SandboxResult> => { boxed.push(r); return { exitCode: 0, stdout: '', stderr: '', durationMs: 0, timedOut: false, truncated: false } as SandboxResult; } } as ISandboxRunner;
+  const inBox = new AgentRuntime({ policy: { basePath: dir, allowedPaths: ['.'], allowedCommands: ['*'], approvalRequired: ['*'] }, sandbox: { runner }, onApproval: async () => { meanwhile(); return { approved: true }; } });
+  meanwhile = () => put('build.js', out('boxed'));
+  assert((await outcome(inBox.exec('node /workspace/build.js', 'a'))).includes('changed after') && boxed.length === 0, 'the same holds for a command in a sandbox');
+  meanwhile = () => undefined;
+  assert(await outcome(inBox.exec('node /workspace/build.js', 'a')) === 'ran' && boxed.length === 1, 'where an unchanged script runs too');
+
+  // [command, files that count, files that do not]
+  const posix = process.platform !== 'win32';
+  const bin = path.join(dir, 'bin');
+  const cases: ReadonlyArray<readonly [string[], string[], string[]]> = [
+    [['node', '--inspect', 'a.js', 'x'], ['a.js'], []],
+    [['node', '--import', './hook.mjs', 'a.js', 'data.txt'], ['hook.mjs', 'a.js'], ['data.txt']],
+    [['node', '--import=./hook.mjs', 'a.js'], ['hook.mjs', 'a.js'], []],
+    [['node', 'lib'], ['lib/index.js', 'lib/package.json'], []],
+    [['node', 'pkg'], ['pkg/main.js', 'pkg/package.json'], []],
+    [['node', 'a'], ['a.js'], []],
+    [['node', '-e', "require('./a.js')"], ['a.js'], []],
+    [['python3', '-W', 'ignore', 'a.py', 'data.txt'], ['a.py'], ['data.txt']],
+    [['python3', '-m', 'tool.run', 'data.txt'], ['tool/run.py'], ['data.txt']],
+    ...(posix ? [
+      [['bash', 'a.sh', 'data.txt'], ['a.sh'], ['data.txt']],
+      [['bash', '-c', 'cd . && ./a.sh; echo done'], ['a.sh'], ['data.txt']],
+      [['./a.sh', 'data.txt'], ['a.sh'], ['data.txt']],
+      [['env', 'CI=1', 'node', 'a.js', 'data.txt'], ['a.js'], ['data.txt']],
+      [['timeout', '30', './a.sh'], ['a.sh'], []],
+      [['nohup', 'bash', '-x', 'a.sh'], ['a.sh'], []],
+      [['helper', 'data.txt'], ['bin/helper'], ['data.txt']],
+      [['timeout', '5', 'helper'], ['bin/helper'], []],
+      [['make', 'all'], ['Makefile'], ['data.txt']],
+      [['npm', 'run', 'build'], ['package.json', 'a.js'], ['data.txt', 'a.py']],
+      [['npm', 'test'], ['package.json', 'a.py'], ['a.js']],
+      [['npx', 'helper'], ['node_modules/.bin/helper'], []],
+      [['cat', 'data.txt'], [], ['data.txt', 'a.js']],
+      [['helper', 'a.js', 'data.txt'], ['bin/helper', 'a.js'], ['data.txt', 'a.py']],
+      [['npx', 'node', 'a.js', 'data.txt'], ['a.js'], ['data.txt']],
+      [['npm', 'exec', '--', 'bash', 'a.sh'], ['a.sh'], ['data.txt']],
+      [['env', 'npx', 'tsx', 'a.js'], ['a.js'], []],
+      [['uv', 'run', 'python3', 'a.py'], ['a.py'], ['data.txt']],
+      [['npm', '--prefix', 'pkg', 'run', 'go'], ['pkg/package.json', 'pkg/sub.js'], ['data.txt']],
+      [['npm', '--prefix=pkg', 'run', 'go'], ['pkg/package.json', 'pkg/sub.js'], ['data.txt']],
+      [['npm', 'run', 'all'], ['a.js'], ['a.py']],
+      [['python3', '-m', 'tool.run', 'a.py', 'data.txt'], ['tool/run.py', 'a.py'], ['data.txt']],
+      [['bash', '-c', 'cd pkg && ./inner.sh > data.txt'], ['pkg/inner.sh'], ['data.txt']],
+      [['go', 'run', 'main.go', 'util.go'], ['main.go', 'util.go'], ['data.txt']],
+      [['go', 'run', '.'], ['main.go', 'util.go'], ['data.txt']],
+      [['npm', 'run', '-s', 'lint'], ['package.json'], ['data.txt']],
+      [['xargs', '-d', '', 'node', 'a.js'], ['a.js'], ['data.txt']],
+      [['env', '-C', 'pkg', './inner.sh'], ['pkg/inner.sh'], ['data.txt']],
+      [['git', 'add', 'data.txt'], [], ['data.txt']],
+    ] as Array<[string[], string[], string[]]> : []),
+  ];
+  put('package.json', JSON.stringify({ scripts: { build: 'node a.js', test: 'python3 a.py', all: 'npm run -s build', lint: 'echo ./ ../' } }));
+  put('pkg/package.json', JSON.stringify({ main: 'main.js', scripts: { go: 'node sub.js' } }));
+  for (const f of ['a.js', 'a.py', 'a.sh', 'main.go', 'util.go', 'hook.mjs', 'lib/index.js', 'lib/package.json', 'pkg/main.js', 'pkg/sub.js', 'pkg/inner.sh', 'tool/run.py', 'data.txt', 'Makefile', 'bin/helper', 'node_modules/.bin/helper']) if (!fs.existsSync(path.join(dir, f))) put(f, '{}');
+  // Stand-ins, so that the test does not depend on what is installed.
+  for (const f of ['node', 'python3', 'bash', 'env', 'timeout', 'nohup', 'make', 'npm', 'npx', 'uv', 'go', 'xargs', 'cat', 'git']) put(`bin/${f}${posix ? '' : '.exe'}`, 'x');
+  if (posix) for (const f of [...fs.readdirSync(bin).map((b) => `bin/${b}`), 'a.sh', 'pkg/inner.sh', 'node_modules/.bin/helper']) fs.chmodSync(path.join(dir, f), 0o755);
+  const ctx = { cwd: dir, basePath: dir, env: { PATH: bin } };
+  for (const [argv, counts, free] of cases) {
+    const before = recordScripts(argv, ctx);
+    const wrong: string[] = changedScript(before, argv, ctx) === null ? [] : ['changed by itself'];
+    for (const f of [...counts, ...free]) {
+      const text = fs.readFileSync(path.join(dir, f));
+      fs.writeFileSync(path.join(dir, f), f.endsWith('package.json') ? `${text.toString()} ` : 'changed');
+      if ((changedScript(before, argv, ctx) !== null) !== counts.includes(f)) wrong.push(f);
+      fs.writeFileSync(path.join(dir, f), text);
+    }
+    assert(wrong.length === 0, `${argv.join(' ')}: ${counts.length ? `${counts.join(', ')} count${counts.length === 1 ? 's' : ''}` : 'no argument counts'}${free.length ? `, ${free.join(', ')} may change` : ''}`, wrong.join());
+  }
+  assert(approvedScripts(recordScripts(['node', 'a.js'], ctx)).length === 2, 'the program is listed when it lies in the base directory');
+
+  fs.mkdirSync(path.join(dir, 'deep'));
+  const deep = { ...ctx, cwd: path.join(dir, 'deep') };
+  const fromBelow = recordScripts(['npm', 'run', 'build'], deep);
+  put('a.js', 'other');
+  assert(changedScript(fromBelow, ['npm', 'run', 'build'], deep) !== null, 'npm in a subdirectory runs the scripts of the package above it');
+  const missing = recordScripts(['deno', 'run', '/workspace/a.js'], { ...ctx, mountedAs: '/workspace' });
+  assert(approvedScripts(missing).some((s) => s.path === path.join(dir, 'a.js')), 'an interpreter that only the sandbox has still names its script');
+  if (process.platform === 'linux') {
+    const busy = ['bash', '-c', 'cat /proc/uptime'];
+    const record = recordScripts(busy, ctx);
+    await pause(30);
+    assert(changedScript(record, busy, ctx) === null, 'a kernel file that always differs does not count');
+  }
+
+  if (posix) {
+    put('v1.js', '1');
+    put('v2.js', '2');
+    fs.symlinkSync('v1.js', path.join(dir, 'link.js'));
+    const before = recordScripts(['node', 'link.js'], ctx);
+    fs.rmSync(path.join(dir, 'link.js'));
+    fs.symlinkSync('v2.js', path.join(dir, 'link.js'));
+    assert(changedScript(before, ['node', 'link.js'], ctx) !== null, 'a link that leads to another script counts as a change');
+    const outside = tmp();
+    fs.writeFileSync(path.join(outside, 'tool'), 'v1', { mode: 0o755 });
+    const elsewhere = { ...ctx, env: { PATH: outside } };
+    const installed = recordScripts(['tool'], elsewhere);
+    assert(changedScript(installed, ['tool'], elsewhere) === null && approvedScripts(installed).length === 0, 'a program outside the base directory is not listed');
+    fs.writeFileSync(path.join(outside, 'tool'), 'v2');
+    assert(changedScript(installed, ['tool'], elsewhere) !== null, 'but a change of it is noticed');
+  } else process.stdout.write('  - skipped on Windows: links and shell programs\n');
+  const started = Date.now();
+  recordScripts(['node', '-e', `${'./a '.repeat(2_000)}${'x'.repeat(200_000)}\0`], ctx);
+  for (const [argv, label] of [[['bash', '-c', `${'cd . ;'.repeat(16)}${Array.from({ length: 150_000 }, (_, i) => `w${i}`).join(' ')}`], 'names'], [[...Array<string>(8_000).fill('env'), 'x'], 'programs']] as const) {
+    let message = '';
+    try { recordScripts(argv, posix ? ctx : { ...ctx, env: process.env }); } catch (e) { message = (e as Error).message; }
+    assert(message.includes('too many'), `a command with too many ${label} to check is refused`, message);
+  }
+  const refusedEarly = await outcome(rt.exec(`env ${'env '.repeat(100)}x`, 'a'));
+  assert(refusedEarly.startsWith('Command refused: '), 'with a clear message', refusedEarly);
+  assert(Date.now() - started < 10_000, 'long commands are read quickly');
+}
+
 async function main(): Promise<void> {
   try {
     await testApprovalRequest();
     testPreview();
     await testWhereShown();
+    await testApprovedScripts();
     await testStopRunning();
     await testStopWaiting();
     await testStopSandbox();

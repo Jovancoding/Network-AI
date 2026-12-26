@@ -299,6 +299,9 @@ const MAX_PATH_SEGMENTS = 256;
 /** Commands that only read, when they contain no shell operator and no `--output`. */
 const READ_ONLY_COMMAND_RE = /^\s*(?:ls|dir|cat|type|head|tail|wc|grep|get-content|get-childitem|git (?:status|log|diff|show))(?:\s|$)/i;
 
+/** `git add` and `git commit` store files and do not change them. Without an operator, naming a file is harmless. */
+const GIT_RECORD_RE = /^\s*git (?:add|commit)(?:\s|$)/i;
+
 /** Whether a path is too long or deep to resolve safely in a hook. */
 function isPathTooLong(p: string): boolean {
   return p.length > MAX_PATH_LENGTH || p.split(/[\\/]/).length > MAX_PATH_SEGMENTS;
@@ -327,7 +330,7 @@ const NON_MUTATING_TOOLS: ReadonlySet<string> = new Set([
 /** File names of the bridge's own audit and trust files, wherever they are kept. */
 const PROTECTED_FILE_NAMES: readonly string[] = ['hooks_audit.jsonl', 'audit_log.jsonl', 'trust_levels.json'];
 
-/** Coding-agent settings, hooks and plugins, and an installed copy of Network-AI, as normalized paths. */
+/** Coding-agent settings, hooks, plugins and instructions, git hooks, and an installed copy of Network-AI, as normalized paths. */
 const PROTECTED_PATH_RES: readonly RegExp[] = [
   /(?:^|\/)\.claude\/settings[^/]*\.json$/,
   /(?:^|\/)\.claude\/(?:hooks|plugins|skills|agents|commands)(?:\/|$)/,
@@ -335,6 +338,15 @@ const PROTECTED_PATH_RES: readonly RegExp[] = [
   /(?:^|\/)\.claude\.json$/,
   /(?:^|\/)managed-settings(?:\.json$|\.d(?:\/|$))/,
   /(?:^|\/)node_modules\/network-ai(?:\/|$)/,
+  // Instructions that agents load by themselves, so one agent can steer the next session, or another agent.
+  /(?:^|\/)(?:claude(?:\.local)?|agents(?:\.override)?|gemini)\.md$/,
+  /(?:^|\/)\.(?:cursor|windsurf|cline)rules(?:\/|$)/,
+  /(?:^|\/)\.claude\/(?:rules|output-styles)(?:\/|$)/,
+  /(?:^|\/)\.github\/(?:copilot-instructions\.md$|instructions(?:\/|$))/,
+  // Settings of other coding agents.
+  /(?:^|\/)\.(?:codex|gemini|cursor|windsurf)(?:$|\/(?!(?:worktrees|tmp)(?:\/|$)))/,
+  // Programs that git starts by itself. Those in .git: see isGitProgramPath().
+  /(?:^|\/)\.husky(?:\/|$)/,
 ];
 
 /** The same places as they appear in command text, where the path may be split up or relative. */
@@ -350,11 +362,36 @@ const PROTECTED_TEXT_RES: readonly RegExp[] = [
   /\bclaude\s+(?:mcp\s+(?:add|remove)|plugins?\s+(?:install|uninstall|enable|disable|update|marketplace))/,
 ];
 
+/** The same for instruction files, other agents, and git hooks. {@link GIT_RECORD_RE} commands may name these. */
+const INSTRUCTION_TEXT_RES: readonly RegExp[] = [
+  /(?:^|[^\w.-])(?:claude(?:\.local)?|agents(?:\.override)?|gemini)\.md\b/,
+  /\.(?:cursor|windsurf|cline)rules\b/,
+  /\.github\/(?:copilot-instructions|instructions)\b/,
+  // Not after a name or a bracket: `db.cursor()` is code.
+  /(?<![\w)\]])\.(?:codex|gemini|cursor|windsurf)(?![\w.-])(?!\/(?:worktrees|tmp)(?![\w-]))/,
+  /\.git\/(?:hooks|config)\b/,
+  /\.husky\b/,
+  /\bcore\.hookspath\b/,
+  /\b(?:cd|pushd|set-location)\s+(?:\S*\/)?\.git(?![\w.-])/,
+  // `git config`, unless it only reads.
+  /\bgit(?:\s+-\S+(?:\s+[^\s-]\S*)?){0,8}\s+config(?=\s)(?!(?:\s+(?:--(?:global|local|system|worktree|show-origin|show-scope|includes|null|name-only|bool|int|path|type=\S+)|-z)(?=\s)){0,8}\s+(?:--get|--list\b|-l\b|get\b|list\b|[a-z][\w-]*\.[\w.-]+\s*(?:$|[;&|)])))/,
+];
+
 /** Lower-case, forward slashes, and without the trailing dots, spaces, and stream names Windows ignores. */
 function normalizePathText(p: string): string {
   return foldCase(p.replace(/\\/g, '/')).split('/')
     .map((part, i) => (i === 0 && /^[a-z]:$/.test(part) ? part : part.split(':', 1)[0].replace(/(?<=[^. ])[. ]+$/, '')))
     .join('/');
+}
+
+/**
+ * Whether a normalized path is a hook or the configuration of git, at any
+ * depth below `.git`. Only the first `.git` counts, so a path with many of
+ * them takes no longer.
+ */
+function isGitProgramPath(p: string): boolean {
+  const git = /(?:^|\/)\.git\//.exec(p);
+  return git !== null && /(?:^|\/)(?:hooks(?:\/|$)|config(?:\.worktree)?$)/.test(p.slice(git.index + git[0].length));
 }
 
 /** Resolve symbolic links (and Windows short names) in the part of a path that exists. */
@@ -539,7 +576,7 @@ export class ClaudeHookBridge {
     const configDir = process.env['CLAUDE_CONFIG_DIR'];
     const own = [options.auditLogPath, options.guardianAuditLogPath, options.trustConfigPath]
       .filter((p): p is string => typeof p === 'string' && p.length > 0);
-    if (configDir) own.push(...['settings.json', 'settings.local.json', 'hooks', 'plugins', 'skills', 'agents', 'commands', '.claude.json'].map((f) => path.join(configDir, f)));
+    if (configDir) own.push(...['settings.json', 'settings.local.json', 'hooks', 'plugins', 'skills', 'agents', 'commands', 'rules', 'output-styles', 'CLAUDE.md', '.claude.json'].map((f) => path.join(configDir, f)));
     this.protectedPaths = [...new Set(own.flatMap((p) => {
       const abs = path.resolve(p);
       return [normalizePathText(abs), normalizePathText(resolveExisting(abs))];
@@ -762,8 +799,8 @@ export class ClaudeHookBridge {
   }
 
   /**
-   * Whether a call may change the agent's settings or hooks, this bridge's
-   * logs, or an installed copy of Network-AI. Exact for the file-editing
+   * Whether a call may change the settings, hooks, or instruction files of a
+   * coding agent, a program that git starts by itself, this bridge's logs, or an installed copy of Network-AI. Exact for the file-editing
    * tools; for commands and MCP tools, any mention in the text counts.
    */
   private mayChangeProtectedFiles(toolName: string, input: ClaudeHookInput): boolean {
@@ -782,12 +819,13 @@ export class ClaudeHookBridge {
     const command = toolInput['command'];
     if (SHELL_TOOLS.has(toolName) && typeof command === 'string' && READ_ONLY_COMMAND_RE.test(command)
       && !SHELL_OPERATOR_RE.test(command) && !/(?:^|\s)-(?:o|-o(?:u|$|\s|=))/i.test(stripShellQuoting(command))) return false;
+    const recordsOnly = SHELL_TOOLS.has(toolName) && typeof command === 'string' && GIT_RECORD_RE.test(command) && !SHELL_OPERATOR_RE.test(command);
     const strings: string[] = [];
     if (!collectInputStrings(toolInput, strings)) return true;
     if (strings.reduce((n, s) => n + s.length, 0) > this.maxInputLength) return true;
     // Inside a protected directory, any command may change its files without naming it.
     const where = toAbsolute(cwd, '.');
-    if (SHELL_TOOLS.has(toolName) && (this.isProtectedPath(where) || this.isProtectedPath(resolveExisting(where)))) return true;
+    if (SHELL_TOOLS.has(toolName) && [where, resolveExisting(where)].some((p) => this.isProtectedPath(p) || /\/\.git(?:\/|$)/.test(normalizePathText(p)))) return true;
     const names = [...PROTECTED_FILE_NAMES, ...this.protectedPaths];
     // A command run in .claude itself can name its files without the directory.
     const inConfigDir = /\/\.claude\/?$/.test(normalizePathText(cwd));
@@ -797,9 +835,11 @@ export class ClaudeHookBridge {
       const readings = [s.replace(/['"`]/g, '').replace(/\\/g, '/'), stripShellQuoting(s)]
         .map((r) => r.toUpperCase().toLowerCase().replace(/\/(?:\.?\/)+/g, '/'));
       return readings.some((r) => matchesAny(PROTECTED_TEXT_RES, [r])
+        || (!recordsOnly && matchesAny(INSTRUCTION_TEXT_RES, [r]))
         || (r.includes('..') && /\.claude(?![\w-])/.test(r))
+        || (/(?:^|[^\w.])\.\.(?:\/|\s|$)/.test(r) && /(?<![\w)\]])\.(?:codex|gemini|cursor|windsurf|git)\//.test(r))
         || names.some((n) => r.includes(n))
-        || (inConfigDir && /settings|hooks|plugins|skills|agents|commands/.test(r)));
+        || (inConfigDir && /settings|hooks|plugins|skills|agents|commands|rules|output-styles/.test(r)));
     });
   }
 
@@ -807,6 +847,7 @@ export class ClaudeHookBridge {
     const p = normalizePathText(absolute);
     return PROTECTED_FILE_NAMES.includes(p.slice(p.lastIndexOf('/') + 1))
       || matchesAny(PROTECTED_PATH_RES, [p])
+      || isGitProgramPath(p)
       || this.protectedPaths.some((own) => p === own || p.startsWith(`${own}/`));
   }
 

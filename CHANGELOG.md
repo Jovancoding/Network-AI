@@ -13,11 +13,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `AgentRuntime.halt()`, an aborted `signal`, and `ShellExecutor.killAll()` also end the programs that a command started. `halt()` and `signal` also end commands in a sandbox. If you wrote your own `ISandboxRunner`, end the run when `request.signal` is aborted, and leave the signal out if you send the request to another process or thread.
 - A command or file operation that was approved after its agent was halted in the governor is refused. Your own `ActionGovernor` can support this with `haltedReason(agentId)`.
 - File names, reasons, and agent names in the MCP prompt and the console are shown on one line, with misleading characters as escapes.
+- **An approved command is refused if its script changed in the meantime.** When a command needs approval, `AgentRuntime` records the program, the scripts that the command names, and the `package.json` or `Makefile` a runner reads. If one of them is different, gone, or new when the command is about to start, the command is refused and has to be approved again. `ApprovalRequest.scripts` lists the files with their SHA-256. Commands of the Legacy Shield that need approval get the same check. Files that a script loads by itself are not covered.
+- **In enforce mode, the Claude Code hook also asks before a change of instruction files, settings of other coding agents, and git hooks:** `CLAUDE.md`, `AGENTS.md`, `GEMINI.md`, rules of Cursor, Windsurf, Cline and Copilot, `.claude/rules`, `.claude/output-styles`, `.codex`, `.gemini`, `.cursor`, `.windsurf`, `.git/hooks`, `.git/config`, and `.husky`. An `--allow` pattern does not skip this. Reading them, and a plain `git add` or `git commit` that names an instruction file, do not ask.
 - `AgentRuntime.writeFile()` refuses content that is not a string.
 - `ContainerSandboxRunner` tries again to kill a container that did not exist yet when its time ran out.
 
 ### Added
 - `approvalContent()`, `formatApprovalContent()`, and `visibleLine()`, for approval prompts of your own. An approval callback gets an `AbortSignal` as second argument, which is aborted when no decision is needed any more.
+- The AI detector knows Hermes Agent, NemoClaw, and OpenShell.
+
+### Fixed
+- **Saving the blackboard no longer erases the rest of `swarm-blackboard.md`.** A write from `blackboard.py`, `LockedBlackboard`, or the `SharedBlackboard` of `swarm-utils` put empty sections in place of what people or other tools had written under `Active Tasks`, `Coordination Signals`, and `Execution History`, and removed sections of their own. Now only `Knowledge Cache` and the lines with the time and hash are rewritten.
 
 ## [9.0.0] - 2026-12-26
 

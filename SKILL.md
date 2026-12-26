@@ -480,6 +480,8 @@ Last Updated: 2026-02-04T10:30:00Z
 {"q4_total": 1250000, "growth": 0.15}
 ```
 
+A write changes only the `Knowledge Cache` section and the time at the top. Notes in other sections, such as `Active Tasks`, stay as they are. Do not keep notes inside `Knowledge Cache`: they are lost with the next write.
+
 ### Blackboard Operations
 
 ```bash

@@ -1630,6 +1630,7 @@ export type {
 } from './lib/agent-runtime';
 export { approvalContent, formatApprovalContent, visibleLine } from './lib/approval-content';
 export type { ApprovalContent } from './lib/approval-content';
+export type { ApprovedScript } from './lib/approved-scripts';
 export type { ExecutionReceipt } from './security';
 
 // Console UI — Interactive terminal dashboard (Phase 9b)

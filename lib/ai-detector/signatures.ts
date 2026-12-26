@@ -13,6 +13,8 @@ export interface AiToolSignature {
   name: string;
   /** Program file names. Give only names that few other programs use. */
   programs?: readonly string[];
+  /** Folders whose programs with such a name are something else. */
+  notUnder?: readonly string[];
   /** `ProductName` or `OriginalFilename` that the maker wrote into a Windows program. */
   products?: readonly string[];
   /** Package names in the command line of `node`, `python`, and similar hosts, or in a `node_modules` path. */
@@ -52,6 +54,10 @@ export const AI_TOOLS: readonly AiToolSignature[] = [
   { id: 'opencode', name: 'OpenCode', programs: ['opencode'], products: ['OpenCode'], packages: ['opencode-ai'], installed: ['OpenCode'] },
   { id: 'qwen-code', name: 'Qwen Code', programs: ['qwen'], packages: ['@qwen-code/qwen-code'] },
   { id: 'openclaw', name: 'OpenClaw', programs: ['openclaw'], packages: ['openclaw'], installed: ['OpenClaw'] },
+  { id: 'nemoclaw', name: 'NemoClaw', programs: ['nemoclaw', 'nemoclaw-acp', 'nemohermes', 'nemo-deepagents'], packages: ['nemoclaw'], installed: ['NemoClaw'] },
+  { id: 'openshell', name: 'OpenShell', programs: ['openshell', 'openshell-gateway', 'openshell-supervisor', 'openshell-sandbox'], packages: ['openshell'], installed: ['OpenShell'] },
+  // React Native has a JavaScript engine of the same name.
+  { id: 'hermes-agent', name: 'Hermes Agent', programs: ['hermes', 'hermes-agent', 'hermes-acp'], notUnder: ['hermes-engine'], products: ['Hermes'], packages: ['hermes_cli', 'hermes-agent', 'hermes-acp', 'hermes'], installed: ['Hermes'] },
   { id: 'aider', name: 'Aider', programs: ['aider'], packages: ['aider'] },
   { id: 'goose', name: 'Goose', programs: ['goose', 'goosed'], products: ['Goose'], installed: ['Goose'] },
   { id: 'open-interpreter', name: 'Open Interpreter', programs: ['open-interpreter'], packages: ['interpreter'] },

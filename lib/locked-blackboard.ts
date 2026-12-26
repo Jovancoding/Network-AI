@@ -33,6 +33,7 @@ import {
 } from 'fs';
 import { join, dirname, resolve } from 'path';
 import { randomUUID, createHash } from 'crypto';
+import { knowledgeCacheOf, renderBlackboardFile } from './blackboard-file';
 import { Logger } from './logger';
 import { LockAcquisitionError } from './errors';
 import { frozenPlainCopy, packedFields, packFrozen, packValue, unpackEntry, validTypes, type PackedValue, type ValueTypes } from './plain-data';
@@ -714,24 +715,12 @@ export class LockedBlackboard {
   }
 
   private writeInitialBlackboard(): void {
-    const content = `# Swarm Blackboard
-Last Updated: ${new Date().toISOString()}
-Content Hash: ${this.computeHash('')}
+    this.replaceBlackboardFile(renderBlackboardFile(null, '<!-- Cached results from agent operations -->', this.fileHeader('')));
+  }
 
-## Active Tasks
-| TaskID | Agent | Status | Started | Description |
-|--------|-------|--------|---------|-------------|
-
-## Knowledge Cache
-<!-- Cached results from agent operations -->
-
-## Coordination Signals
-<!-- Agent availability status -->
-
-## Execution History
-<!-- Chronological log of completed tasks -->
-`;
-    this.replaceBlackboardFile(content);
+  /** The lines below the title of the file. */
+  private fileHeader(cacheContent: string): string[] {
+    return [`Last Updated: ${new Date().toISOString()}`, `Content Hash: ${this.computeHash(cacheContent)}`];
   }
 
   /**
@@ -759,11 +748,11 @@ Content Hash: ${this.computeHash('')}
   private loadFromDisk(): void {
     try {
       const content = readFileSync(this.blackboardPath, 'utf-8').replace(/\r\n/g, '\n');
-      const cacheSection = content.match(/## Knowledge Cache\n([\s\S]*?)(?=\n## |$)/);
+      const cacheSection = knowledgeCacheOf(content);
       
-      if (cacheSection) {
+      if (cacheSection !== null) {
         // The Python scripts up to 8.1 wrote entries without the fence.
-        const entries = Array.from(cacheSection[1].matchAll(/^### (.+)\n(?:```json\n([\s\S]*?)\n```|(\{(?:(?!\n### )[\s\S])*?\n\})(?=\n|$))/gm));
+        const entries = Array.from(cacheSection.matchAll(/^### (.+)\n(?:```json\n([\s\S]*?)\n```|(\{(?:(?!\n### )[\s\S])*?\n\})(?=\n|$))/gm));
         for (const entry of entries) {
           const key = entry[1];
           try {
@@ -878,29 +867,7 @@ Content Hash: ${this.computeHash('')}
     }
 
     try {
-      const cacheContent = Array.from(this.cache.entries())
-        .filter(([, entry]) => !this.isExpired(entry))
-        .map(([key, entry]) => `### ${key}\n\`\`\`json\n${JSON.stringify(entry, null, 2)}\n\`\`\``)
-        .join('\n\n');
-
-      const content = `# Swarm Blackboard
-Last Updated: ${new Date().toISOString()}
-Content Hash: ${this.computeHash(cacheContent)}
-
-## Active Tasks
-| TaskID | Agent | Status | Started | Description |
-|--------|-------|--------|---------|-------------|
-
-## Knowledge Cache
-${cacheContent}
-
-## Coordination Signals
-<!-- Agent availability status -->
-
-## Execution History
-<!-- Chronological log of completed tasks -->
-`;
-      this.replaceBlackboardFile(content);
+      this.persistToDiskInternal();
     } finally {
       this.lock.release();
     }
@@ -1521,26 +1488,16 @@ ${cacheContent}
       .map(([key, entry]) => `### ${key}\n\`\`\`json\n${JSON.stringify(entry, null, 2)}\n\`\`\``)
       .join('\n\n');
 
-    const content = `# Swarm Blackboard
-Last Updated: ${new Date().toISOString()}
-Content Hash: ${this.computeHash(cacheContent)}
-
-## Active Tasks
-| TaskID | Agent | Status | Started | Description |
-|--------|-------|--------|---------|-------------|
-
-## Knowledge Cache
-${cacheContent}
-
-## Coordination Signals
-<!-- Agent availability status -->
-
-## Execution History
-<!-- Chronological log of completed tasks -->
-`;
+    // What people and other tools wrote into the other sections stays.
+    let previous: string | null = null;
+    try {
+      previous = readFileSync(this.blackboardPath, 'utf-8');
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
+    }
     // Atomic replace so a crash mid-write cannot leave a truncated blackboard
     // (which would lose committed data if the WAL was already compacted).
-    this.replaceBlackboardFile(content);
+    this.replaceBlackboardFile(renderBlackboardFile(previous, cacheContent, this.fileHeader(cacheContent)));
   }
 
   // ==========================================================================

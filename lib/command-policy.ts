@@ -144,6 +144,10 @@ export function isOpenEndedProgram(file: string): boolean {
 
 /** Programs whose only job is to start the program named in their arguments. */
 const LAUNCHER = /^(?:env|xargs|nohup|nice|ionice|timeout|time|sudo|doas|su|runuser|pkexec|setsid|stdbuf|chroot|unshare|nsenter|flock|taskset|chrt|watch|script|strace|ltrace|parallel|systemd-run|find|ssh|start|busybox|toybox|wsl|forfiles)$/;
+/** Whether `file` is a program that starts the one named in its arguments (`env`, `timeout`). */
+export function isLauncher(file: string): boolean {
+  return LAUNCHER.test(programName(file));
+}
 /** Interpreters and shells, where {@link EVAL_OPTION} applies. */
 const EVALUATES = /^(?:node|nodejs|deno|bun|tsx|ts-node|pythonw?|pyw?|pypy|ruby|perl|php|lua|luajit|tclsh|expect|rscript|osascript|julia|groovy|scala|(?:ba|z|da|k|mk|pdk|rba|c|tc|fi|a)?sh|cmd|powershell|pwsh)(?:-?[\d.]+)?(?:-dbg)?$/;
 /** Options that take the program text itself, so naming one in a rule is a deliberate choice. */

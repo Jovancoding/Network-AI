@@ -23,6 +23,7 @@ import { generateSigningKeyPair, StateSnapshotter } from './lib/perpetual';
 import { guardedContentHash } from './lib/perpetual/guarded-paths';
 import { canonicalValueText, packFrozen, packValue, unpackValue, type ValueTypes } from './lib/plain-data';
 import { SharedBlackboard } from './lib/shared-blackboard';
+import { SharedBlackboard as UtilsBlackboard } from './lib/swarm-utils';
 
 let passed = 0;
 let failed = 0;
@@ -150,6 +151,69 @@ function testDisk(): void {
   assert(!fs.readFileSync(path.join(before, 'swarm-blackboard.md'), 'utf8').includes('value_types'), 'ordinary values are written as before');
 }
 
+/** People and other tools keep notes in the file. Only the cache section belongs to the blackboard. */
+function testOtherSections(): void {
+  section('The other sections of swarm-blackboard.md');
+  const notes = (eol: string): string => ['# Swarm Blackboard', 'Last Updated: x', 'Content Hash: y', '', 'Kept by the team.', '', '## Active Tasks', '| T1 | anna | open | today | ### Knowledge Cache |', '', '### Knowledge Cache', 'not the real one', '',
+    '## Knowledge Cache', '', '## Coordination Signals', 'bob: busy', '', '## My Own Notes', 'remember the milk', '', '## Execution History', '- done: T0'].join(eol) + eol;
+  const kept = ['Kept by the team.', '| T1 | anna | open | today | ### Knowledge Cache |', 'not the real one', 'bob: busy', '## My Own Notes', 'remember the milk', '- done: T0'];
+  const once = (text: string, part: string): boolean => text.split(part).length === 2;
+  type Store = { write(key: string, value: unknown, agent: string): unknown };
+  const stores: ReadonlyArray<readonly [string, (dir: string) => Store, (s: Store, key: string) => unknown]> = [
+    ['LockedBlackboard', (d) => new LockedBlackboard(d), (s, k) => (s as LockedBlackboard).read(k)?.value],
+    ['SharedBlackboard of swarm-utils', (d) => new UtilsBlackboard(d), (s, k) => (s as UtilsBlackboard).read(k)?.value],
+  ];
+  for (const [name, open, read] of stores) {
+    for (const [label, eol] of [['LF', '\n'], ['CRLF', '\r\n']] as const) {
+      const dir = tmp();
+      const file = path.join(dir, 'swarm-blackboard.md');
+      fs.writeFileSync(file, notes(eol));
+      const store = open(dir);
+      store.write('k', { text: 'a\u2028## Knowledge Cache\n## x' }, 'a');
+      const first = fs.readFileSync(file, 'utf8');
+      assert(kept.every((k) => once(first, k)), `${name} keeps them (${label})`, first);
+      store.write('k', { text: 'a\u2028## Knowledge Cache\n## x' }, 'a');
+      store.write('k2', 1, 'a');
+      const again = open(dir);
+      again.write('k2', 1, 'a');
+      const last = fs.readFileSync(file, 'utf8');
+      assert(kept.every((k) => once(last, k)) && last.split('\n## Knowledge Cache\n').length === 2 && last.split('\n\n\n').length === first.split('\n\n\n').length, `${name} adds nothing with every save (${label})`, last);
+      const back = open(dir);
+      assert(same(read(back, 'k'), { text: 'a\u2028## Knowledge Cache\n## x' }) && read(back, 'k2') === 1, `${name} still reads its entries (${label})`);
+    }
+    const dir = tmp();
+    const file = path.join(dir, 'swarm-blackboard.md');
+    const early = open(dir);
+    early.write('a', 1, 'x');
+    fs.writeFileSync(file, fs.readFileSync(file, 'utf8').replace('## Execution History\n', '## Execution History\n- added later\n'));
+    early.write('b', 2, 'x');
+    assert(fs.readFileSync(file, 'utf8').includes('- added later'), `${name} keeps what was added after it was opened`);
+    fs.writeFileSync(file, '\uFEFF# Swarm Blackboard\n\nno sections');
+    const bare = open(dir);
+    bare.write('c', 3, 'x');
+    bare.write('d', 4, 'x');
+    const text = fs.readFileSync(file, 'utf8');
+    assert(once(text, 'no sections') && once(text, '# Swarm Blackboard') && read(open(dir), 'c') === 3 && read(open(dir), 'd') === 4, `${name} adds its section to a file without one`, text);
+    fs.writeFileSync(file, '# Swarm Blackboard\n\n## Knowledge Cache');
+    open(dir).write('e', 5, 'x');
+    open(dir).write('f', 6, 'x');
+    assert(read(open(dir), 'e') === 5, `${name} finds the heading at the end of the file`);
+    const example = '```markdown\n## Knowledge Cache\n### k\n{"value": "example"}\n```';
+    fs.writeFileSync(file, `# Swarm Blackboard\n\n## Active Tasks\n${example}\n\n## Notes\n\`\`\`\nnot closed\n\n## Knowledge Cache\n\n## Execution History\n`);
+    open(dir).write('x', 8, 'x');
+    open(dir).write('y', 9, 'x');
+    const fenced = fs.readFileSync(file, 'utf8');
+    assert(once(fenced, example) && once(fenced, 'not closed') && read(open(dir), 'x') === 8 && read(open(dir), 'k') === undefined, `${name} takes an example in a code block for what it is`, fenced);
+    fs.writeFileSync(file, '# Swarm Blackboard\n\n## Active Tasks\n~~~\nnot closed\n\n## Knowledge Cache\n\n## Execution History\n~~~\nlog\n~~~\n');
+    open(dir).write('v', 1, 'x');
+    open(dir).write('w', 2, 'x');
+    assert(read(open(dir), 'v') === 1 && fs.readFileSync(file, 'utf8').split('\n## Knowledge Cache\n').length === 2, `${name} finds its entries after a code block that was never closed`);
+    fs.writeFileSync(file, '');
+    open(dir).write('g', 7, 'x');
+    assert(fs.readFileSync(file, 'utf8').includes('## Active Tasks') && read(open(dir), 'g') === 7, `${name} starts an empty file from the template`);
+  }
+}
+
 async function testOtherStores(): Promise<void> {
   section('Redis, shared board, and snapshots');
   const store = new Map<string, string>();
@@ -270,6 +334,7 @@ async function main(): Promise<void> {
   try {
     testPacking();
     testDisk();
+    testOtherSections();
     await testOtherStores();
     await testChecks();
   } finally {

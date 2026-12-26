@@ -140,7 +140,9 @@ interface ToolMatch { tool: AiToolSignature; named: 'yes' | 'renamed' | 'other' 
 /** Which AI tool a program is, by the maker's name in the file, its own name, or the package it runs. */
 function matchTool(p: Pick<SnapshotProcess, 'name' | 'path' | 'commandLine' | 'product' | 'originalName' | 'aliases' | 'script'>): ToolMatch | null {
   const base = programName(p.name);
-  const own = byProgram(base);
+  const named = byProgram(base);
+  const folders = (p.path ?? '').toLowerCase().split(/[\\/]/);
+  const own = named?.notUnder?.some((f) => folders.includes(f)) ? undefined : named;
   const product = p.product?.trim().toLowerCase();
   const byProduct = product === undefined ? undefined : AI_TOOLS.find((t) => t.products?.some((x) => x.toLowerCase() === product));
   const original = p.originalName === undefined ? '' : programName(p.originalName.trim());
