@@ -179,7 +179,6 @@ function filesOf(argv: readonly string[], ctx: CommandContext, search: Search, d
   }
 
   const launcher = isLauncher(name);
-  let nested = false;
   if (!launcher) {
     // A runner uses the nearest file above the working directory.
     for (let dir = ctx.cwd; runnerFiles.length > 0; dir = dirname(dir)) {
@@ -193,7 +192,7 @@ function filesOf(argv: readonly string[], ctx: CommandContext, search: Search, d
 
   let afterOption = false;
   let mainSeen = false;
-  for (let i = 1; i < argv.length && !nested; i++) {
+  for (let i = 1; i < argv.length; i++) {
     const arg = argv[i]!;
     if (arg.startsWith('-') && arg !== '-') {
       const value = arg.startsWith('--') ? arg.slice(arg.indexOf('=') + 1 || arg.length) : arg.slice(2);
@@ -214,7 +213,6 @@ function filesOf(argv: readonly string[], ctx: CommandContext, search: Search, d
     if (WINDOWS_HOST.test(name) && /^\/{1,2}[a-z]+(?::\S*)?$/i.test(arg)) continue;
     // `npx node x.js`, `uv run python x.py`, `env CI=1 bash x.sh`
     if (isOpenEndedProgram(arg) && !(mainSeen && (NODE_LIKE.test(name) || PYTHON.test(name) || SHELL.test(name)))) {
-      nested = true;
       filesOf(argv.slice(i), ctx, search, depth + 1);
       break;
     }

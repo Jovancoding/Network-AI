@@ -332,6 +332,7 @@ async function testHookNeverSkipsThePrompt() {
   await decide(open, 'mcp__x__y', { text: '.claude '.repeat(100_000) });
   await decide(open, 'mcp__x__y', { text: '.git/x /.cursor/tmp '.repeat(50_000) });
   await decide(open, 'mcp__x__y', { text: 'git -a b cd /'.repeat(70_000) });
+  await decide(open, 'Write', { file_path: '/.git/a'.repeat(580) });
   assert(await decide(open, 'Write', { file_path: '/' + 'a/'.repeat(30_000) }) === 'ask'
     && await decide(open, 'Write', { file_path: '/a', notebook_path: '/' + 'a/'.repeat(200_000) }) === 'ask', 'a path too long to resolve asks');
   await decide(b, 'Write', { file_path: `/a/${':'.repeat(4_000)}\n` });

@@ -345,8 +345,7 @@ const PROTECTED_PATH_RES: readonly RegExp[] = [
   /(?:^|\/)\.github\/(?:copilot-instructions\.md$|instructions(?:\/|$))/,
   // Settings of other coding agents.
   /(?:^|\/)\.(?:codex|gemini|cursor|windsurf)(?:$|\/(?!(?:worktrees|tmp)(?:\/|$)))/,
-  // Programs that git starts by itself.
-  /(?:^|\/)\.git\/(?:.*\/)?(?:hooks(?:\/|$)|config(?:\.worktree)?$)/,
+  // Programs that git starts by itself. Those in .git: see isGitProgramPath().
   /(?:^|\/)\.husky(?:\/|$)/,
 ];
 
@@ -383,6 +382,16 @@ function normalizePathText(p: string): string {
   return foldCase(p.replace(/\\/g, '/')).split('/')
     .map((part, i) => (i === 0 && /^[a-z]:$/.test(part) ? part : part.split(':', 1)[0].replace(/(?<=[^. ])[. ]+$/, '')))
     .join('/');
+}
+
+/**
+ * Whether a normalized path is a hook or the configuration of git, at any
+ * depth below `.git`. Only the first `.git` counts, so a path with many of
+ * them takes no longer.
+ */
+function isGitProgramPath(p: string): boolean {
+  const git = /(?:^|\/)\.git\//.exec(p);
+  return git !== null && /(?:^|\/)(?:hooks(?:\/|$)|config(?:\.worktree)?$)/.test(p.slice(git.index + git[0].length));
 }
 
 /** Resolve symbolic links (and Windows short names) in the part of a path that exists. */
@@ -838,6 +847,7 @@ export class ClaudeHookBridge {
     const p = normalizePathText(absolute);
     return PROTECTED_FILE_NAMES.includes(p.slice(p.lastIndexOf('/') + 1))
       || matchesAny(PROTECTED_PATH_RES, [p])
+      || isGitProgramPath(p)
       || this.protectedPaths.some((own) => p === own || p.startsWith(`${own}/`));
   }
 
