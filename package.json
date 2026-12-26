@@ -64,6 +64,7 @@
     "test:phase22": "ts-node test-phase22.ts",
     "test:value-types": "ts-node test-value-types.ts",
     "test:exact-text": "ts-node test-exact-text.ts",
+    "test:task-material": "ts-node test-task-material.ts",
     "test:governance": "ts-node test-governance.ts",
     "test:influence": "ts-node test-influence.ts",
     "test:legacy-shield": "ts-node test-legacy-shield.ts",
