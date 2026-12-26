@@ -15,6 +15,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **An attack in `constraints` or `expectedOutput` is refused** (`PROMPT_INJECTION_BLOCKED`), as in the instruction. Words such as `Show the key figures` or `Never print the password` are accepted there; an event reports them.
 - **`context` that looks like it holds an attack is delivered with a warning.** Nothing is refused by default. With `ASI_STRICT_MODE=enforce` the task is refused.
 
+### Changed
+- `LineageTracker` no longer forgets old entries beyond `maxNodes`: it merges them by author, so an agent cannot lose its trail by writing a lot. The new node kind `earlier` and event `merged` show this. `forgotten` remains for very many authors. Older versions cannot read a saved state with such a node.
+- `network-ai-server` names options it does not know in a warning.
+- `blackboard_delete` with `lineage` is refused for an agent that read tainted material.
+
 ### Fixed
 - **What agents send each other arrives unchanged.** `delegate_task`, `spawn_parallel_agents`, `update_blackboard`, `SharedBlackboard.write()`, and the MCP tool `blackboard_write` changed text on the way: `a < b` became `a lt b`, `../lib` became `lib`, `;`, `&`, `|`, `$`, and backticks disappeared, the word `constructor` was deleted, and each text was cut after 10,000 characters. Tasks, results, and entries now keep their exact text and keys. The keys `__proto__`, `constructor`, and `prototype` are still dropped.
 - The injection check of `delegate_task` reads the whole instruction, both as it is and without characters that could hide a phrase. An instruction with a tag such as `<system>` or `<context>` is now refused as `PROMPT_INJECTION_BLOCKED`; until now the tag was escaped before the check.
@@ -26,6 +31,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - A result that is too large for the blackboard is returned and not cached, instead of failing the task.
 
 ### Added
+- **Influence between agents on `network-ai-server`** (opt-in). With `--influence <file>`, the server records which agent read and wrote what, across restarts. After `network-ai influence quarantine <agent>`, every tool call of that agent is refused, and agents that read what it wrote can no longer write, however many steps away, until you clear the entries or start them again. It needs `--agents-file` and your public key. See [docs/governance.md](docs/governance.md#on-network-ai-server).
+- `McpInfluence` and `startInfluenceServer` for your own server, `lineage` for `ControlMcpTools`, `storedBlackboardKey()`, `LineageTracker.taintOfEntry()`, `hasRead()`, and `knowsAgent()`, and `exportState()` / `restoreState()` on `QuarantineManager`.
 - **A check of the `context` of every task** of `delegate_task` and `spawn_parallel_agents`. The agent gets the context unchanged, with `handoff.contextWarning`; you get an `injection` event, a log line, and the metric `nai_injection_warnings_total`, with the field and the rules, never the text. Set `contextCheck` in `createSwarmOrchestrator()` to `'block'` to refuse such a task, or to `'off'`. The CrewAI adapter marks the context as reference material (for crews with `run`) and passes the warning on (as the input `contextWarning` for `kickoff`); the OpenClaw adapter passes the warning on. Your own agents should pass it on too. The check knows common wording only.
 - `InputSanitizer.dropUnsafeKeys()`, and `exactParams` beside `sanitizedParams` in the answer of `SecureSwarmGateway.handleSecureRequest()`.
 

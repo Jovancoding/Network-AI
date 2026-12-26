@@ -67,6 +67,7 @@
     "test:task-material": "ts-node test-task-material.ts",
     "test:governance": "ts-node test-governance.ts",
     "test:influence": "ts-node test-influence.ts",
+    "test:mcp-influence": "ts-node test-mcp-influence.ts",
     "test:legacy-shield": "ts-node test-legacy-shield.ts",
     "test:ai-detector": "ts-node test-ai-detector.ts",
     "test:defence": "ts-node test-defence.ts",

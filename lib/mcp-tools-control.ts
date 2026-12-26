@@ -17,7 +17,8 @@
  * @version 1.0.0
  */
 
-import type { MCPToolDefinition, BlackboardToolResult } from './mcp-blackboard-tools';
+import type { MCPToolDefinition, BlackboardToolResult, McpLineage } from './mcp-blackboard-tools';
+import type { LineageEntry, LineageTracker } from './governance/lineage';
 import type { McpToolProvider } from './mcp-transport-sse';
 import type { McpCaller } from './mcp-identity';
 import { PACKAGE_VERSION } from './package-version';
@@ -60,7 +61,20 @@ export interface ControlMcpToolsOptions {
   blackboard?: IControlBlackboard;
   /** System token for writing to the blackboard. */
   systemToken?: string;
+  /**
+   * Records which agent wrote and read the text that `agent_spawn`,
+   * `agent_stop`, `agent_list`, and `fsm_transition` pass on, and refuses a
+   * write based on tainted material. Needs connections with a fixed agent name,
+   * and a blackboard that accepts writes in the name of each of them, as the one
+   * from `createServerIdentityBlackboard` does.
+   */
+  lineage?: ControlLineage;
 }
+
+/** What the control tools need of a `LineageTracker`. */
+export type ControlLineage = McpLineage & Pick<LineageTracker, 'taintOfEntry'>;
+
+const NO_CALLER = 'Refused: tracking influence needs a connection with a fixed agent name';
 
 // ============================================================================
 // TOOL DEFINITIONS
@@ -179,12 +193,16 @@ export class ControlMcpTools implements McpToolProvider {
   private readonly _blackboard?: IControlBlackboard;
   private readonly _systemToken: string | undefined;
   private readonly _stoppedAgents: Map<string, string> = new Map(); // agentId -> reason
+  /** Agent id → the entry that holds its stop reason */
+  private readonly _stopEntries: Map<string, LineageEntry> = new Map();
+  private readonly _lineage: ControlLineage | undefined;
 
   constructor(options: ControlMcpToolsOptions) {
     this._config = options.config;
     this._agentRegistry = options.agentRegistry;
     this._blackboard = options.blackboard;
     this._systemToken = options.systemToken;
+    this._lineage = options.lineage;
   }
 
   getDefinitions(): MCPToolDefinition[] {
@@ -196,10 +214,10 @@ export class ControlMcpTools implements McpToolProvider {
       switch (toolName) {
         case 'config_get':        return this._configGet(args);
         case 'config_set':        return this._configSet(args);
-        case 'agent_list':        return this._agentList(args);
+        case 'agent_list':        return this._agentList(args, caller);
         case 'agent_spawn':       return this._agentSpawn(args, caller);
         case 'agent_stop':        return this._agentStop(args, caller);
-        case 'fsm_transition':    return this._fsmTransition(args);
+        case 'fsm_transition':    return this._fsmTransition(args, caller);
         case 'orchestrator_info': return this._orchestratorInfo();
         default:
           return { ok: false, tool: toolName, error: `Unknown control tool: "${toolName}"` };
@@ -274,7 +292,8 @@ export class ControlMcpTools implements McpToolProvider {
   // Agent tools
   // --------------------------------------------------------------------------
 
-  private _agentList(args: Record<string, unknown>): BlackboardToolResult {
+  private _agentList(args: Record<string, unknown>, caller?: McpCaller): BlackboardToolResult {
+    if (this._lineage && !caller) return { ok: false, tool: 'agent_list', error: NO_CALLER };
     const statusFilter = args['status_filter'] ? String(args['status_filter']).toLowerCase() : null;
 
     const agents: IAgentStatus[] = [];
@@ -302,6 +321,12 @@ export class ControlMcpTools implements McpToolProvider {
           agents.push(entry);
         }
       }
+    }
+
+    // The stop reasons are text from other agents.
+    for (const a of agents) {
+      const entry = this._stopEntries.get(a.agentId);
+      if (entry && a.stopReason !== undefined) this._lineage?.readEntry(caller!.identity.agentId, entry);
     }
 
     return { ok: true, tool: 'agent_list', data: { agents, count: agents.length } };
@@ -336,9 +361,9 @@ export class ControlMcpTools implements McpToolProvider {
       status: 'pending',
     };
 
-    if (this._blackboard) {
-      this._blackboard.write(taskKey, JSON.stringify(task), 'mcp-control', ttl, this._systemToken);
-    }
+    const refused = this._refusal(caller);
+    if (refused) return { ok: false, tool: 'agent_spawn', error: refused };
+    this._writeFor(caller, taskKey, JSON.stringify(task), 'mcp-control', ttl);
 
     return {
       ok: true,
@@ -361,14 +386,21 @@ export class ControlMcpTools implements McpToolProvider {
 
     if (!agentId) return { ok: false, tool: 'agent_stop', error: 'agent_id is required' };
 
-    this._stoppedAgents.set(agentId, reason);
+    const refused = this._refusal(caller);
+    if (refused) return { ok: false, tool: 'agent_stop', error: refused };
+
+    if (this._lineage && !this._blackboard) return { ok: false, tool: 'agent_stop', error: 'Refused: without a blackboard the stop cannot be traced' };
+    // With lineage, `agent_list` shows only what has an entry to trace it by.
+    if (!this._lineage) this._stoppedAgents.set(agentId, reason);
 
     const stopKey = `agent:stop:${agentId}`;
-    if (this._blackboard) {
-      this._blackboard.write(stopKey, JSON.stringify({
-        agentId, reason, stoppedAt: new Date().toISOString(),
-        ...(caller ? { requestedBy: caller.identity.agentId } : {}),
-      }), 'mcp-control', 300, this._systemToken);
+    const entry = this._writeFor(caller, stopKey, JSON.stringify({
+      agentId, reason, stoppedAt: new Date().toISOString(),
+      ...(caller ? { requestedBy: caller.identity.agentId } : {}),
+    }), 'mcp-control', 300);
+    if (entry && this._lineage) {
+      this._stoppedAgents.set(agentId, reason);
+      this._stopEntries.set(agentId, entry);
     }
 
     return {
@@ -382,7 +414,24 @@ export class ControlMcpTools implements McpToolProvider {
   // FSM tool
   // --------------------------------------------------------------------------
 
-  private _fsmTransition(args: Record<string, unknown>): BlackboardToolResult {
+  /** Why `caller` may not write, or `null`. */
+  private _refusal(caller: McpCaller | undefined): string | null {
+    if (!this._lineage) return null;
+    if (!caller) return NO_CALLER;
+    const problem = this._lineage.commitProblem(caller.identity.agentId);
+    return problem === null ? null : `Refused: ${problem}`;
+  }
+
+  /** Write an entry on behalf of `caller`. With lineage it carries the name of the caller, or nobody could tell later who wrote it. */
+  private _writeFor(caller: McpCaller | undefined, key: string, value: unknown, source: string, ttl?: number): LineageEntry | null {
+    if (!this._blackboard) return null;
+    if (caller) this._lineage?.willWrite?.(caller.identity.agentId, key);
+    const entry = this._blackboard.write(key, value, this._lineage && caller ? caller.identity.agentId : source, ttl, this._systemToken) as LineageEntry;
+    if (caller) this._lineage?.wroteEntry(caller.identity.agentId, entry);
+    return entry;
+  }
+
+  private _fsmTransition(args: Record<string, unknown>, caller?: McpCaller): BlackboardToolResult {
     const fsmId = String(args['fsm_id'] ?? '');
     const newState = String(args['new_state'] ?? '');
     const agentId = String(args['agent_id'] ?? '');
@@ -403,6 +452,17 @@ export class ControlMcpTools implements McpToolProvider {
     const stateKey = `fsm:${fsmId}:state`;
     const historyKey = `fsm:${fsmId}:history`;
 
+    if (this._lineage) {
+      if (!caller) return { ok: false, tool: 'fsm_transition', error: NO_CALLER };
+      // The answer contains the old state, and the new history the old one, so both count as read.
+      const old = [stateKey, historyKey].map((k) => this._blackboard?.read(k) as LineageEntry | null | undefined).filter((e): e is LineageEntry => !!e);
+      // Refused before the caller sees any of it, so that one bad entry does not hold back everybody who uses this FSM.
+      if (old.some((e) => this._lineage!.taintOfEntry(e) !== null)) return { ok: false, tool: 'fsm_transition', error: 'Refused: the state or history of this FSM is tainted' };
+      for (const e of old) this._lineage.readEntry(caller.identity.agentId, e);
+      const refused = this._refusal(caller);
+      if (refused) return { ok: false, tool: 'fsm_transition', error: refused };
+    }
+
     let previousState: unknown = null;
     if (this._blackboard) {
       previousState = this._blackboard.read(stateKey)?.value ?? null;
@@ -417,12 +477,12 @@ export class ControlMcpTools implements McpToolProvider {
     };
 
     if (this._blackboard) {
-      this._blackboard.write(stateKey, newState, agentId, undefined, this._systemToken);
+      this._writeFor(caller, stateKey, newState, agentId);
       // Append to history (read existing, push new entry)
       const existing = this._blackboard.read(historyKey);
       const history: unknown[] = existing ? (JSON.parse(String(existing.value)) as unknown[]) : [];
       history.push(transition);
-      this._blackboard.write(historyKey, JSON.stringify(history), agentId, undefined, this._systemToken);
+      this._writeFor(caller, historyKey, JSON.stringify(history), agentId);
     }
 
     return {

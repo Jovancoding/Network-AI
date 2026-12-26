@@ -238,7 +238,9 @@ export class ContextMcpTools {
           score: Number(i.score.toFixed(3)),
           tokens: i.tokens,
         })),
-        excluded: pack.excluded.map((e) => ({
+        // Keys are text of other agents. With lineage, only what counts as read is named.
+        ...(this.lineage ? { excluded_count: pack.excluded.length } : {}),
+        excluded: (this.lineage ? [] : pack.excluded).map((e) => ({
           key: e.key,
           reason: e.reason,
           ...(e.score !== undefined ? { score: Number(e.score.toFixed(3)) } : {}),

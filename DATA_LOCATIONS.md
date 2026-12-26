@@ -16,6 +16,7 @@ All paths are relative to the **data directory** (default: `./data/`, override w
 | `blackboard.json` | `LockedBlackboard` | Primary key-value store; all agent coordination state | Sensitive | Operator-dependent |
 | `pending_changes/` | `LockedBlackboard` | WAL entries for in-flight `propose → commit` transactions | Sensitive | Mirrors blackboard |
 | Escalation ledger (`--file`, outside `data/`) | `network-ai escalations serve` | Hash-chained reports of monitors, with evidence and signed mutes | Sensitive | No (reports can quote agent data) |
+| Influence record (`--influence`) | `network-ai-server` | Which agent read and wrote which entry (names, keys, times), quarantines with their reasons | Sensitive | No (needed to keep quarantines) |
 | Escalation spool (`spoolFile`), `<spool>.refused` | `EscalationClient` | Reports the ledger has not recorded yet, or refused | Sensitive | No |
 | `trust_levels.json` | `AuthGuardian` | Per-agent trust level registry | Sensitive | No |
 | `.signing_key` | `check_permission.py` | HMAC-SHA256 key for signing grant tokens | **Critical** | **Yes** |

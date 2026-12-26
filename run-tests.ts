@@ -57,6 +57,7 @@ const SUITES = [
   'test-task-material.ts',
   'test-governance.ts',
   'test-influence.ts',
+  'test-mcp-influence.ts',
   'test-asi.ts',
   'test-perpetual.ts',
   'test-perpetual-safety.ts',

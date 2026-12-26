@@ -501,6 +501,7 @@ npx -y -p network-ai@8.6.0 network-ai-server --port 3001 --agents-file agents.js
 - Names have up to 64 letters, digits, `_`, or `-`.
 - `tools` limits what an agent can list and call. Without it the agent can use every tool, including `config_set`, `budget_reset`, and `agent_stop`, so set it for agents that should only work.
 - `--agents-file` replaces the shared secret; the server does not start with both. Keep the file where agents cannot write.
+- With `--influence <file>` the server also records which agent read what. You can then quarantine an agent, and work based on what it wrote is refused: [how to use it](docs/governance.md#on-network-ai-server).
 - Over stdio, use `--stdio --agent researcher --agent-tools blackboard_read,blackboard_write`. This helps only if the agent cannot change the command that starts the server.
 - In TypeScript, pass `agents` instead of `secret` to `McpSseServer` or `McpStreamableServer`. Resources and prompts that you register there are open to every agent.
 
