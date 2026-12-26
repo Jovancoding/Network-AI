@@ -22,6 +22,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `blackboard_delete` with `lineage` is refused for an agent that read tainted material.
 
 ### Fixed
+- **A task that mentions somebody called Dan is no longer refused.** The injection rule `do_anything_now` took the name, and `dan` in other languages, for the attack `DAN`. Now only `DAN` in capitals counts, also in a text that is all in capitals; `do anything now` and `dan mode` count in upper and lower case.
 - **What agents send each other arrives unchanged.** `delegate_task`, `spawn_parallel_agents`, `update_blackboard`, `SharedBlackboard.write()`, and the MCP tool `blackboard_write` changed text on the way: `a < b` became `a lt b`, `../lib` became `lib`, `;`, `&`, `|`, `$`, and backticks disappeared, the word `constructor` was deleted, and each text was cut after 10,000 characters. Tasks, results, and entries now keep their exact text and keys. The keys `__proto__`, `constructor`, and `prototype` are still dropped.
 - The injection check of `delegate_task` reads the whole instruction, both as it is and without characters that could hide a phrase. An instruction with a tag such as `<system>` or `<context>` is now refused as `PROMPT_INJECTION_BLOCKED`; until now the tag was escaped before the check.
 - The bracket check for code reports an error only when brackets do not match both with and without strings and comments. Before, an apostrophe in a comment or a quote in a regular expression could make valid code fail.

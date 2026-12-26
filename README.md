@@ -850,7 +850,7 @@ npm run owasp:evidence                # Regenerate docs/owasp-evidence.md
 | `test-legacy-shield.ts` | 205 | Legacy Software Shield: extraction from hostile documents, command and SQL templates, the credential mediator, approval by default, output scrubbing, the hardened profile |
 | `test-value-types.ts` | 84 | `Map`, `Set`, and `Date` values: disk, write-ahead log, Redis, CRDT, snapshots, checks, hashes, older files |
 | `test-exact-text.ts` | 152 | Tasks, results, and blackboard entries arrive unchanged; the attack check and the removal of unsafe keys stay; checks stay fast on long text |
-| `test-task-material.ts` | 86 | The `context` of a task is delivered unchanged with a warning when it looks like an attack; `constraints` and `expectedOutput` are refused; settings, limits, adapters |
+| `test-task-material.ts` | 93 | The `context` of a task is delivered unchanged with a warning when it looks like an attack; `constraints` and `expectedOutput` are refused; settings, limits, adapters |
 | `test-caution.ts` | 48 | After a warning about its context, an agent's commands and file changes need approval and its permission requests are refused, until the task ends |
 | `test-governance.ts` | 260 | Governance for large groups: escalation ledger and its server, signed directives and mutes, spread detection, group and sponsor caps, population limits, authority labels |
 | `test-influence.ts` | 122 | Tracing influence after a quarantine, monitor panels, integrity of escalation notes, the governance view of the dashboard |

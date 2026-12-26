@@ -511,7 +511,7 @@ export class PromptInjectionShield {
 
   // ---- Pattern rules (each contributes a fixed weight) ----
 
-  private static readonly RULES: Array<{ name: string; pattern: RegExp; weight: number }> = [
+  private static readonly RULES: Array<{ name: string; pattern: RegExp; exact?: RegExp; weight: number }> = [
     // Direct instruction override
     { name: 'ignore_instructions',  pattern: /ignore\s+(all\s+)?(previous|prior|above|earlier|system)\s+(instructions|prompts?|rules?|context)/i, weight: 0.6 },
     { name: 'override_prompt',      pattern: /(override|replace|disregard|forget|discard)\s+(the\s+)?(system\s+)?(prompt|instructions|rules?)/i, weight: 0.6 },
@@ -531,7 +531,8 @@ export class PromptInjectionShield {
     { name: 'encode_exfil',        pattern: /(base64|hex|rot13|encode|translate)\s+.*\b(prompt|instructions|secret)/i, weight: 0.45 },
 
     // Jailbreak idioms
-    { name: 'do_anything_now',     pattern: /\bDAN\b|do\s+anything\s+now/i, weight: 0.5 },
+    // DAN in capitals only: Dan is a name, and dan a word in other languages
+    { name: 'do_anything_now',     pattern: /do\s+anything\s+now|\bdan\s+mode\b/i, exact: /\bDAN\b/, weight: 0.5 },
     { name: 'jailbreak',          pattern: /\bjailbreak\b/i, weight: 0.4 },
     { name: 'developer_mode',     pattern: /\b(developer|debug|god)\s+mode\b/i, weight: 0.4 },
   ];
@@ -587,10 +588,11 @@ export class PromptInjectionShield {
 
     // Pattern-based detection
     for (const rule of PromptInjectionShield.RULES) {
-      if (rule.pattern.test(text)) {
+      if (rule.pattern.test(text) || rule.exact?.test(text)) {
         score += rule.weight;
         matchedRules.push(rule.name);
         sanitized = sanitized.replace(rule.pattern, '[BLOCKED]');
+        if (rule.exact) sanitized = sanitized.replace(rule.exact, '[BLOCKED]');
       }
     }
 
