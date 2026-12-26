@@ -404,6 +404,74 @@ def _check_storable(key: str, value: Any) -> None:
     json.dumps(value, allow_nan=False)
 
 
+_ACTIVE_TASKS = """## Active Tasks
+| TaskID | Agent | Status | Started | Description |
+|--------|-------|--------|---------|-------------|
+
+"""
+_AFTER_CACHE = """## Coordination Signals
+<!-- Agent availability status -->
+
+## Execution History
+<!-- Chronological log of completed tasks -->
+"""
+
+def _split_sections(text: str) -> "list[str]":
+    """What stands before the first `## ` line, and then every section with its heading.
+
+    Lines inside a closed code fence are examples, not headings.
+    """
+    text = text.lstrip("\ufeff").replace("\r\n", "\n")
+    found: "list[int]" = []
+    fence, before, start = "", 0, 0
+    for line in text.split("\n"):
+        if line.startswith("## "):
+            found.append(start)
+        m = re.match(r" {0,3}(`{3,}|~{3,})(.*)", line)
+        if m and m.group(1).startswith(fence):
+            if fence and not m.group(2).strip():
+                del found[before:]
+                fence = ""
+            else:
+                # Also when somebody forgot to close the one before: it must not swallow the cache section.
+                fence, before = m.group(1), len(found)
+        start += len(line) + 1
+    heading = re.compile(r"## Knowledge Cache(?:\n|\Z)")
+    if not any(heading.match(text, at) for at in found):
+        # The real section can only seem to be in a fence, when somebody forgot to close one.
+        # Its entries matter more than an example.
+        every = [m.start() for m in re.finditer(r"(?m)^## ", text)]
+        if any(heading.match(text, at) for at in every):
+            found = every
+    ends = [*found, len(text)]
+    return [text[:ends[0]], *(text[a:b] for a, b in zip(found, ends[1:]))]
+
+def _is_cache_section(section: str) -> bool:
+    return section.split("\n", 1)[0] == "## Knowledge Cache"
+
+def _other_sections(previous: str) -> "tuple[str, str]":
+    """The text before and after the `Knowledge Cache` section.
+
+    People and other tools keep tasks, signals, and history in the other
+    sections, so a save must leave them as they are. The same rules are in
+    `lib/blackboard-file.ts`.
+    """
+    if not previous.strip():
+        return _ACTIVE_TASKS, _AFTER_CACHE
+    preamble, *sections = _split_sections(previous)
+    kept = "\n".join(
+        line for line in preamble.split("\n")
+        if not re.fullmatch(r"# Swarm Blackboard|Last Updated: .*|Content Hash: .*", line)
+    ).strip()
+    is_cache = [_is_cache_section(s) for s in sections]
+    at = is_cache.index(True) if True in is_cache else len(sections)
+    # Only the first cache section is ever read. Another one could bring deleted entries back.
+    before = "".join(s for s, cache in zip(sections[:at], is_cache[:at]) if not cache)
+    after = "".join(s for s, cache in zip(sections[at:], is_cache[at:]) if not cache)
+    if before and not before.endswith("\n"):
+        before += "\n"
+    return (kept + "\n\n" if kept else "") + before, after
+
 class SharedBlackboard:
     """Markdown-based shared state for agent coordination with atomic commits."""
     
@@ -425,22 +493,10 @@ class SharedBlackboard:
         """Create blackboard file if it doesn't exist."""
         if not self.path.exists():
             _mkdir_confined(self.path.parent, _PROJECT_ROOT)
-            initial_content = f"""# Swarm Blackboard
-Last Updated: {datetime.now(timezone.utc).isoformat()}
-
-## Active Tasks
-| TaskID | Agent | Status | Started | Description |
-|--------|-------|--------|---------|-------------|
-
-## Knowledge Cache
-<!-- Cached results from agent operations -->
-
-## Coordination Signals
-<!-- Agent availability status -->
-
-## Execution History
-<!-- Chronological log of completed tasks -->
-"""
+            initial_content = (
+                f"# Swarm Blackboard\nLast Updated: {datetime.now(timezone.utc).isoformat()}\n\n{_ACTIVE_TASKS}"
+                f"## Knowledge Cache\n<!-- Cached results from agent operations -->\n\n{_AFTER_CACHE}"
+            )
             try:
                 _write_confined(self.path, initial_content, _PROJECT_ROOT, exclusive=True)
             except FileExistsError:
@@ -457,13 +513,9 @@ Last Updated: {datetime.now(timezone.utc).isoformat()}
             fresh: dict[str, dict[str, Any]] = {}
             
             # Parse Knowledge Cache section
-            cache_match = re.search(
-                r'## Knowledge Cache\n([\s\S]*?)(?=\n## |$)', 
-                content
-            )
+            cache_section = next((s for s in _split_sections(content) if _is_cache_section(s)), None)
             
-            if cache_match:
-                cache_section = cache_match.group(1)
+            if cache_section is not None:
                 # Find all entries: ### key\n{json}
                 entries = re.findall(
                     r'(?m:^)### ([^\r\n]+)\n([\s\S]*?)(?=\n### |\Z)',
@@ -488,16 +540,17 @@ Last Updated: {datetime.now(timezone.utc).isoformat()}
             print(f"Warning: Failed to load blackboard: {e}", file=sys.stderr)
     
     def _persist_to_disk(self):
-        """Save entries to the markdown blackboard."""
+        """Save entries to the markdown blackboard, and leave its other sections as they are."""
+        try:
+            previous = _read_confined(self.path, _PROJECT_ROOT)
+        except FileNotFoundError:
+            previous = ""
+        before, after = _other_sections(previous)
         sections = [
             "# Swarm Blackboard",
             f"Last Updated: {datetime.now(timezone.utc).isoformat()}",
             "",
-            "## Active Tasks",
-            "| TaskID | Agent | Status | Started | Description |",
-            "|--------|-------|--------|---------|-------------|",
-            "",
-            "## Knowledge Cache",
+            before + "## Knowledge Cache",
         ]
         
         # Clean expired entries and write valid ones
@@ -512,11 +565,7 @@ Last Updated: {datetime.now(timezone.utc).isoformat()}
             sections.append("```")
             sections.append("")
         
-        sections.extend([
-            "## Coordination Signals",
-            "",
-            "## Execution History",
-        ])
+        sections.append(after)
         
         # Readers never see a half-written file: write a temp file, then rename over.
         tmp = self.path.with_name(f"{self.path.name}.{os.getpid()}.tmp")

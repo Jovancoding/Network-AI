@@ -109,6 +109,44 @@ function testSharedFile(python: string): void {
   }
 }
 
+/** The other sections of the shared file belong to people and other tools. */
+function testOtherSections(python: string): void {
+  section('swarm-blackboard.md — the other sections stay');
+  const p = makeProject();
+  try {
+    const file = path.join(p.data, 'swarm-blackboard.md');
+    const node = new LockedBlackboard(p.data);
+    node.write('n', 1, 'node');
+    fs.writeFileSync(file, `\uFEFF${fs.readFileSync(file, 'utf8')
+      .replace('\n\n## Active Tasks\n', '\n\nKept by the team.\n\n## Active Tasks\n### Knowledge Cache\nnot the real one\n')
+      .replace('## Execution History\n', '## My Own Notes\nžućko\n\n## Execution History\n- done: T0\n')}`);
+    const kept = ['Kept by the team.', 'not the real one', '## My Own Notes', 'žućko', '- done: T0', '# Swarm Blackboard'];
+    const once = (text: string): boolean => kept.every((k) => text.split(k).length === 2);
+    const r = runPy(python, p.root, "bb.write('a', 1, 'py')\nbb.write('b', 2, 'py')\nbb.delete('a')\nres['n'] = bb.read('n')");
+    const text = fs.readFileSync(file, 'utf8');
+    assert(r.ok && once(text), 'blackboard.py keeps them', r.raw + text);
+    assert(typeof r.out['n'] === 'object' && r.out['n'] !== null, 'and finds the real cache section');
+    new LockedBlackboard(p.data).write('c', 3, 'node');
+    runPy(python, p.root, "bb.write('d', 4, 'py')");
+    const last = fs.readFileSync(file, 'utf8');
+    assert(once(last) && last.split('\n## Knowledge Cache\n').length === 2 && ['### n', '### b', '### c', '### d'].every((k) => last.includes(k)), 'also when Python and Node.js write in turn', last);
+    fs.writeFileSync(file, 'only a note');
+    runPy(python, p.root, "bb.write('e', 5, 'py')\nbb.write('f', 6, 'py')");
+    const bare = fs.readFileSync(file, 'utf8');
+    assert(bare.split('only a note').length === 2 && new LockedBlackboard(p.data).read('e')?.value === 5, 'a file without the cache section gets one', bare);
+    const example = '```markdown\n## Knowledge Cache\n### k\n{"value": "example"}\n```';
+    fs.writeFileSync(file, `\uFEFF## Knowledge Cache\n## Coordination Signals\n### agent-1\n{"value": "a note"}\n\n## Notes\n${example}\n`);
+    const notes = runPy(python, p.root, "res['agent'] = bb.read('agent-1')\nbb.write('g', 7, 'py')\nbb.write('h', 8, 'py')\nres['g'] = bb.read('g')\nres['k'] = bb.read('k')");
+    const kept2 = fs.readFileSync(file, 'utf8');
+    fs.writeFileSync(file, '## Active Tasks\n~~~\nnot closed\n\n## Knowledge Cache\n\n## Execution History\n  ~~~\nlog\n  ~~~\n');
+    const open = runPy(python, p.root, "bb.write('v', 1, 'py')\nbb.write('w', 2, 'py')\nres['v'] = m.SharedBlackboard().read('v')");
+    assert(typeof open.out['v'] === 'object' && open.out['v'] !== null, 'a code block that was never closed does not hide the entries', open.raw);
+    assert(notes.out['agent'] === null && notes.out['k'] === null && notes.out['g'] !== null && kept2.split('### agent-1').length === 2 && kept2.split(example).length === 2, 'notes that look like entries do not become entries', notes.raw + kept2);
+  } finally {
+    fs.rmSync(p.root, { recursive: true, force: true });
+  }
+}
+
 function testPendingPaths(python: string): void {
   section('blackboard.py: normal propose → validate → commit still works');
   {
@@ -407,6 +445,7 @@ function main(): void {
     pass('skipped: no Python 3 interpreter found');
   } else {
     testSharedFile(python);
+    testOtherSections(python);
     testPendingPaths(python);
     testRedirectedDataDirectory(python);
     testJustificationMode(python);

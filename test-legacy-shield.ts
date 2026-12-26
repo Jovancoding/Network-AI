@@ -236,6 +236,13 @@ async function testApproval(): Promise<void> {
   assert(reasonOf(await mediator({ approve: async () => ({ approved: false }) }).m.handle(lease, request)) === 'not approved', 'a refusal stops it');
   assert(reasonOf(await mediator({ approve: async () => { throw new Error('x'); } }).m.handle(lease, request)) === 'approval failed', 'so does a failing approval');
   assert(reasonOf(await mediator({ approve: (async () => ({ approved: 'yes' })) as never }).m.handle(lease, request)) === 'not approved', 'only an explicit true counts');
+  const original = fs.readFileSync(SCRIPT, 'utf8');
+  try {
+    const swapped = mediator({ approve: async () => { fs.writeFileSync(SCRIPT, `${original}\n// changed`); return { approved: true }; } });
+    assert(reasonOf(await swapped.m.handle(lease, request)).includes('changed after') && !swapped.events.some((e) => e.outcome === 'started'), 'a script that changed while the question was open does not run');
+  } finally {
+    fs.writeFileSync(SCRIPT, original);
+  }
 
   let decide: ((v: { approved: boolean }) => void) | undefined;
   let active = true;

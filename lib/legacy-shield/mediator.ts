@@ -23,6 +23,7 @@ import { OUTPUT_TRUNCATED, SandboxPolicy, ShellExecutor } from '../agent-runtime
 import { createAsiConfig } from '../asi/config';
 import { canonicalHash } from '../asi/canonical';
 import type { PlanRegistry } from '../assurance/plan';
+import { changedScript, recordScripts } from '../approved-scripts';
 import { governorVerdict, type ActionGovernor } from '../defence/blast-radius';
 import { isLoopbackHost } from '../http-guards';
 import { decodeLeaseHeader, LEASE_HEADER_MAX_BYTES } from '../perpetual/egress-proxy';
@@ -319,6 +320,10 @@ export class LegacyMediator {
   private async decide(template: Readonly<LegacyTemplate>, command: string[] | BoundSql, values: Readonly<Record<string, string | number | boolean>>, ctx: Context, ticket: Ticket): Promise<LegacyOutcome> {
     const runId = ctx.runId!;
     const tool = `${LEGACY_TOOL_PREFIX}${template.name}`;
+    // Whoever approves a command approves what its program and scripts hold now.
+    const argv = template.kind === 'command' ? command as string[] : null;
+    const where = this.shell.commandContext({ env: template.kind === 'command' ? template.env : undefined });
+    const scripts = argv ? recordScripts(argv, where) : null;
     let decision: { approved: boolean; reason?: string } | undefined;
     try {
       decision = await this.options.approve!(Object.freeze({
@@ -349,6 +354,7 @@ export class LegacyMediator {
       const outside = this.options.plans.check(runId, 'tool', tool);
       if (outside) return this.refuse(`not in the approved plan: ${outside}`, ctx);
       if (!this.hasSlot(runId)) continue;
+      if (scripts && changedScript(scripts, argv!, where) !== null) return this.refuse('a program or script changed after the approval was requested', ctx);
       ticket.running = true;
       return this.run(template, command, { ...ctx, leaseId: grant.leaseId });
     }

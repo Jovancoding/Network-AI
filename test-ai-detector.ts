@@ -48,7 +48,16 @@ function testTools(): void {
   assert(tool(proc({ path: '/usr/bin/python3', commandLine: '/usr/bin/python3 /home/a/.local/bin/aider' })) === 'Aider', 'by the script that python runs');
   assert(tool(proc({ path: '/opt/x/node_modules/@google/gemini-cli/vendor/run' })) === 'Gemini CLI', 'by the package folder that the program is in');
   assert(tool(proc({ path: 'C:\\Apps\\ChatGPT.exe', product: 'Codex' })) === 'Codex', 'the maker\'s name wins over the file name');
+  for (const [name, p] of [
+    ['Hermes Agent', proc({ path: '/usr/bin/python3', commandLine: '/home/a/.hermes/venv/bin/python3 /home/a/.local/bin/hermes gateway' })],
+    ['Hermes Agent', proc({ path: '/usr/bin/python3', commandLine: 'python3 -m hermes_cli.main' })],
+    ['Hermes Agent', proc({ path: 'C:\\Users\\a\\AppData\\Local\\Programs\\hermes\\Hermes.exe', product: 'Hermes' })],
+    ['NemoClaw', proc({ path: '/usr/bin/node', commandLine: 'node /usr/lib/node_modules/nemoclaw/bin/nemoclaw.js onboard' })],
+    ['OpenShell', proc({ path: '/home/a/.local/bin/openshell' })],
+    ['OpenShell', proc({ path: '/usr/bin/openshell-gateway' })],
+  ] as const) assert(tool(p) === name, `${name}: ${p.commandLine ?? p.path}`);
   for (const [label, p] of [
+    ['the JavaScript engine of React Native', proc({ path: '/x/node_modules/hermes-engine/linux64-bin/hermes' })],
     ['a text file named after a tool', proc({ path: 'C:\\Windows\\notepad.exe', commandLine: 'notepad.exe C:\\node_modules\\@openai\\codex\\README.md' })],
     ['a script whose name only starts like a tool', proc({ path: '/usr/bin/python3', commandLine: 'python3 /home/a/bin/aiderman' })],
     ['a package whose name only starts like a tool', proc({ path: '/usr/bin/node', commandLine: 'node /x/node_modules/openclaw-theme/a.js' })],

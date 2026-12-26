@@ -16,6 +16,7 @@
  */
 
 import { spawn } from 'child_process';
+import { approvedScripts, changedScript, recordScripts, type ApprovedScript, type CommandContext, type ScriptRecord } from './approved-scripts';
 import { approvalContent, SECRET_ENV, withoutPreview, type ApprovalContent } from './approval-content';
 import { cautionFor } from './caution';
 import { killTree } from './process-tree';
@@ -182,6 +183,13 @@ export interface ApprovalRequest {
   caution?: string;
   /** What a `file_write` would write: size, hash, and for the approval callback a preview */
   content?: ApprovalContent;
+  /**
+   * The files a `shell` command runs, with the SHA-256 of their content: the
+   * program when it lies in the base directory, scripts named in the command,
+   * and `package.json` or a `Makefile` for the runner that reads it. If one of
+   * them changes before the command starts, the command is refused.
+   */
+  scripts?: ApprovedScript[];
   /** Risk assessment */
   risk: 'low' | 'medium' | 'high';
   /** Timestamp of request */
@@ -714,6 +722,18 @@ export class ShellExecutor {
     }
   }
 
+  /** Where a command with these options would run, for the check of its scripts (`lib/approved-scripts.ts`). */
+  commandContext(opts: Pick<ShellOptions, 'cwd' | 'env'> = {}): CommandContext {
+    const cwd = opts.cwd ? (this.policy.resolvePath(opts.cwd) ?? this.policy.basePath) : this.policy.basePath;
+    return { cwd, basePath: this.policy.basePath, env: this.childEnv(opts.env) };
+  }
+
+  private childEnv(env: Record<string, string> | undefined): NodeJS.ProcessEnv {
+    const inherited = this.baseEnv ?? process.env;
+    const base = this.scrubEnv ? scrubSecretEnv(inherited) : inherited;
+    return env ? { ...base, ...env } : base;
+  }
+
   /** Get the number of currently running processes */
   get running(): number { return this.activeProcesses; }
 
@@ -731,9 +751,7 @@ export class ShellExecutor {
       const file = argv[0]!;
       const args = argv.slice(1);
 
-      const inherited = this.baseEnv ?? process.env;
-      const baseEnv = this.scrubEnv ? scrubSecretEnv(inherited) : inherited;
-      const childEnv = env ? { ...baseEnv, ...env } : baseEnv;
+      const childEnv = this.childEnv(env);
       // Never from the working directory, where agents may write.
       const program = resolveProgram(file, { env: childEnv });
       if (program === null) return reject(new RuntimeExecutionError(`Failed to spawn: spawn ${file} ENOENT`));
@@ -1248,13 +1266,29 @@ export class AgentRuntime extends EventEmitter {
     // Approval check
     const caution = cautionAtCall ?? cautionFor(agentId);
     const needsApproval = caution !== null || (opts.requiresApproval ?? this.policy.requiresApproval(command));
+    let changed: (() => string | null) | null = null;
     if (needsApproval) {
+      // The caller must not change what runs while the question is open.
+      opts = { ...opts, ...(opts.env ? { env: { ...opts.env } } : {}) };
+      const argv = this.policy.tokenizeCommand(command) ?? [];
+      const where = this.commandContext(opts);
+      let record: ScriptRecord;
+      try {
+        record = recordScripts(argv, where);
+      } catch (err) {
+        const reason = err instanceof Error ? err.message : 'its scripts cannot be checked';
+        this.audit({ action: 'shell_execute', agentId, target: command, result: 'blocked', details: { reason } });
+        throw new RuntimeApprovalError(`Command refused: ${reason}`);
+      }
+      const scripts = approvedScripts(record);
+      changed = () => changedScript(record, argv, where);
       const decision = await this.gate.request({
         type: 'shell',
         target: command,
         agentId,
         risk: this.policy.assessRisk(command),
         timestamp: Date.now(),
+        ...(scripts.length === 0 ? {} : { scripts }),
         ...(caution === null ? {} : { caution }),
       }, action.controller.signal);
       if (!decision.approved) {
@@ -1269,6 +1303,12 @@ export class AgentRuntime extends EventEmitter {
     if (stopped !== null) {
       this.audit({ action: 'shell_execute', agentId, target: command, result: 'blocked', details: { stopped } });
       throw new ActionRefusedError({ agentId, kind: 'shell' }, stopped);
+    }
+    // Last, so that as little time as possible passes before the start.
+    const swapped = changed?.() ?? null;
+    if (swapped !== null) {
+      this.audit({ action: 'shell_execute', agentId, target: command, result: 'blocked', details: { changedAfterApproval: swapped } });
+      throw new RuntimeApprovalError(`Command refused: ${swapped} changed after the approval was requested. Run the command again to ask for a new approval.`);
     }
 
     // Execute
@@ -1291,6 +1331,13 @@ export class AgentRuntime extends EventEmitter {
       details: { exitCode: result.exitCode, timedOut: result.timedOut, ...(action.stopped === null ? {} : { stopped: action.stopped }) },
     });
     return result;
+  }
+
+  /** Where a command would run, for the check of its scripts. */
+  private commandContext(opts: ShellOptions): CommandContext {
+    if (!this.sandbox) return this.shell.commandContext(opts);
+    const workspace = (opts.cwd ? this.policy.resolveWorkingDirectory(opts.cwd) : null) ?? this.policy.basePath;
+    return { cwd: workspace, basePath: this.policy.basePath, env: { ...process.env, ...opts.env }, mountedAs: '/workspace' };
   }
 
   /** Read a file with policy + optional approval */

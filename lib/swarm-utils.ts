@@ -15,6 +15,7 @@
 import { readFileSync, writeFileSync, existsSync, mkdirSync, appendFileSync } from 'fs';
 import { join, dirname } from 'path';
 import { randomUUID, createHmac, createCipheriv, createDecipheriv, randomBytes, CipherGCM, DecipherGCM } from 'crypto';
+import { knowledgeCacheOf, renderBlackboardFile } from './blackboard-file';
 import { Logger } from './logger';
 import { combinePermissionScore, resolveJustificationMode, JUSTIFICATION_WARNING } from './auth-guardian';
 import { packedFields, packValue, unpackEntry, type ValueTypes } from './plain-data';
@@ -141,22 +142,7 @@ export class SharedBlackboard {
   private initialize(): void {
     ensureDir(this.path);
     // Use 'wx' flag: creates exclusively — atomic, no TOCTOU
-    const initialContent = `# Swarm Blackboard
-Last Updated: ${new Date().toISOString()}
-
-## Active Tasks
-| TaskID | Agent | Status | Started | Description |
-|--------|-------|--------|---------|-------------|
-
-## Knowledge Cache
-<!-- Cached results from agent operations -->
-
-## Coordination Signals
-<!-- Agent availability status -->
-
-## Execution History
-<!-- Chronological log of completed tasks -->
-`;
+    const initialContent = renderBlackboardFile(null, '<!-- Cached results from agent operations -->', [`Last Updated: ${new Date().toISOString()}`]);
     try { writeFileSync(this.path, initialContent, { flag: 'wx', encoding: 'utf-8' }); } catch { /* already exists */ }
     this.loadFromDisk();
   }
@@ -164,9 +150,9 @@ Last Updated: ${new Date().toISOString()}
   private loadFromDisk(): void {
     try {
       const content = readFileSync(this.path, 'utf-8');
-      const cacheSection = content.match(/## Knowledge Cache\n([\s\S]*?)(?=\n## |$)/);
-      if (cacheSection) {
-        const entries = cacheSection[1].matchAll(/### (\S+)\n([\s\S]*?)(?=\n### |$)/g);
+      const cacheSection = knowledgeCacheOf(content);
+      if (cacheSection !== null) {
+        const entries = cacheSection.matchAll(/### (\S+)\n([\s\S]*?)(?=\n### |$)/g);
         for (const entry of entries) {
           const key = entry[1];
           try {
@@ -184,17 +170,7 @@ Last Updated: ${new Date().toISOString()}
   }
 
   private persistToDisk(): void {
-    const sections = [
-      `# Swarm Blackboard`,
-      `Last Updated: ${new Date().toISOString()}`,
-      ``,
-      `## Active Tasks`,
-      `| TaskID | Agent | Status | Started | Description |`,
-      `|--------|-------|--------|---------|-------------|`,
-      ``,
-      `## Knowledge Cache`,
-    ];
-
+    const sections: string[] = [];
     for (const [key, entry] of this.cache.entries()) {
       if (this.isExpired(entry)) {
         this.cache.delete(key);
@@ -205,10 +181,14 @@ Last Updated: ${new Date().toISOString()}
       sections.push('');
     }
 
-    sections.push(`## Coordination Signals`);
-    sections.push(`## Execution History`);
-
-    writeFileSync(this.path, sections.join('\n'), 'utf-8');
+    // What people and other tools wrote into the other sections stays.
+    let previous: string | null = null;
+    try {
+      previous = readFileSync(this.path, 'utf-8');
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
+    }
+    writeFileSync(this.path, renderBlackboardFile(previous, sections.join('\n').trimEnd(), [`Last Updated: ${new Date().toISOString()}`]), 'utf-8');
   }
 
   private isExpired(entry: BlackboardEntry): boolean {
