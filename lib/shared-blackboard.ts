@@ -2,7 +2,7 @@
  * Namespace-scoped, identity-verified shared state for multi-agent coordination.
  *
  * Every write is identity-verified (agent token), namespace-checked,
- * size-validated, input-sanitized, and atomically persisted through
+ * size-validated, cleaned of unsafe keys, and atomically persisted through
  * the pluggable {@link BlackboardBackend}.
  *
  * @module SharedBlackboard
@@ -18,14 +18,17 @@ import {
 } from './errors';
 import { CONFIG } from './orchestrator-types';
 import { matchesSecret, secretDigest } from './server-guards';
-import { membersMerge, packValue, unpackValue, type PackedValue, type ValueTypes } from './plain-data';
+import { membersMerge, packValue, unpackValue, type PackedValue } from './plain-data';
 import type { BlackboardEntry } from './orchestrator-types';
+
+/** Deepest nesting of a value. */
+const MAX_NESTING = 500;
 
 /**
  * Namespace-scoped, identity-verified shared state for multi-agent coordination.
  *
  * Every write is identity-verified (agent token), namespace-checked,
- * size-validated, input-sanitized, and atomically persisted through
+ * size-validated, cleaned of unsafe keys, and atomically persisted through
  * {@link LockedBlackboard}.
  *
  * @example
@@ -122,6 +125,21 @@ export class SharedBlackboard {
   }
 
   /**
+   * Refuse a value that is too large to be written, before anything reads all of it.
+   * @throws {@link ValidationError} when it is
+   */
+  assertFits(value: unknown): void {
+    let packed: PackedValue;
+    try {
+      packed = packValue(value);
+    } catch {
+      throw new ValidationError('Value cannot be serialized (circular reference or invalid structure)');
+    }
+    const { valid, reason } = this.validateValue(packed.types ? [packed.value, packed.types] : packed.value);
+    if (!valid) throw new ValidationError(reason!);
+  }
+
+  /**
    * Sanitize a key to prevent markdown injection.
    */
   private sanitizeKey(key: string): string {
@@ -154,11 +172,12 @@ export class SharedBlackboard {
 
   /**
    * Write to the blackboard with identity verification, namespace checks,
-   * value validation, and input sanitization. Uses LockedBlackboard for
+   * value validation, and removal of unsafe keys. Text is stored unchanged:
+   * escape it where it is shown. Uses LockedBlackboard for
    * atomic file-system writes.
    *
    * @param key - The key to write
-   * @param value - The value (will be sanitized and size-checked)
+   * @param value - The value (size-checked; the keys `__proto__`, `constructor`, and `prototype` are dropped)
    * @param sourceAgent - Agent claiming to write (verified against registered token)
    * @param ttl - Optional TTL in seconds
    * @param agentToken - Optional verification token for identity check
@@ -176,6 +195,7 @@ export class SharedBlackboard {
 
     // 3. Sanitize key
     const safeKey = this.sanitizeKey(key);
+    if (safeKey === '__proto__' || safeKey === 'constructor' || safeKey === 'prototype') throw new ValidationError(`'${safeKey}' cannot be a key`);
 
     // 4. Validate value size/structure
     // On the plain form, so that the content of a Map or Set is checked and cleaned like everything else.
@@ -190,14 +210,19 @@ export class SharedBlackboard {
       throw new ValidationError(validation.reason!);
     }
 
-    // 5. Sanitize value -- strip injection payloads from string content
+    // 5. Drop unsafe keys -- the text stays exactly as the agent wrote it
     let sanitizedValue: unknown;
     try {
-      sanitizedValue = InputSanitizer.sanitizeObject(packed.value);
+      sanitizedValue = InputSanitizer.dropUnsafeKeys(packed.value);
     } catch {
       // A Map counts as two levels. Its content must not get past the cleaning.
       if (packed.types) throw new ValidationError('A value with a Map, Set, or Date is nested too deeply');
-      sanitizedValue = packed.value; // Fall back to raw if sanitization can't handle it
+      // Deeply nested JSON: the unsafe keys go all the same
+      try {
+        sanitizedValue = InputSanitizer.dropUnsafeKeys(packed.value, MAX_NESTING);
+      } catch {
+        throw new ValidationError(`The value is nested deeper than ${MAX_NESTING} levels`);
+      }
     }
 
     // 5b. PII redaction -- strip emails, SSNs, credit cards, phones, IPs
@@ -207,10 +232,8 @@ export class SharedBlackboard {
     }
 
     if (packed.types) {
-      if (keysMerge(packed.value)) throw new ValidationError('Two keys of the value are the same after cleaning');
-      const types: ValueTypes = packed.types.map(([path, type]) => [path.map((step) => (typeof step === 'string' ? InputSanitizer.sanitizeString(step, 100) : step)), type]);
-      if (membersMerge(sanitizedValue, types, false)) throw new ValidationError('Two keys of a Map are the same after cleaning');
-      sanitizedValue = unpackValue(sanitizedValue, types);
+      if (membersMerge(sanitizedValue, packed.types, false)) throw new ValidationError('Two keys of a Map are the same after cleaning');
+      sanitizedValue = unpackValue(sanitizedValue, packed.types);
     }
 
     // 6. Write through backend (atomic when using FileBackend; in-memory for MemoryBackend)
@@ -224,6 +247,18 @@ export class SharedBlackboard {
       timestamp: entry.timestamp,
       ttl: entry.ttl,
     };
+  }
+
+  /**
+   * Keep a finished result for reuse. One that is too large to store is not
+   * kept, so its task runs again; the result itself is not lost.
+   */
+  cacheResult(key: string, value: unknown, sourceAgent: string, ttl: number, agentToken?: string): void {
+    try {
+      this.write(key, value, sourceAgent, ttl, agentToken);
+    } catch (err) {
+      if (!(err instanceof ValidationError)) throw err;
+    }
   }
 
   /**
@@ -280,14 +315,4 @@ export class SharedBlackboard {
       this.backend.delete(key);
     }
   }
-}
-
-/** Whether cleaning makes two keys of one object the same, so that a type could end up on the wrong part. */
-function keysMerge(v: unknown): boolean {
-  if (v === null || typeof v !== 'object') return false;
-  if (!Array.isArray(v)) {
-    const keys = Object.keys(v);
-    if (new Set(keys.map((k) => InputSanitizer.sanitizeString(k, 100))).size !== keys.length) return true;
-  }
-  return Object.values(v).some(keysMerge);
 }

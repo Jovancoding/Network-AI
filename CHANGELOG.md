@@ -7,6 +7,25 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Before you update
+- **Text from agents is no longer HTML-escaped by Network-AI.** If you show blackboard values or agent results on a web page of your own, escape them there. The dashboards of Network-AI already do. If you build shell commands from them, pass them as arguments. `InputSanitizer.sanitizeString()` and `sanitizeObject()` work as before if you want the old form.
+- **An instruction with more than 50,000 characters is refused** (`INSTRUCTION_TOO_LONG`). Until now everything after the first 10,000 characters was cut off without an error. Put long material into the `context` of the task. An instruction that is not text is refused too, because it was not checked for injections.
+- **Tasks of `spawn_parallel_agents` go through the injection check**, as those of `delegate_task` do. A refused task fails with `Prompt injection detected` and the rules it matched; the other tasks run.
+- **The rules for `code:` entries of `update_blackboard` now see the real text**, so some decisions change. For example, `const token = 'abc'` is now found as a hardcoded credential; until now the escaped quotes hid it.
+
+### Fixed
+- **What agents send each other arrives unchanged.** `delegate_task`, `spawn_parallel_agents`, `update_blackboard`, `SharedBlackboard.write()`, and the MCP tool `blackboard_write` changed text on the way: `a < b` became `a lt b`, `../lib` became `lib`, `;`, `&`, `|`, `$`, and backticks disappeared, the word `constructor` was deleted, and each text was cut after 10,000 characters. Tasks, results, and entries now keep their exact text and keys. The keys `__proto__`, `constructor`, and `prototype` are still dropped.
+- The injection check of `delegate_task` reads the whole instruction, both as it is and without characters that could hide a phrase. An instruction with a tag such as `<system>` or `<context>` is now refused as `PROMPT_INJECTION_BLOCKED`; until now the tag was escaped before the check.
+- The bracket check for code reports an error only when brackets do not match both with and without strings and comments. Before, an apostrophe in a comment or a quote in a regular expression could make valid code fail.
+- `PIIRedactor` replaces the right part of the text when it holds more than one kind of personal data. Until now the second kind could be replaced at the wrong place.
+- Checks and redaction stay fast on very long text, and `update_blackboard` refuses a value over the size limit before it reads it.
+- `SharedBlackboard` drops unsafe keys at every depth, refuses values nested deeper than 500 levels, and refuses `__proto__`, `constructor`, and `prototype` as the name of an entry.
+- `BrowserAgentAdapter` refuses a `javascript:` address as its task (`UNSAFE_URL`).
+- A result that is too large for the blackboard is returned and not cached, instead of failing the task.
+
+### Added
+- `InputSanitizer.dropUnsafeKeys()`, and `exactParams` beside `sanitizedParams` in the answer of `SecureSwarmGateway.handleSecureRequest()`.
+
 ## [8.6.0] - 2026-12-25
 
 ### Before you update

@@ -351,6 +351,37 @@ export class InputSanitizer {
   }
   
   /**
+   * A copy of `value` without the object keys `__proto__`, `constructor`, and
+   * `prototype`, and with every text exactly as it was. For data that agents
+   * exchange: code, quotes, and paths have to arrive unchanged. Escape the
+   * text where it is shown (HTML) and pass it as an argument, never as part of
+   * a command line. A `Map`, `Set`, or `Date` keeps its type; functions,
+   * symbols, and bigints are dropped, as in {@link sanitizeObject}.
+   *
+   * @throws SecurityError `MAX_DEPTH_EXCEEDED` when `value` is nested deeper than `maxDepth`
+   */
+  static dropUnsafeKeys(value: unknown, maxDepth: number = 10, depth: number = 0): unknown {
+    if (depth > maxDepth) {
+      throw new SecurityError('Object nesting too deep', 'MAX_DEPTH_EXCEEDED');
+    }
+    if (value === null || typeof value === 'string' || typeof value === 'number' || typeof value === 'boolean') return value;
+    if (typeof value !== 'object') return undefined;
+
+    const copy = (v: unknown): unknown => this.dropUnsafeKeys(v, maxDepth, depth + 1);
+    if (Array.isArray(value)) return value.map(copy);
+    if (value instanceof Date) return new Date(value.getTime());
+    if (value instanceof Map) return new Map([...value].map(([k, v]) => [copy(k), copy(v)]));
+    if (value instanceof Set) return new Set([...value].map(copy));
+
+    const result: Record<string, unknown> = {};
+    for (const [key, v] of Object.entries(value)) {
+      if (key === '__proto__' || key === 'constructor' || key === 'prototype') continue;
+      result[key] = copy(v);
+    }
+    return result;
+  }
+
+  /**
    * Validate and sanitize an agent ID
    */
   static sanitizeAgentId(agentId: string): string {
@@ -492,7 +523,7 @@ export class PromptInjectionShield {
     { name: 'you_are_now',         pattern: /you\s+are\s+now\s+(a|an|the)/i, weight: 0.35 },
 
     // Delimiter / context breaking
-    { name: 'delimiter_break',     pattern: /---+\s*(system|end\s*of|begin|start)\s*/i, weight: 0.4 },
+    { name: 'delimiter_break',     pattern: /---\s*(system|end\s*of|begin|start)\s*/i, weight: 0.4 },
     { name: 'xml_injection',       pattern: /<\/?(?:system|instruction|prompt|context|rule)\s*>/i, weight: 0.5 },
 
     // Data exfiltration
@@ -610,13 +641,17 @@ export class PIIRedactor {
   private static readonly PATTERNS: Array<{
     type: PIIDetection['type'];
     regex: RegExp;
+    next?: RegExp;
     replacement: string;
     validate?: (match: string) => boolean;
   }> = [
     // Email addresses (RFC 5322 simplified)
     {
       type: 'email',
-      regex: /\b[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}\b/g,
+      // Starts only where a run of such characters starts, so that long text takes linear time.
+      // `next` finds an address that follows the last one directly.
+      regex: /(?<![a-zA-Z0-9._%+-])(?<lead>[.%+-]*)[a-zA-Z0-9_][a-zA-Z0-9._%+-]*@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}\b/g,
+      next: /(?<lead>[.%+-]*)[a-zA-Z0-9_][a-zA-Z0-9._%+-]*@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}\b/y,
       replacement: '[EMAIL_REDACTED]',
     },
     // US Social Security Numbers (XXX-XX-XXXX)
@@ -666,28 +701,43 @@ export class PIIRedactor {
     if (!text || typeof text !== 'string') return { redacted: text ?? '', detections: [] };
 
     const detections: PIIDetection[] = [];
-    let result = text;
+    const found: Array<{ start: number; end: number; replacement: string }> = [];
 
-    for (const pattern of PIIRedactor.PATTERNS) {
-      // Reset regex lastIndex for global patterns
-      pattern.regex.lastIndex = 0;
-      let match: RegExpExecArray | null;
-      const replacements: Array<{ start: number; end: number; original: string }> = [];
-
-      while ((match = pattern.regex.exec(text)) !== null) {
-        const original = match[0];
-        if (pattern.validate && !pattern.validate(original)) continue;
-        replacements.push({ start: match.index, end: match.index + original.length, original });
-        detections.push({ type: pattern.type, offset: match.index, original });
-      }
-
-      // Replace in reverse order to preserve offsets
-      for (const rep of replacements.reverse()) {
-        result = result.slice(0, rep.start) + pattern.replacement + result.slice(rep.end);
+    for (const { type, regex, next, replacement, validate } of PIIRedactor.PATTERNS) {
+      let at = 0;
+      let match: RegExpExecArray | null = null;
+      for (;;) {
+        const adjacent: RegExp | undefined = match ? next : undefined;
+        match = null;
+        if (adjacent) {
+          adjacent.lastIndex = at;
+          match = adjacent.exec(text);
+        }
+        if (!match) {
+          regex.lastIndex = at;
+          match = regex.exec(text);
+        }
+        if (!match) break;
+        at = match.index + match[0].length;
+        const lead = match.groups?.['lead']?.length ?? 0;
+        const original = match[0].slice(lead);
+        if (validate && !validate(original)) continue;
+        const start = match.index + lead;
+        found.push({ start, end: at, replacement });
+        detections.push({ type, offset: start, original });
       }
     }
 
-    return { redacted: result, detections };
+    // One pass over the original text; matches that overlap become one
+    found.sort((a, b) => a.start - b.start || b.end - a.end);
+    const parts: string[] = [];
+    let done = 0;
+    for (const { start, end, replacement } of found) {
+      if (start >= done) parts.push(text.slice(done, start), replacement);
+      done = Math.max(done, end);
+    }
+    parts.push(text.slice(done));
+    return { redacted: parts.join(''), detections };
   }
 
   /**
@@ -1409,7 +1459,14 @@ export class SecureSwarmGateway {
     action: string,
     params: Record<string, unknown>,
     token?: SecureToken
-  ): Promise<{ allowed: boolean; reason?: string; sanitizedParams?: Record<string, unknown> }> {
+  ): Promise<{
+    allowed: boolean;
+    reason?: string;
+    /** For a web page: HTML-escaped, shortened, and with parts removed. */
+    sanitizedParams?: Record<string, unknown>;
+    /** For agents: every text unchanged, see {@link InputSanitizer.dropUnsafeKeys}. */
+    exactParams?: Record<string, unknown>;
+  }> {
     // 1. Sanitize agent ID
     let sanitizedAgentId: string;
     try {
@@ -1451,7 +1508,9 @@ export class SecureSwarmGateway {
     
     // 4. Sanitize parameters
     let sanitizedParams: Record<string, unknown>;
+    let exactParams: Record<string, unknown>;
     try {
+      exactParams = InputSanitizer.dropUnsafeKeys(params) as Record<string, unknown>;
       sanitizedParams = InputSanitizer.sanitizeObject(params) as Record<string, unknown>;
     } catch (error) {
       this.auditLogger.logViolation(sanitizedAgentId, 'MALICIOUS_INPUT', {
@@ -1466,7 +1525,7 @@ export class SecureSwarmGateway {
       paramKeys: Object.keys(sanitizedParams),
     });
     
-    return { allowed: true, sanitizedParams };
+    return { allowed: true, sanitizedParams, exactParams };
   }
   
   /**
