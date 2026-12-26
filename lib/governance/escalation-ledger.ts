@@ -27,9 +27,7 @@
  * @module EscalationLedger
  */
 
-import { closeSync, constants as fsConstants, fstatSync, fsyncSync, ftruncateSync, mkdirSync, openSync, readFileSync, readSync, renameSync, statSync, unlinkSync, utimesSync, writeSync } from 'fs';
-import { randomBytes } from 'crypto';
-import { hostname } from 'os';
+import { closeSync, constants as fsConstants, fstatSync, fsyncSync, ftruncateSync, mkdirSync, openSync, readSync, writeSync } from 'fs';
 import { dirname, resolve } from 'path';
 import { canonicalHash, canonicalHmac, hexEqual } from '../asi/canonical';
 import type { SecurityEvent, SecuritySeverity } from '../defence/siem';
