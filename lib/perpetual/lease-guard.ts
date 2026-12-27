@@ -14,6 +14,7 @@
 import { performance } from 'perf_hooks';
 import { resolve as resolvePath, isAbsolute } from 'path';
 import { InputSanitizer } from '../../security';
+import { isSafeForSecrets } from '../http-guards';
 import { LeaseError, verifyLease, verifyLeaseQuorum } from './signing';
 import { quorumActive } from './core';
 import type { AttestationEvidence, Heartbeat, LeaseAction, LeaseCheck, LeaseClaims, LeaseCosignature, LeaseDecision, SignedLease } from './types';
@@ -353,7 +354,7 @@ export function verifyLeaseWith(
 /** HTTP transport to a remote `LeaseAuthority` using the `runner` role secret. Also a {@link CosignTransport}. */
 export class HttpLeaseTransport implements LeaseTransport, CosignTransport {
   constructor(private readonly baseUrl: string, private readonly runnerSecret: string, private readonly timeoutMs = 5_000) {
-    if (!/^https?:\/\//.test(baseUrl)) throw new TypeError('HttpLeaseTransport: baseUrl must be http(s)');
+    if (!isSafeForSecrets(baseUrl)) throw new TypeError('HttpLeaseTransport: baseUrl must be https, or http on loopback');
     if (!runnerSecret || runnerSecret.length < 32) throw new TypeError('HttpLeaseTransport: runner secret must be at least 32 characters');
   }
 

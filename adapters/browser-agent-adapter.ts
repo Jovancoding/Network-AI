@@ -122,6 +122,11 @@ export interface BrowserAgentConfig {
 // Adapter
 // ---------------------------------------------------------------------------
 
+/** Is this a javascript: address? Browsers ignore control characters and blanks in the scheme. */
+function isScriptUrl(url: unknown): boolean {
+  return typeof url === 'string' && /^javascript:/i.test(url.replace(/[\x00-\x20]/g, ''));
+}
+
 /**
  * Adapter for browser automation agents.
  *
@@ -180,11 +185,11 @@ export class BrowserAgentAdapter extends BaseAdapter {
 
     const mode = (payload.params?.mode as BrowserMode) ?? config.mode ?? 'navigate';
     const url = (payload.params?.url as string) ?? (payload.handoff?.instruction as string) ?? payload.action;
-    // Browsers ignore control characters and blanks in the scheme
-    if (typeof url === 'string' && /^javascript:/i.test(url.replace(/[\x00-\x20]/g, ''))) {
+    const steps = (payload.params?.steps as BrowserStep[]) ?? config.steps;
+    const stepUrls = Array.isArray(steps) ? steps.filter((s) => s?.action === 'goto').map((s) => s.value) : [];
+    if ([url, ...stepUrls].some(isScriptUrl)) {
       return this.errorResult('UNSAFE_URL', 'A javascript: address runs code in the page and is refused');
     }
-    const steps = (payload.params?.steps as BrowserStep[]) ?? config.steps;
     const timeoutMs = config.timeoutMs ?? 60_000;
 
     const start = Date.now();

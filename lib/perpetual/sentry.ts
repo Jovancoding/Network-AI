@@ -12,6 +12,7 @@
  */
 
 import { closeSync, fstatSync, openSync, readSync } from 'fs';
+import { isSafeForSecrets } from '../http-guards';
 import type { AlertLevel, TightenDelta } from './lease-authority';
 
 /** Something a sentry watched happen. */
@@ -264,7 +265,7 @@ export class Sentry {
 /** HTTP {@link SentryControl} for one sentry identity (its own secret). */
 export class HttpSentryControl implements SentryControl {
   constructor(private readonly baseUrl: string, private readonly secret: string, private readonly timeoutMs = 5_000) {
-    if (!/^https?:\/\//.test(baseUrl)) throw new TypeError('HttpSentryControl: baseUrl must be http(s)');
+    if (!isSafeForSecrets(baseUrl)) throw new TypeError('HttpSentryControl: baseUrl must be https, or http on loopback');
     if (!secret || secret.length < 32) throw new TypeError('HttpSentryControl: secret must be at least 32 characters');
   }
 

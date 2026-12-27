@@ -248,6 +248,9 @@ async function testBrowser(): Promise<void> {
   const open = (instruction: string) => adapter.executeAgent('b', { action: 'x', params: {}, handoff: { instruction } } as never, { agentId: 'a' });
   const refused = await Promise.all(['javascript:run()', ' JavaScript:run()', 'java\tscript:run()'].map(open));
   assert(refused.every((r) => r.error?.code === 'UNSAFE_URL') && opened.length === 0, 'javascript: addresses are refused', JSON.stringify(refused));
+  const steps = [{ action: 'goto', value: 'https://example.com' }, { action: 'goto', value: ' Java\tscript:run()' }];
+  const inSteps = await adapter.executeAgent('b', { action: 'x', params: { steps } } as never, { agentId: 'a' });
+  assert(inSteps.error?.code === 'UNSAFE_URL' && opened.length === 0, 'also inside a list of steps, before the first step runs', JSON.stringify(inSteps));
   await open('https://example.com/?a=1&b=2');
   assert(opened[0] === 'https://example.com/?a=1&b=2', 'other addresses are opened as they are', JSON.stringify(opened));
 }

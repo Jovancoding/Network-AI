@@ -25,7 +25,7 @@ import {
   listConversationLogs,
   readConversationLog,
   GuardedPaths,
-  HttpLeaseTransport,
+  HttpLeaseTransport, HttpSentryControl,
   LeaseAuthority,
   LeaseError,
   LeaseGuard,
@@ -412,6 +412,13 @@ async function testHttp(): Promise<void> {
     assert((await call('POST', '/v1/leases/issue', secret(), { runId: 'r' })).status === 401, 'wrong secret refused');
 
     const transport = new HttpLeaseTransport(base, roles.runner);
+    const refuses = (make: () => unknown): boolean => { try { make(); return false; } catch (err) { return err instanceof TypeError && err.message.includes('must be https'); } };
+    for (const remote of ['http://10.0.0.1:4710', 'http://127.example.com', 'http://localhost.example.com', 'ftp://127.0.0.1', 'x']) {
+      assert(refuses(() => new HttpLeaseTransport(remote, roles.runner)) && refuses(() => new HttpSentryControl(remote, roles.runner)), `no secret goes to ${remote}`);
+    }
+    for (const fine of ['https://authority.example.com', 'http://localhost:4710', 'http://127.0.0.2', 'http://[::1]:4710']) {
+      assert(!refuses(() => new HttpLeaseTransport(fine, roles.runner)) && !refuses(() => new HttpSentryControl(fine, roles.runner)), `${fine} is accepted`);
+    }
     const guard = new LeaseGuard({ runId: 'run-http', authorityPublicKey: authority.publicKey, transport });
     await guard.start();
     guard.stop();
@@ -964,6 +971,10 @@ async function testCli(): Promise<void> {
 
     const st = await runCli(['perpetual', 'status', '--authority-url', url], env);
     assert(st.status === 0 && st.stdout.includes('run-cli'), 'operator status lists the run', st.stderr);
+    for (const remote of ['http://10.255.255.1:4710', 'http://127.example.invalid:4710']) {
+      const plain = await runCli(['perpetual', 'status', '--authority-url', remote], env);
+      assert(plain.status !== 0 && plain.stderr.includes('must be https unless it is loopback'), `the operator secret is not sent over plain http to ${remote}`, plain.stderr);
+    }
     const noSecret = await runCli(['perpetual', 'pause', '--authority-url', url], cliEnv({ [ROLE_SECRET_ENV.operator]: '' }));
     assert(noSecret.status !== 0, 'operator commands require the operator secret');
     const asRunner = await runCli(['perpetual', 'resume', '--authority-url', url], cliEnv({ [ROLE_SECRET_ENV.operator]: roles.runner }));

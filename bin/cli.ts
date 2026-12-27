@@ -24,7 +24,7 @@ import { alarmStatus, emergencyStop, listAlarm, removeAlarm, setUpAlarm, undoEme
 import { detectAi, formatDetectorReport, trustDetected, untrustDetected } from '../lib/ai-detector';
 import { ClaudeHookBridge } from '../lib/claude-hooks';
 import { listInstalledSkills, SkillApprovals, type CheckedSkill } from '../lib/installed-skills';
-import { isLoopbackHost } from '../lib/http-guards';
+import { isSafeForSecrets } from '../lib/http-guards';
 import {
   AuditTail,
   EgressProxy,
@@ -731,8 +731,8 @@ function ledgerCall(base: string, method: string, route: string, body?: unknown)
 async function callWithSecret(secretEnv: string, base: string, method: string, route: string, body?: unknown): Promise<unknown> {
   const secret = process.env[secretEnv];
   if (!secret) die(`set ${secretEnv}`);
+  if (!isSafeForSecrets(base)) die('use https, or http on loopback');
   const url = new URL(route, base);
-  if (url.protocol !== 'https:' && !isLoopbackHost(url.hostname)) die('use https, or http on loopback');
   try {
     const res = await fetch(url, { method, redirect: 'error', headers: { Authorization: `Bearer ${secret}`, 'Content-Type': 'application/json' }, ...(body !== undefined ? { body: JSON.stringify(body) } : {}) });
     const answer = await res.json() as { error?: string };
@@ -1365,8 +1365,13 @@ function parsePort(v: string): number {
   return n;
 }
 
+/** Stop unless every authority address may be sent a secret. */
+function checkAuthorityUrls(...urls: string[]): void {
+  for (const u of urls) if (!isSafeForSecrets(u)) die(`--authority-url must be https unless it is loopback: ${u}`);
+}
+
 async function operatorCall(authorityUrl: string, method: 'GET' | 'POST', route: string, body?: unknown): Promise<unknown> {
-  if (!/^https?:\/\//.test(authorityUrl)) die('--authority-url must be http(s)');
+  checkAuthorityUrls(authorityUrl);
   const secret = process.env[ROLE_SECRET_ENV.operator];
   if (!secret) die(`${ROLE_SECRET_ENV.operator} is not set`);
   const res = await fetch(new URL(route, authorityUrl), {
@@ -1520,7 +1525,7 @@ perpetualCmd.command('checkpoint [runId]')
   .option('--all', 'checkpoint every run')
   .option('--valid-for <ms>', 'how long the checkpoint may take to reach the authority', (v) => parseInt(v, 10), 10 * 60 * 1000)
   .option('--out <file>', 'write the signed checkpoint instead of submitting it')
-  .option('--authority-url <url>', 'lease authority URL', AUTHORITY_URL_DEFAULT)
+  .option('--authority-url <url>', 'lease authority URL, https unless loopback', AUTHORITY_URL_DEFAULT)
   .action(async (runId: string | undefined, opts: { key: string; policy: string; all?: boolean; validFor: number; out?: string; authorityUrl: string }) => {
     if ((runId === undefined) === (opts.all !== true)) die('give a runId or --all (not both)');
     let signed: ReturnType<typeof signCheckpoint>;
@@ -1858,7 +1863,7 @@ perpetualCmd.command('proxy')
   .description(`Run the lease-gated egress proxy (revocation checks use ${ROLE_SECRET_ENV.sentry})`)
   .requiredOption('--authority-pub <files...>', 'authority public key(s) (.pub); several for k-of-n')
   .requiredOption('--routes <file>', 'routes JSON (credentials referenced by env var name)')
-  .option('--authority-url <urls...>', 'lease authority URL(s); every one is asked for revocation, any "inactive" refuses', [AUTHORITY_URL_DEFAULT])
+  .option('--authority-url <urls...>', 'lease authority URL(s), https unless loopback; every one is asked for revocation, any "inactive" refuses', [AUTHORITY_URL_DEFAULT])
   .option('--authority-threshold <k>', 'authority signatures required on each lease (k-of-n)', (v) => parseInt(v, 10), 1)
   .option('--port <n>', 'port', parsePort, 4711)
   .option('--host <host>', 'bind address', '127.0.0.1')
@@ -1877,6 +1882,7 @@ perpetualCmd.command('proxy')
     const statusSecret = process.env[ROLE_SECRET_ENV.sentry];
     if (!statusSecret) die(`${ROLE_SECRET_ENV.sentry} is required for revocation checks`);
     const proxySecret = process.env[`${SENTRY_SECRET_ENV_PREFIX}PROXY`];
+    checkAuthorityUrls(...opts.authorityUrl);
     if (opts.tripwires && !proxySecret) die(`--tripwires needs ${SENTRY_SECRET_ENV_PREFIX}PROXY (the proxy's own sentry identity) to report hits`);
     try {
       postureGate('egress-proxy', {
@@ -1975,15 +1981,7 @@ perpetualCmd.command('supervisor')
     const auditFile = path.join(resolveData(g), 'supervisor_audit.jsonl');
     const statusSecret = process.env[ROLE_SECRET_ENV.sentry];
     if (!statusSecret) die(`${ROLE_SECRET_ENV.sentry} is required for lease status checks`);
-    for (const u of opts.authorityUrl) {
-      let url: URL;
-      try {
-        url = new URL(u);
-      } catch {
-        die(`invalid --authority-url: ${u}`);
-      }
-      if (!(url.protocol === 'https:' || (url.protocol === 'http:' && isLoopbackHost(url.hostname)))) die(`--authority-url must be https unless it is loopback: ${u}`);
-    }
+    checkAuthorityUrls(...opts.authorityUrl);
     try {
       postureGate('lease-supervisor', {
         role: 'supervisor',
@@ -2018,7 +2016,7 @@ perpetualCmd.command('supervisor')
 
 perpetualCmd.command('status [runId]')
   .description('Show run and lease status from the authority (operator)')
-  .option('--authority-url <url>', 'lease authority URL', AUTHORITY_URL_DEFAULT)
+  .option('--authority-url <url>', 'lease authority URL, https unless loopback', AUTHORITY_URL_DEFAULT)
   .action(async (runId: string | undefined, opts: { authorityUrl: string }) => {
     const q = runId ? `?runId=${encodeURIComponent(runId)}` : '';
     print(await operatorCall(opts.authorityUrl, 'GET', `/v1/runs${q}`), true);
@@ -2028,7 +2026,7 @@ perpetualCmd.command('revoke [runId]')
   .description('Revoke a run\'s lease immediately, or every lease with --all (operator)')
   .option('--all', 'revoke every run')
   .option('--reason <text>', 'reason recorded in the audit trail', 'revoked by operator')
-  .option('--authority-url <url>', 'lease authority URL', AUTHORITY_URL_DEFAULT)
+  .option('--authority-url <url>', 'lease authority URL, https unless loopback', AUTHORITY_URL_DEFAULT)
   .action(async (runId: string | undefined, opts: { all?: boolean; reason: string; authorityUrl: string }) => {
     if (!opts.all && !runId) die('give a runId or --all');
     const body = opts.all ? { all: true, reason: opts.reason } : { runId, reason: opts.reason };
@@ -2039,7 +2037,7 @@ perpetualCmd.command('revoke [runId]')
 perpetualCmd.command('pause')
   .description('Pause the authority: all current leases stop working and none are issued (operator)')
   .option('--reason <text>', 'reason recorded in the audit trail', 'paused by operator')
-  .option('--authority-url <url>', 'lease authority URL', AUTHORITY_URL_DEFAULT)
+  .option('--authority-url <url>', 'lease authority URL, https unless loopback', AUTHORITY_URL_DEFAULT)
   .action(async (opts: { reason: string; authorityUrl: string }) => {
     await operatorCall(opts.authorityUrl, 'POST', '/v1/control/pause', { reason: opts.reason });
     print('✓ authority paused', false);
@@ -2047,7 +2045,7 @@ perpetualCmd.command('pause')
 
 perpetualCmd.command('resume')
   .description('Resume issuing leases after a pause (operator only)')
-  .option('--authority-url <url>', 'lease authority URL', AUTHORITY_URL_DEFAULT)
+  .option('--authority-url <url>', 'lease authority URL, https unless loopback', AUTHORITY_URL_DEFAULT)
   .action(async (opts: { authorityUrl: string }) => {
     await operatorCall(opts.authorityUrl, 'POST', '/v1/control/resume', {});
     print('✓ authority resumed', false);
@@ -2055,7 +2053,7 @@ perpetualCmd.command('resume')
 
 perpetualCmd.command('tighten <deltaFile>')
   .description('Apply a stricter-only change (scope, budget, leaseTtlMs, autoRenew:false) from a JSON file (operator)')
-  .option('--authority-url <url>', 'lease authority URL', AUTHORITY_URL_DEFAULT)
+  .option('--authority-url <url>', 'lease authority URL, https unless loopback', AUTHORITY_URL_DEFAULT)
   .action(async (deltaFile: string, opts: { authorityUrl: string }) => {
     let delta: unknown;
     try { delta = readJsonFile(deltaFile); } catch (err) { die(err instanceof Error ? err.message : String(err)); }
@@ -2064,7 +2062,7 @@ perpetualCmd.command('tighten <deltaFile>')
 
 perpetualCmd.command('install-policy <signedPolicyFile>')
   .description('Install a newer operator-signed policy on a running authority (operator)')
-  .option('--authority-url <url>', 'lease authority URL', AUTHORITY_URL_DEFAULT)
+  .option('--authority-url <url>', 'lease authority URL, https unless loopback', AUTHORITY_URL_DEFAULT)
   .action(async (signedPolicyFile: string, opts: { authorityUrl: string }) => {
     let signed: unknown;
     try { signed = readJsonFile(signedPolicyFile); } catch (err) { die(err instanceof Error ? err.message : String(err)); }
@@ -2081,7 +2079,7 @@ perpetualCmd.command('rotate')
   .option('--signer-arg <args...>', 'arguments for --signer-cmd')
   .option('--signer-pub <file>', 'current public key the --signer-cmd signs for (.pub)')
   .option('--reason <text>', 'why the key is rotated (audited)')
-  .option('--authority-url <url>', 'submit an operator rotation to this running authority')
+  .option('--authority-url <url>', 'submit an operator rotation to this running authority, https unless loopback')
   .action(async (opts: { role: string; oldKey?: string; newKey?: string; signerCmd?: string; signerArg?: string[]; signerPub?: string; reason?: string; authorityUrl?: string }) => {
     try {
       if (!opts.newKey) throw new Error('--new-key is required');
@@ -2153,7 +2151,7 @@ perpetualCmd.command('sign-capability-eval <evalFile>')
 
 perpetualCmd.command('capability-eval <signedEvalFile>')
   .description('Install a signed capability evaluation at the authority (operator); required for gated high-risk scopes')
-  .option('--authority-url <url>', 'lease authority URL', AUTHORITY_URL_DEFAULT)
+  .option('--authority-url <url>', 'lease authority URL, https unless loopback', AUTHORITY_URL_DEFAULT)
   .action(async (signedEvalFile: string, opts: { authorityUrl: string }) => {
     let body: unknown;
     try { body = readJsonFile(signedEvalFile); } catch (err) { die(err instanceof Error ? err.message : String(err)); }
@@ -2187,13 +2185,14 @@ perpetualCmd.command('sentry')
   .option('--goal <text>', 'declared goal for drift detection')
   .option('--project-root <dir>', 'project root for guarded-path matching (default: cwd)')
   .option('--poll-ms <n>', 'poll interval', (v) => parseInt(v, 10), 1000)
-  .option('--authority-url <url>', 'lease authority URL', AUTHORITY_URL_DEFAULT)
+  .option('--authority-url <url>', 'lease authority URL, https unless loopback', AUTHORITY_URL_DEFAULT)
   .option('--tripwires <manifest>', 'decoy manifest; touching a decoy file or leaking a decoy value is critical')
   .action((opts: { id: string; auditLog: string[]; goal?: string; projectRoot?: string; pollMs: number; authorityUrl: string; tripwires?: string }) => {
     if (!/^[A-Za-z0-9_.:-]{1,64}$/.test(opts.id)) die('invalid --id');
     const secret = process.env[`${SENTRY_SECRET_ENV_PREFIX}${opts.id.toUpperCase()}`] ?? process.env[ROLE_SECRET_ENV.sentry];
     if (!secret) die(`set ${SENTRY_SECRET_ENV_PREFIX}${opts.id.toUpperCase()} (or ${ROLE_SECRET_ENV.sentry})`);
     if (!(opts.pollMs >= 100)) die('--poll-ms must be at least 100');
+    checkAuthorityUrls(opts.authorityUrl);
     const guardedNames = new GuardedMatcher({ projectRoot: opts.projectRoot });
     const detectors = [
       velocityDetector({ maxEvents: 300, windowMs: 60_000 }),
@@ -2299,7 +2298,7 @@ incidentCmd.command('contain <runId>')
   .description('Revoke a run\'s lease at the authority (and optionally pause this orchestrator); records the incident (operator)')
   .option('--reason <text>', 'reason recorded in the audit trail', 'contained by operator')
   .option('--pause-local', 'also write the SYSTEM_PAUSED sentinel in the data directory')
-  .option('--authority-url <url>', 'lease authority URL', AUTHORITY_URL_DEFAULT)
+  .option('--authority-url <url>', 'lease authority URL, https unless loopback', AUTHORITY_URL_DEFAULT)
   .action(async (runId: string, opts: { reason: string; pauseLocal?: boolean; authorityUrl: string }, cmd: Command) => {
     const g = cmd.optsWithGlobals<{ data: string; json: boolean }>();
     if (!/^[A-Za-z0-9_.:-]{1,128}$/.test(runId)) die('invalid runId');
