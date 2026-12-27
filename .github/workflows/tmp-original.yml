@@ -1,0 +1,55 @@
+name: TEMP original
+
+"on":
+  push:
+    branches: [claude/project-thread-7pc421]
+
+permissions:
+  contents: read
+  actions: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+
+    strategy:
+      matrix:
+        node-version: [20, 22, 24]
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+
+      - name: Setup Node.js ${{ matrix.node-version }}
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce  # v6
+        with:
+          node-version: ${{ matrix.node-version }}
+          cache: 'npm'
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Type check
+        run: npm run typecheck
+
+      - name: Build
+        run: npm run build
+
+      - name: Record the check names (comparison only)
+        run: |
+          mkdir names
+          sed -i "s|^  const stderr = result.stderr.*|&\n  writeFileSync('names/' + suite + '.txt', stdout);|" run-tests.ts
+          grep -q "names/" run-tests.ts
+      # Every suite, on every push and pull request (the same runner the release uses).
+      - name: Test - all suites
+        run: npm run test:all
+
+      - name: Smoke - compiled CLI loads on this Node version
+        run: node dist/bin/cli.js --help
+      - name: Upload check names
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
+        with:
+          name: names-${{ matrix.node-version }}
+          path: names
+
