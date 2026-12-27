@@ -4,7 +4,8 @@
 
 | Version | Supported |
 |---------|-----------|
-| 9.1.x   | ✅ Yes — full support (current) |
+| 9.2.x   | ✅ Yes — full support (current) |
+| 9.1.x   | ✅ Security fixes only |
 | 9.0.x   | ✅ Security fixes only |
 | 8.6.x   | ✅ Security fixes only |
 | 8.5.x   | ✅ Security fixes only |

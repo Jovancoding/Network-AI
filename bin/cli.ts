@@ -4,7 +4,7 @@
  * Imports core classes directly (Option B: no server required).
  *
  * Usage:
- *   npx -y network-ai@9.1.0 <command> [options]
+ *   npx -y network-ai@9.2.0 <command> [options]
  *   network-ai <command> [options]      (after npm install -g network-ai)
  */
 
@@ -1112,8 +1112,17 @@ function readStdinFully(): Promise<string> {
   });
 }
 
+/**
+ * Data directory of a hook. A relative one belongs to the project, not to the
+ * folder the agent happens to be in, so the log does not end up in several places.
+ */
+function resolveHookData(opts: { data?: string }): string {
+  const project = process.env['CLAUDE_PROJECT_DIR'] || process.env['GEMINI_PROJECT_DIR'];
+  return project ? path.resolve(project, opts.data ?? 'data') : resolveData(opts);
+}
+
 const hookCmd = program.command('hook')
-  .description('Coding-agent hook bridge — audit/gate tool calls through AuthGuardian (Claude Code PreToolUse/PostToolUse)');
+  .description('Coding-agent hook bridge — audit/gate tool calls through AuthGuardian (PreToolUse/PostToolUse of Claude Code and Codex, BeforeTool of Gemini CLI)');
 
 hookCmd.command('pre-tool-use')
   .description('Handle a PreToolUse hook event: reads hook JSON from stdin, writes a permission decision to stdout')
@@ -1121,9 +1130,10 @@ hookCmd.command('pre-tool-use')
   .option('--agent <id>', 'agent identity for permission requests', 'claude-code')
   .option('--trust <level>', 'trust level for the agent identity (0-1)', (v: string) => parseFloat(v), 0.7)
   .option('--deny <pattern...>', 'regex pattern(s) — matching tool calls are denied outright (invalid or backtracking-prone patterns block every call)')
+  .option('--block-destructive', 'deny shell commands that delete folders, force-push, or throw away uncommitted work (a tripwire, not a sandbox)')
   .option('--allow <pattern...>', 'regex pattern(s) — matching tool calls are allowed and skip Claude Code\'s permission prompt; anchor them (^...$)')
   .option('--blocked-decision <decision>', "decision when the guardian denies: 'ask' (escalate to human) or 'deny'", 'ask')
-  .action(async (opts: { mode: string; agent: string; trust: number; deny?: string[]; allow?: string[]; blockedDecision: string }, cmd: Command) => {
+  .action(async (opts: { mode: string; agent: string; trust: number; deny?: string[]; blockDestructive?: boolean; allow?: string[]; blockedDecision: string }, cmd: Command) => {
     const g = cmd.optsWithGlobals<{ data: string; json: boolean }>();
     // Claude Code only blocks a PreToolUse call on exit code 2; any other
     // failure lets the tool run, so every error here must fail closed.
@@ -1134,9 +1144,10 @@ hookCmd.command('pre-tool-use')
     if (opts.mode !== 'observe' && opts.mode !== 'enforce') failClosed(`invalid --mode: ${opts.mode} (use observe|enforce)`);
     if (opts.blockedDecision !== 'ask' && opts.blockedDecision !== 'deny') failClosed(`invalid --blocked-decision: ${opts.blockedDecision} (use ask|deny)`);
     try {
-      const dataDir = resolveData(g);
+      const dataDir = resolveHookData(g);
       const bridge = new ClaudeHookBridge({
         mode: opts.mode,
+        blockDestructive: opts.blockDestructive === true,
         agentId: opts.agent,
         trustLevel: opts.trust,
         denyPatterns: opts.deny,
@@ -1148,7 +1159,7 @@ hookCmd.command('pre-tool-use')
       });
       const raw = await readStdinFully();
       const input = ClaudeHookBridge.parseInput(raw);
-      const out = await bridge.handlePreToolUse(input);
+      const out = input.hook_event_name === 'BeforeTool' ? await bridge.handleBeforeTool(input) : await bridge.handlePreToolUse(input);
       process.stdout.write(JSON.stringify(out) + '\n');
     } catch (err) {
       failClosed(err instanceof Error ? err.message : String(err));
@@ -1160,7 +1171,7 @@ hookCmd.command('post-tool-use')
   .option('--agent <id>', 'agent identity recorded in the audit trail', 'claude-code')
   .action(async (opts: { agent: string }, cmd: Command) => {
     const g = cmd.optsWithGlobals<{ data: string; json: boolean }>();
-    const dataDir = resolveData(g);
+    const dataDir = resolveHookData(g);
     const bridge = new ClaudeHookBridge({
       mode: 'observe',
       agentId: opts.agent,

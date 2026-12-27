@@ -11,10 +11,12 @@
  */
 
 import * as fs from 'fs';
+import { spawnSync } from 'child_process';
 import * as path from 'path';
 import * as os from 'os';
 import type { AddressInfo } from 'net';
 import { ClaudeHookBridge, DEFAULT_TOOL_RESOURCE_MAP } from './lib/claude-hooks';
+import { isDestructiveCommand } from './lib/destructive-commands';
 import type { ClaudeHookInput, HookAuditEntry } from './lib/claude-hooks';
 import { StdioElicitationChannel, createElicitationApprovalCallback } from './lib/mcp-elicitation';
 import type { ElicitationCreateParams, ElicitationResult } from './lib/mcp-elicitation';
@@ -720,6 +722,82 @@ async function testA2AServerHistoryEviction() {
 // Runner
 // ---------------------------------------------------------------------------
 
+async function testBlockDestructive() {
+  header('ClaudeHookBridge — blockDestructive');
+  const bad = ['rm -rf build', 'rm x -fr', 'rm --recursive x', 'cd a && rm -r b', 'sudo rm -rf /', 'sudo -u bob rm -rf x', 'Remove-Item x -Recurse -Force', 'rmdir /s /q x', 'rd /q/s x', 'del /s x', 'del /f/s/q x', 'find . -delete', 'find . -type d -exec rm -rf {} +', 'rm.exe -rf x', 'npx rimraf dist', 'gci x -Recurse | Remove-Item -Force', 'Remove-Item x `\n -Recurse', 'rm \\\n -rf x', "r''m -r\\f build", 'bash -c "rm -rf x"', 'bash -lc "cd a; rm -rf x"', 'powershell -NoProfile -Command "Remove-Item x -Recurse"', 'cmd /c "rd /s /q x"', 'bash <<EOF\nrm -rf x\nEOF', 'if true; then rm -rf x; fi', 'FOO=1 rm -rf x', 'ls | xargs rm -rf', 'echo $(rm -rf x)',
+'git push -f', 'git push -uf origin x', 'git push --force-with-lease origin x', 'git push origin +main', 'git push --mirror', 'git.exe push --force', 'git -C a push --force', 'git -c a=b push --force', 'git reset --hard HEAD~1', 'git reset HEAD~1 --hard', 'git reset --hard', 'git clean -fdx', 'git checkout -- .', 'git checkout .', 'git checkout HEAD -- src', 'git checkout -f main', 'git restore .', 'git restore src/a.ts', 'git restore --staged --worktree .', 'git switch -f main', 'git switch --discard-changes main', 'git stash drop', 'git stash clear', 'git worktree remove --force x', 'git rm -rf src', 'mkfs.ext4 /dev/sda', 'dd if=x of=/dev/sda', 'format C:', 'diskutil eraseDisk x', 'wipefs -a /dev/sda', 'cat <<A > f\nx\nA\nrm -rf y', "Remove-Item \"C:\\tmp\\build\\\" -Recurse -Force", "cd \"C:\\proj\\\"; Remove-Item build -Recurse", "git -C \"C:\\a b\\\" push --force", "git commit -m 'it'\\''s done' && git push --force", "echo don\\'t; rm -rf x", "git commit -m @'\nDon't break\n'@; git push --force", "git commit -m \"$(cat <<'EOF'\nFix 5\" disk\nEOF\n)\" && git push --force", "find . \\( -name node_modules -o -name dist \\) -exec rm -rf {} +", "gci -Directory | ForEach-Object { Remove-Item $_ -Recurse -Force }", "if (Test-Path x) {Remove-Item x -Recurse}", "try { Remove-Item x -Recurse } catch {}", "powershell -Command \"& {Remove-Item x -Recurse}\"", "$null = Remove-Item x -Recurse", "powershell -NoProfile \"Remove-Item x -Recurse\"", "cmd //c \"rd /s /q build\"", "npx rimraf@5 dist", "npx --yes rimraf@latest dist", "pnpm exec rimraf dist", "pnpm dlx rimraf dist", "yarn rimraf dist", "npm exec rimraf dist", "git checkout HEAD src/a.ts", "git checkout ./src", "git checkout \"*.ts\"", "git checkout :/", "rm x -rf>/dev/null", "git push --force>log", "echo $((1<<3))\nrm -rf x", "echo \"$(rm -rf x)\"", "echo \"a\\\\\"; rm -rf x", "cat <<EOF | bash\nrm -rf x\nEOF", "trap 'rm -rf \"$T\"' EXIT", "sudo --user bob rm -rf x", "wsl rm -rf x", "git submodule foreach \"git reset --hard\"", "cmd /c rd/s/q build", "robocopy empty target /MIR", "rm -rf x 2>&1", "rm -rf {a,b}", "find . -name \"*\" -delete", "(cd a && rm -rf b)", "Remove-Item (Join-Path $root dist) -Recurse -Force", "Remove-Item -Path @(\"a\",\"b\") -Recurse", "echo \"\\\"hi\\\"\" && rm -rf x", "gh api -f body=\"\\\"x\\\"\" && git push --force", "if [ -d x ]; then (rm -rf x); fi", "foo() { rm -rf x; }; foo", "for ((i=0;i<3;i++)); do rm -rf x$i; done"];
+  const fine = ['rm x.txt', 'rm -f x.txt', 'rm -Force dist/a.js', 'rm file.txt -ErrorAction SilentlyContinue', 'Remove-Item x -Recurse:$false', 'git rm -r --cached x', 'git -C sub rm -r --cached x', 'npm test', 'git push -u origin feature-f', 'git push --follow-tags', 'git push --dry-run --force', 'git reset HEAD x', 'git reset --soft HEAD~1', 'git clean -n', 'git clean -nfd', 'git clean --dry-run -fd', 'git stash push -m wip', 'git stash pop', 'git restore --staged x', 'git checkout main', 'git checkout -b x', 'git switch -c x', 'rmdir empty', 'pnpm -r test', 'grep -r rm .', 'git commit -m "clean -f"', 'git commit -m "rm -rf the old folder"', 'git commit -F - <<EOF\nrm -rf x\nEOF', 'gh pr create --body "use rm -rf carefully"', 'grep -rn "rm -rf" .', 'echo "never run rm -rf /"', 'cat <<EOF > notes.md\nrm -rf x\nEOF', 'cat <<\'EOF\' > notes.md\nrm -rf x\nEOF\nnpm test', 'git log --grep push', 'find . -name "*.pyc" -delete', 'dd if=/dev/zero of=/dev/null', 'mkfs.ext4 --help', 'docker run --rm x', 'npm cache clean --force', 'cp -rf a b', 'npm run format', 'ls -r', '# rm -rf x', 'Remove-Item x -Recurse -WhatIf', 'aws s3 rm s3://b/k --recursive', 'npm rm -r x', 'git log --oneline 2>/dev/null', "git commit -m \"$(cat <<'EOF'\nBlock \"cd x && rm -rf y\" now\nEOF\n)\"", "git commit -m @'\nDon't use\nrm -rf x\n'@", "git checkout main --", "git checkout -b x --", "git checkout --ours -- a.txt", "git checkout --theirs .", "git checkout main 2>/dev/null", "git checkout -b x origin/main", "git checkout main && npm test", "find . -type f -mtime +30 -delete", "del /s /q *.obj", "gci -Recurse -Filter *.tmp | Remove-Item", "mkfs.ext4 disk.img", "dd if=a of=/dev/shm/x", "git commit -m \"say \\\"rm -rf x\\\" ok\"", "git stash show stash@{0}", "echo ${A} {}", "node -e \"const a = {b: 1}; run(a)\"", "npm run build && npm test", "awk '{ print $1 }' f", "cat > a.sh <<'EOF'\nrm -rf x\nEOF", "git log -- src", "git diff HEAD -- src"];
+  const missed = bad.filter((c) => !isDestructiveCommand(c)), wrong = fine.filter((c) => isDestructiveCommand(c));
+  assert(missed.length === 0, 'every destructive command is found', missed.join(' | '));
+  assert(wrong.length === 0, 'everyday commands are left alone', wrong.join(' | '));
+  const start = Date.now();
+  for (const s of ['rm -' + 'r'.repeat(65_000) + '_', 'git clean -' + 'f'.repeat(65_000) + '_', "'".repeat(65_001), '<<a '.repeat(16_000) + '\n' + 'b\n'.repeat(1_000), '<<a\n'.repeat(16_000), 'bash -c '.repeat(8_000), 'find -exec '.repeat(6_000), '"$('.repeat(20_000), '"$(<<a\n'.repeat(9_000), 'del ' + '/a:'.repeat(20_000)]) isDestructiveCommand(s);
+  assert(Date.now() - start < 5_000, 'long commands are checked quickly', `${Date.now() - start} ms`);
+
+  for (const mode of ['observe', 'enforce'] as const) {
+    const bridge = new ClaudeHookBridge({ mode, blockDestructive: true, allowPatterns: ['^rm '], guardianAuditLogPath: path.join(TMP, 'destructive', 'audit.jsonl'), trustConfigPath: path.join(TMP, 'destructive', 'trust.json') });
+    const decision = async (tool: string, toolInput: Record<string, unknown>) => (await bridge.handlePreToolUse(preToolUseInput(tool, toolInput))).hookSpecificOutput.permissionDecision;
+    assert(await decision('Bash', { command: 'rm -rf build' }) === 'deny', `${mode}: refused, also when an allow pattern matches`);
+    assert(await decision('PowerShell', { command: 'Remove-Item build -Recurse' }) === 'deny', `${mode}: refused in PowerShell`);
+    assert(await decision('Bash', { command: "r''m -r\\f build" }) === 'deny', `${mode}: quotes inside the command do not hide it`);
+    assert(await decision('Write', { file_path: 'notes.md', content: 'never run rm -rf build' }) === undefined, `${mode}: a file may mention such a command`);
+  }
+  fs.writeFileSync(path.join(TMP, 'edited.ts'), '');
+  const checkout = new ClaudeHookBridge({ mode: 'observe', blockDestructive: true });
+  const checkoutOf = async (name: string) => (await checkout.handlePreToolUse({ ...preToolUseInput('Bash', { command: `git checkout ${name}` }), cwd: TMP })).hookSpecificOutput.permissionDecision;
+  assert(await checkoutOf('edited.ts') === 'deny' && await checkoutOf('main') === undefined, 'git checkout is refused for a file and not for a branch');
+  const windowsPath = { command: 'Remove-Item -Path C:\\a\\ -Recurse' };
+  assert((await checkout.handlePreToolUse(preToolUseInput('PowerShell', windowsPath))).hookSpecificOutput.permissionDecision === 'deny', 'PowerShell: a backslash before a space does not hide -Recurse');
+  if (process.platform === 'win32') {
+    assert((await checkout.handleBeforeTool({ hook_event_name: 'BeforeTool', tool_name: 'run_shell_command', tool_input: windowsPath })).decision === 'deny', 'Gemini on Windows: the same');
+    assert((await checkout.handlePreToolUse({ ...preToolUseInput('Bash', windowsPath), turn_id: 't' } as ClaudeHookInput)).hookSpecificOutput.permissionDecision === 'deny', 'Codex on Windows: the same');
+  } else {
+    process.stdout.write('  - skipped: Gemini CLI and Codex run PowerShell only on Windows\n');
+  }
+  const off = new ClaudeHookBridge({ mode: 'observe' });
+  assert((await off.handlePreToolUse(preToolUseInput('Bash', { command: 'rm -rf build' }))).hookSpecificOutput.permissionDecision === undefined, 'off by default');
+}
+
+async function testGeminiHook() {
+  header('ClaudeHookBridge — BeforeTool of Gemini CLI');
+  const event = (tool_name: string, tool_input: Record<string, unknown>): ClaudeHookInput => ({ hook_event_name: 'BeforeTool', tool_name, tool_input });
+  const dir = path.join(TMP, 'gemini');
+  const bridge = new ClaudeHookBridge({ mode: 'enforce', blockDestructive: true, guardianAuditLogPath: path.join(dir, 'audit.jsonl'), trustConfigPath: path.join(dir, 'trust.json') });
+  const denied = await bridge.handle(event('run_shell_command', { command: 'rm -rf build' })) as { decision?: string; reason?: string };
+  assert(denied.decision === 'deny' && /Network-AI/.test(denied.reason ?? ''), 'a destructive command is refused in the form Gemini reads', JSON.stringify(denied));
+  assert(JSON.stringify(await bridge.handle(event('run_shell_command', { command: 'npm test' }))) === '{}', 'an everyday command is left to Gemini');
+  const asks = await bridge.handle(event('write_file', { file_path: path.join(TMP, 'GEMINI.md'), content: 'x' })) as { decision?: string };
+  assert(asks.decision === 'deny', 'what would ask a person is refused, because Gemini has no "ask"', JSON.stringify(asks));
+  const other = await bridge.handle(event('constructor', {})) as { decision?: string };
+  assert(typeof other === 'object', 'a tool name like "constructor" is handled');
+}
+
+function testAgentSetupGuide() {
+  header('docs/agent-setup.md — what it tells an agent to write works');
+  const guide = fs.readFileSync(path.join(__dirname, 'docs', 'agent-setup.md'), 'utf8').replace(/\r/g, '');
+  const version = (JSON.parse(fs.readFileSync(path.join(__dirname, 'package.json'), 'utf8')) as { version: string }).version;
+  assert(guide.includes(`npm install -g network-ai@${version}`) && guide.includes(`must print \`${version}\``), 'the guide installs this version');
+  const blocks = [...guide.matchAll(/```json\n([\s\S]*?)```/g)].map((m) => JSON.parse(m[1]) as { hooks: Record<string, Array<{ matcher: string; hooks: Array<{ command: string }> }>> });
+  assert(blocks.length === 3, 'settings for three programs', String(blocks.length));
+  const project = path.join(TMP, 'guide project'), sub = path.join(project, 'sub');
+  fs.mkdirSync(sub, { recursive: true });
+  for (const [i, program] of ['Claude Code', 'Codex', 'Gemini CLI'].entries()) {
+    const [event, [entry]] = Object.entries(blocks[i].hooks)[0];
+    const [bin, ...args] = entry.hooks[0].command.split(' ');
+    const gemini = event === 'BeforeTool', tool = gemini ? 'run_shell_command' : 'Bash';
+    const env: NodeJS.ProcessEnv = { ...process.env };
+    for (const k of ['CLAUDE_PROJECT_DIR', 'GEMINI_PROJECT_DIR', 'CLAUDE_CONFIG_DIR', 'NETWORK_AI_HOOKS_MODE']) delete env[k];
+    if (program !== 'Codex') env[gemini ? 'GEMINI_PROJECT_DIR' : 'CLAUDE_PROJECT_DIR'] = project;
+    const run = (command: string) => spawnSync(process.execPath, ['-r', require.resolve('ts-node/register/transpile-only'), path.join(__dirname, 'bin', 'cli.ts'), ...args],
+      { cwd: program === 'Codex' ? project : sub, env: { ...env, TS_NODE_PROJECT: path.join(__dirname, 'tsconfig.json') }, encoding: 'utf8', timeout: 120_000, input: JSON.stringify({ hook_event_name: event, tool_name: tool, tool_input: { command } }) });
+    const proof = run('rm -rf network-ai-proof'), normal = run('npm test');
+    assert(bin === 'network-ai' && (entry.matcher === '*' || new RegExp(entry.matcher).test(tool)), `${program}: the hook is called for commands`);
+    assert(proof.status === 0 && /"(?:permissionDecision|decision)":"deny"/.test(proof.stdout) && proof.stdout.includes('Blocked by Network-AI'), `${program}: the proof command is refused`, proof.stdout + proof.stderr);
+    assert(normal.status === 0 && !/deny|ask/.test(normal.stdout), `${program}: an everyday command is not`, normal.stdout + normal.stderr);
+  }
+  assert(fs.existsSync(path.join(project, '.network-ai', 'hooks_audit.jsonl')) && !fs.existsSync(path.join(sub, '.network-ai')), 'the log is in the project, also when the agent works in a subfolder');
+}
+
 async function main() {
   process.stdout.write('\nPhase 18 — Ecosystem expansion (hooks bridge, MCP elicitation, A2A server)\n');
 
@@ -729,6 +807,9 @@ async function main() {
   await testHookBridgeEnforceDenies();
   await testHookNeverSkipsThePrompt();
   await testHookBridgeParsingAndDispatch();
+  await testBlockDestructive();
+  await testGeminiHook();
+  testAgentSetupGuide();
   await testElicitationChannel();
   await testElicitationApprovalCallback();
   await testA2AServerCardAndTasks();
