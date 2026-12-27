@@ -894,7 +894,7 @@ npm run owasp:evidence                # Regenerate docs/owasp-evidence.md
 | `test-adversarial.ts` | 67 | Compromised-agent attacks: manipulating other agents (impersonation, replay, re-addressing, injected messages, revoked agents), evading permissions (stolen or guessed capability handles, flooding, forged or revoked leases, bypass flags in nested arguments, MCP allowlist bypasses), modifying its own governance (guarded-path tricks, self-approval, agent-signed policy, loosening limits) |
 | `test-owasp.ts` | 33 | OWASP Agentic Top 10 evidence: every risk cites at least 3 real tests, every cited test exists in a registered suite, `docs/owasp-evidence.md` shows them all passing |
 | `test-ai-detector.ts` | 209 | AI detector: recognizing tools, connections, and startup programs; what is new since the last check; findings marked as yours; what is never reported |
-| `test-host-guard.ts` | 80 | Alarm and emergency stop: settings, the administrator step, what touched a trap file, changed instructions, stop and undo; the real setup on Windows runs in its own workflow |
+| `test-host-guard.ts` | 81 | Alarm and emergency stop: settings, the administrator step, what touched a trap file, changed instructions, stop and undo; the real setup on Windows runs in its own workflow |
 | `test.ts` | 40 | Core orchestrator smoke tests |
 
 ---

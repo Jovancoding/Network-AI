@@ -27,13 +27,16 @@ function throws(fn: () => unknown): boolean { try { fn(); return false; } catch 
 const WINDOWS = process.platform === 'win32';
 const root = fs.mkdtempSync(path.join(os.tmpdir(), 'nai-guard-'));
 
+/** Outside the code that uses them, so that nobody has to wonder about the time between a look and a use. */
+const there = (file: string): boolean => fs.existsSync(file);
+
 /** Windows PowerShell on Windows, `pwsh` elsewhere, or null. */
 const shell = ((): string | null => {
   const exe = WINDOWS ? path.join(process.env['SystemRoot'] ?? 'C:\\Windows', 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe') : process.env['NETWORK_AI_TEST_PWSH'] ?? 'pwsh';
   return spawnSync(exe, ['-NoProfile', '-Command', 'exit 0']).status === 0 ? exe : null;
 })();
 function ps(script: string): { code: number | null; out: string; err: string } {
-  const r = spawnSync(shell!, ['-NoLogo', '-NoProfile', '-NonInteractive', '-OutputFormat', 'Text', '-EncodedCommand', Buffer.from(`$ProgressPreference = 'SilentlyContinue'\n${script}`, 'utf16le').toString('base64')], { encoding: 'utf8', timeout: 180_000 });
+  const r = spawnSync(shell!, ['-NoLogo', '-NoProfile', '-NonInteractive', '-OutputFormat', 'Text', '-EncodedCommand', Buffer.from(`$ProgressPreference = 'SilentlyContinue'\n${WINDOWS ? "$env:PSModulePath = $PSHOME + '\\Modules'\n" : ''}${script}`, 'utf16le').toString('base64')], { encoding: 'utf8', timeout: 180_000 });
   return { code: r.status, out: (r.stdout ?? '').trim(), err: (r.stderr ?? '').trim() };
 }
 
@@ -165,7 +168,8 @@ $at = (Get-Date -Date '2026-12-27T10:00:00').AddMinutes(5).ToUniversalTime()`;
 
   const count = path.join(root, 'instructions.json');
   const hidden = (): ReturnType<typeof look> => { const r = ps(lib(`function Start-GuardTask($n) { }\nfunction Get-FileMark($p) { 'unreadable' }\nFind-Changes ([pscustomobject]@{ instructions = @('${watched}') })`)); if (r.code !== 0) process.stdout.write(`    ${r.err}\n`); return fs.readdirSync(path.join(root, 'messages')).map((f) => { const p = path.join(root, 'messages', f); const m = JSON.parse(fs.readFileSync(p, 'utf8')); fs.unlinkSync(p); return m; }); };
-  assert(hidden().length === 0 && hidden().length === 0 && /closed to this check/.test(hidden()[0]?.changes[0]?.what ?? '') && hidden().length === 0, 'a file that stays closed to the check gives one message, at the third time');
+  const shut = [hidden(), hidden(), hidden(), hidden()];
+  assert(shut.map((m) => m.length).join('') === '0010' && /closed to this check/.test(shut[2]?.[0]?.changes[0]?.what ?? ''), 'a file that stays closed to the check gives one message, at the third time');
   fs.unlinkSync(count);
   if (!WINDOWS) {
     fs.writeFileSync(`${watched}.target`, 'a'); fs.symlinkSync(`${watched}.target`, watched); look();
@@ -203,6 +207,18 @@ ${body}`)).out.replace(/\s+/g, ' ');
     assert(swapped === 'True True True' && fs.existsSync(path.join(other, 'a.txt')), 'a link in place of the folder never leads the removal to another file', swapped);
     fs.rmdirSync(path.join(real, 'trap'));
   } else process.stdout.write('  The removal of trap files was left out: it needs Windows.\n');
+
+  // Events as Windows writes them: a second name for the trap file, and then a read under that name.
+  for (const f of fs.readdirSync(path.join(root, 'messages'))) fs.unlinkSync(path.join(root, 'messages', f));
+  const touches = ps(lib(`function Start-GuardTask($n) { }; function Get-CimInstance($c) { }; [IO.File]::Delete((Join-Path $Private 'cursor.json'))
+function E($n, $id, $data) { $x = '<Event><EventData>' + (@($data.Keys | ForEach-Object { '<Data Name="' + $_ + '">' + $data[$_] + '</Data>' }) -join '') + '</EventData></Event>'; $o = [pscustomobject]@{ RecordId = $n; Id = $id; TimeCreated = [DateTime]::Now; x = $x }; $o | Add-Member ScriptMethod ToXml { $this.x }; $o }
+$script:log = @((E 1 4664 @{ FileName = 'C:\\u\\t\\a.txt'; LinkName = 'C:\\u\\b.txt' }), (E 2 4663 @{ ObjectName = 'C:\\u\\else.txt'; ProcessName = 'C:\\x.exe'; ProcessId = '0x10' }))
+function Get-WinEvent { param($LogName, $MaxEvents, [switch]$Oldest, $FilterXPath) if (-not $FilterXPath) { return $script:log[-1] }; $n = [long]([regex]::Match($FilterXPath, 'EventRecordID>(\\d+)').Groups[1].Value); $script:log | Where-Object { $_.RecordId -gt $n } }
+$s = [pscustomobject]@{ installed = '2020-01-01T00:00:00.0000000Z'; ignore = @(); traps = @([pscustomobject]@{ path = 'C:\\u\\t\\a.txt'; folder = 'C:\\u\\t' }) }
+Find-Touches $s; $script:log += E 3 4663 @{ ObjectName = '\\Device\\HarddiskVolume3\\u\\b.txt'; ProcessName = 'C:\\x.exe'; ProcessId = '0x10' }; Find-Touches $s
+$m = @(Get-ChildItem -LiteralPath $Messages -Filter *.json | ForEach-Object { Read-Whole $_.FullName } | Sort-Object at); ($m | ForEach-Object { $_.file + '>' + $_.link + '>' + $_.program }) -join ' '`));
+  assert(touches.out === 'C:\\u\\t\\a.txt>C:\\u\\b.txt> C:\\u\\t\\a.txt>>C:\\x.exe', 'a second name for a trap file, and later reading it, raise the alarm', JSON.stringify(touches));
+  for (const f of fs.readdirSync(path.join(root, 'messages'))) fs.unlinkSync(path.join(root, 'messages', f));
 
   const net = (body: string): string => { const r = ps(lib(`
 $script:net = @(@{ InterfaceGuid = '{1}'; Name = 'Ethernet'; InterfaceDescription = 'e'; Status = 'Up'; InterfaceAdminStatus = 1 }, @{ InterfaceGuid = '{2}'; Name = 'Wi-Fi'; InterfaceDescription = 'w'; Status = 'Disconnected'; InterfaceAdminStatus = 1 }, @{ InterfaceGuid = '{3}'; Name = 'Old'; InterfaceDescription = 'o'; Status = 'Disabled'; InterfaceAdminStatus = 2 }) | ForEach-Object { [pscustomobject]$_ }
@@ -242,7 +258,7 @@ async function testLive(): Promise<void> {
   section('For real, on this computer');
   const folder = path.join(process.env['ProgramFiles']!, 'Network-AI Guard');
   const read = (body: string): string => { const r = ps(body); if (r.code !== 0 || r.err) process.stdout.write(`    ${r.err}\n`); return r.out; };
-  const audit = (): string => read("$f = [IO.Path]::GetTempFileName(); auditpol /backup /file:$f | Out-Null; @(Get-Content $f | Where-Object { $_ -match '0CCE921D' })[0]; [IO.File]::Delete($f)");
+  const audit = (): string => read("$f = [IO.Path]::Combine([IO.Path]::GetTempPath(), [Guid]::NewGuid().ToString('N') + '.csv'); auditpol /backup /file:$f | Out-Null; @(Get-Content $f | Where-Object { $_ -match '0CCE921D' })[0]; [IO.File]::Delete($f)");
   const adapters = (): string => read("(Get-NetAdapter | Sort-Object Name | ForEach-Object { $_.Name + '=' + $_.InterfaceAdminStatus }) -join ' '");
   const messages = (kind: string): Array<Record<string, unknown>> => fs.readdirSync(path.join(folder, 'messages')).filter((f) => f.endsWith('.json')).map((f) => JSON.parse(fs.readFileSync(path.join(folder, 'messages', f), 'utf8')) as Record<string, unknown>).filter((m) => m['kind'] === kind);
   const wait = async (test: () => boolean, seconds: number): Promise<boolean> => { for (let i = 0; i < seconds * 2; i++) { try { if (test()) return true; } catch { /* not there yet */ } await new Promise((r) => setTimeout(r, 500)); } return false; };
@@ -255,7 +271,7 @@ async function testLive(): Promise<void> {
   try {
     const said = await setUpAlarm({ watch: [watched] }, '0.0.0-test');
     const traps = said.split(/\r?\n/).filter((l) => /^ {2}[A-Z]:\\/.test(l)).map((l) => l.trim());
-    assert(traps.length === 3 && traps.every((t) => fs.existsSync(t)), 'setup makes three trap files', said);
+    assert(traps.length === 3 && traps.every(there), 'setup makes three trap files', said);
     assert(alarmStatus().on && alarmStatus().problems === 0, 'the status is on, without problems', JSON.stringify(alarmStatus()));
     assert(!JSON.stringify(alarmStatus()).includes(path.basename(traps[0]!)), 'the status does not give the names away');
     assert(/,[13]\s*$/.test(audit()), 'file auditing is on', audit());
@@ -263,9 +279,9 @@ async function testLive(): Promise<void> {
     assert(!/;;;(?:BU|WD|AU|IU)\)/.test(rights[0] ?? '') && /;0x1200a9;;;BU\)/.test(rights[1] ?? ''), 'other programs can read the script and nothing in the private folder', rights.join(' | '));
     let twice = '';
     try { await setUpAlarm({}, '0.0.0-test'); } catch (e) { twice = (e as Error).message; }
-    assert(/already set up/.test(twice) && fs.existsSync(traps[0]!), 'a second setup is refused and breaks nothing', twice);
+    assert(/already set up/.test(twice) && there(traps[0]!), 'a second setup is refused and breaks nothing', twice);
 
-    fs.statSync(traps[0]!);
+    read(`(Get-Item -LiteralPath '${traps[0]}' -Force).Length`);
     fs.readdirSync(path.dirname(traps[0]!));
     await new Promise((r) => setTimeout(r, 8_000));
     assert(messages('trap').length === 0, 'looking at the folder raises no alarm', JSON.stringify(messages('trap')));
@@ -279,7 +295,9 @@ async function testLive(): Promise<void> {
 
     // Ways around the name of the file.
     fs.linkSync(traps[1]!, path.join(root, 'other-name.txt'));
-    assert(await wait(() => messages('trap').some((x) => x['file'] === traps[1]), 60), 'a second name for a trap file raises the alarm');
+    assert(await wait(() => messages('trap').some((x) => x['file'] === traps[1]), 60), 'a second name for a trap file raises the alarm', read("@(Get-WinEvent -LogName Security -MaxEvents 300 | Where-Object { $_.Id -in 4663, 4664 } | Select-Object -First 5 | ForEach-Object { $_.ToXml() }) -join ' '"));
+    fs.readFileSync(path.join(root, 'other-name.txt'));
+    assert(await wait(() => messages('trap').some((x) => x['file'] === traps[1] && x['pid'] === process.pid), 60), 'reading it under that name raises the alarm with the program', JSON.stringify(messages('trap')));
     const folder2 = path.dirname(traps[2]!);
     fs.renameSync(folder2, `${folder2}-x`); fs.renameSync(`${folder2}-x`, folder2);
     assert(await wait(() => messages('trap').some((x) => x['file'] === traps[2]), 60), 'so does renaming its folder');
@@ -316,7 +334,7 @@ async function testLive(): Promise<void> {
     assert(/left alone/.test(said) && /Switched on again/.test(said), 'the removal names a trap file that was changed and the connections it switched on', said);
   }
   assert(!fs.existsSync(folder), 'the removal deletes its folder');
-  assert(audit() === auditBefore, 'file auditing is as before', audit());
+  assert(/0CCE921D/i.test(auditBefore) && audit() === auditBefore, 'file auditing is as before', audit());
   assert(adapters() === netBefore, 'the connections are as before', adapters());
   assert(read("$s = New-Object -ComObject 'Schedule.Service'; $s.Connect(); try { [void]$s.GetFolder('\\Network-AI Guard'); 'there' } catch { 'gone' }") === 'gone', 'the tasks are gone');
   assert(!fs.existsSync(path.join(process.env['PUBLIC']!, 'Desktop', 'Emergency stop.lnk')), 'the shortcuts are gone');
@@ -343,6 +361,7 @@ Start-Process -FilePath '${shell}' -Credential $c -LoadUserProfile -WorkingDirec
 try { Add-LocalGroupMember -SID 'S-1-5-32-545' -Member 'nai-plain' } catch { }
 [void][IO.Directory]::CreateDirectory('${shared}'); & icacls '${shared}' /grant '*S-1-1-0:(OI)(CI)F' | Out-Null
 (Get-LocalUser 'nai-plain').SID.Value`);
+    if (made.code !== 0 || made.err) process.stdout.write(`    ${made.err}\n`);
     const sid = made.out.split(/\r?\n/).pop() ?? '';
     const home = run(`[IO.File]::WriteAllText('${answer}', $env:USERPROFILE)`);
     const script = path.join(root, 'plain.ps1');

@@ -113,7 +113,7 @@ function Install-Tasks($sid) {
   $folder = $s.GetFolder('\').CreateFolder($TaskFolder, 'D:P(A;;FA;;;BA)(A;;FA;;;SY)(A;;GRGX;;;' + $sid + ')')
   $windows = '<UserId>S-1-5-18</UserId><RunLevel>HighestAvailable</RunLevel>'
   $person = '<UserId>' + $sid + '</UserId><LogonType>InteractiveToken</LogonType><RunLevel>LeastPrivilege</RunLevel>'
-  $query = '<QueryList><Query Id="0" Path="Security"><Select Path="Security">*[System[(EventID=4663)]]</Select></Query></QueryList>'
+  $query = '<QueryList><Query Id="0" Path="Security"><Select Path="Security">*[System[(EventID=4663 or EventID=4664)]]</Select></Query></QueryList>'
   $onEvent = '<EventTrigger><Enabled>true</Enabled><Subscription>' + [Security.SecurityElement]::Escape($query) + '</Subscription></EventTrigger>'
   $start = [DateTime]::Now.AddMinutes(-1).ToString('s')
   $often = '<TimeTrigger><Repetition><Interval>PT5M</Interval></Repetition><StartBoundary>' + $start + '</StartBoundary><Enabled>true</Enabled></TimeTrigger><BootTrigger><Enabled>true</Enabled></BootTrigger>'
@@ -305,18 +305,24 @@ function Get-Chain($all, $id, $before) {
   , $chain
 }
 
+# Windows writes the drive of a file in more than one way. All trap files are on one drive.
+function Get-Key($path) { ($path -replace '^(\\Device\\[^\\]+|(\\\\\?\\|\\\?\?\\)?[A-Za-z]:)', '').ToLowerInvariant() }
+
 function Find-Touches($state) {
-  $traps = @{}; foreach ($t in @($state.traps)) { $traps[$t.path.ToLowerInvariant()] = $t.path; $traps[$t.folder.ToLowerInvariant()] = $t.path }
+  $traps = @{}; foreach ($t in @($state.traps)) { $traps[(Get-Key $t.path)] = $t.path; $traps[(Get-Key $t.folder)] = $t.path }
   $cursorFile = Join-Path $Private 'cursor.json'
   $cursor = Read-Whole $cursorFile
   $last = if ($cursor) { [long]$cursor.record } else { 0 }
+  # Second names that a program gave to a trap file. Reading one of them is reading the trap file.
+  $links = @(); if ($cursor) { $links = @($cursor.links | Where-Object { $_ }) }
+  foreach ($l in $links) { $traps[(Get-Key $l.name)] = $l.file }
   $newest = Get-WinEvent -LogName Security -MaxEvents 1 -ErrorAction SilentlyContinue
   if ($newest -and $newest.RecordId -lt $last) { $last = 0 }   # the log was started again
   $since = [DateTime]::Parse($state.installed, $null, 'RoundtripKind')
   $seen = @{}
   $waited = $false
   for ($round = 0; $round -lt 100; $round++) {
-    $events = @(Get-WinEvent -LogName Security -Oldest -MaxEvents 2000 -FilterXPath ('*[System[(EventID=4663) and (EventRecordID>' + $last + ')]]') -ErrorAction SilentlyContinue)
+    $events = @(Get-WinEvent -LogName Security -Oldest -MaxEvents 2000 -FilterXPath ('*[System[(EventID=4663 or EventID=4664) and (EventRecordID>' + $last + ')]]') -ErrorAction SilentlyContinue)
     $all = $null
     foreach ($e in $events) {
       $last = $e.RecordId
@@ -324,19 +330,23 @@ function Find-Touches($state) {
       $d = @{}; foreach ($x in ([xml]$e.ToXml()).Event.EventData.Data) { $d[$x.Name] = $x.'#text' }
       $object = [string]$d['ObjectName']
       if ($object.Contains('~')) { try { $object = [IO.Path]::GetFullPath($object) } catch { } }   # the short form of a name
-      if (-not $object -or -not $traps.ContainsKey($object.ToLowerInvariant())) { continue }
+      $link = ''
+      if ($e.Id -eq 4664) { $object = [string]$d['FileName']; $link = [string]$d['LinkName'] }
+      if (-not $object -or -not $traps.ContainsKey((Get-Key $object))) { continue }
+      $file = $traps[(Get-Key $object)]
+      if ($link) { $traps[(Get-Key $link)] = $file; $links = @(@($links) + @{ name = $link; file = $file } | Select-Object -Last 500) }
       $program = [string]$d['ProcessName']
       if (Test-Ignored $program $state.ignore) { continue }
       $id = 0; try { $id = [int][Convert]::ToInt64([string]$d['ProcessId'], 16) } catch { }
-      $key = '' + $id + '|' + $program + '|' + $object.ToLowerInvariant()
+      $key = '' + $id + '|' + $program + '|' + $object.ToLowerInvariant() + '|' + $link
       if ($seen[$key]) { continue }
       $seen[$key] = $true
       if (-not $all) { $all = @(Get-CimInstance Win32_Process) }
       $chain = Get-Chain $all $id $e.TimeCreated.ToUniversalTime()
       if ($chain.Count -gt 0 -and $program -and $chain[0].path -and $chain[0].path -ne $program) { $chain = @() }
-      Send-Message 'trap' ([ordered]@{ file = $traps[$object.ToLowerInvariant()]; program = $program; pid = $id; user = [string]$d['SubjectUserName']; touchedAt = $e.TimeCreated.ToUniversalTime().ToString('o'); chain = @($chain) })
+      Send-Message 'trap' ([ordered]@{ file = $file; link = $link; program = $program; pid = $id; user = [string]$d['SubjectUserName']; touchedAt = $e.TimeCreated.ToUniversalTime().ToString('o'); chain = @($chain) })
     }
-    Write-Whole $cursorFile @{ record = $last }
+    Write-Whole $cursorFile @{ record = $last; links = @($links) }
     # One more look after a moment: the task is not started again while it runs.
     if ($events.Count -eq 0) { if ($waited) { break }; $waited = $true; Start-Sleep -Milliseconds 1500 }
   }
@@ -641,7 +651,7 @@ function Format-Message($m) {
   $n = [Environment]::NewLine
   switch ($m.kind) {
     'trap' {
-      $who = if ($m.program) { [IO.Path]::GetFileName($m.program) + $n + '    Place: ' + $m.program } else { 'Windows itself, or another computer in your network' }
+      $who = if ($m.link) { 'Windows does not say which. It gave the file a second name:' + $n + '    ' + $m.link } elseif ($m.program) { [IO.Path]::GetFileName($m.program) + $n + '    Place: ' + $m.program } else { 'Windows itself, or another computer in your network' }
       $chain = @($m.chain)
       $t = 'A TRAP FILE WAS TOUCHED, ' + (Format-Time $m.touchedAt) + $n + '    Program: ' + $who + $n + '    File: ' + $m.file
       if ($chain.Count -gt 1) { $t += $n + '    Started by: ' + ((@($chain | Select-Object -Skip 1) | ForEach-Object { $_.name }) -join ', then ') }

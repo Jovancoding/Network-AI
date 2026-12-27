@@ -23,7 +23,7 @@ To change the options, run `alarm off` and then `alarm on` again.
 
 ## The alarm
 
-Setup makes three files that look like passwords and keys. Their contents are random and open nothing. When a program reads, changes, or deletes one, Windows records it, and a window shows the program, its place, and what started it. The names are different on every computer, because this code is public.
+Setup makes three files that look like passwords and keys. Their contents are random and open nothing. When a program reads, changes, or deletes one, Windows records it, and a window shows the program, its place, and what started it. The same happens when a program gives one a second name, but Windows does not say which program did that. Reading the file under that name shows the program again. The names are different on every computer, because this code is public.
 
 **Do not open the trap files yourself,** and do not tell an AI tool their names. A program that searches your whole user folder also finds them. That is a real alarm, even when you asked for the search.
 
