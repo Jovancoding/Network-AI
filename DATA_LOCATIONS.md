@@ -29,6 +29,17 @@ All paths are relative to the **data directory** (default: `./data/`, override w
 |---|---|---|---|---|
 | `~/.network-ai/ai-detector.json` (or `--state <file>`) | `network-ai detect`, `detectAi()` | What earlier checks saw, and what you marked as yours. Mode 0600. Not written with `--no-save`. | Sensitive | No (startup commands only as hashes; a weak password in one could be guessed from them) |
 
+## Alarm and emergency stop (Windows, outside your project)
+
+Created only by `network-ai alarm on`, and deleted by `network-ai alarm off`.
+
+| File / Directory | Created by | Purpose | Data class | Contains secrets? |
+|---|---|---|---|---|
+| `C:\Program Files\Network-AI Guard\` | `network-ai alarm on` | The script, its status, and one file per message (program, path, time). Everyone can read it, only administrators can change it. | Sensitive | No |
+| `C:\Program Files\Network-AI Guard\private\` | `network-ai alarm on` | Names of the trap files, hashes of instruction files, and the list for the undo. Administrators only. | Sensitive | No |
+| Three new folders in your user folder | `network-ai alarm on` | Trap files | Public | No (random text that opens nothing) |
+| `%LOCALAPPDATA%\network-ai-guard-seen.txt` | The alarm window | Which messages you closed. Stays after `alarm off`. | Public | No |
+
 ## Perpetual Runtime (`data/perpetual/` and audit files)
 
 Created only when the operator uses the opt-in Perpetual Runtime (`network-ai perpetual …`). Keep everything under `data/perpetual/` outside the agents' writable paths — it is on the default guarded-path list.

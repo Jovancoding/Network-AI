@@ -288,6 +288,10 @@ network-ai incident verify --bundle evidence/ --pub op.pub   # check signature, 
 
 `network-ai detect` reports the AI tools on a Windows or Linux computer, the programs connected to AI services, and what was added to startup since the last check. It only looks, and changes no program and no setting. It cannot find every AI: an empty report means that nothing known was found. See [docs/ai-detector.md](docs/ai-detector.md).
 
+### 🚨 Alarm and emergency stop (Windows)
+
+For programs that do not go through Network-AI. `network-ai alarm on` places a few trap files that nobody should open, and a window tells you which program touched one, or that the instructions of an AI tool changed. The **Emergency stop** on the desktop cuts the internet at once and lets you choose programs to close. `network-ai alarm off` takes everything back. A program with administrator rights can switch it off. See [docs/host-guard.md](docs/host-guard.md).
+
 ## ⚡ Try in 60 Seconds
 
 ```bash
@@ -645,6 +649,8 @@ network-ai auth token my-bot --resource blackboard
 | `network-ai env` | Environment management — init, list, chain, diff, promote, backup, restore |
 | `network-ai doctor` | Self-diagnostics — validate data dir, env routing, audit log, WAL, kill-switch, MCP secret |
 | `network-ai inspect <key>` | Inspect a blackboard key — value, metadata, pending history, audit trail |
+| `network-ai alarm` | Windows: trap-file alarm and changed-instructions messages — on, off, status, list |
+| `network-ai emergency-stop` | Windows: cut the internet and choose programs to close; `undo` |
 | `network-ai pause` / `resume` | Kill switch — write/remove `SYSTEM_PAUSED` sentinel |
 | `network-ai perpetual` | Perpetual Runtime — keygen, sign-policy, authority, proxy, sentry, status, pause, resume, revoke, tighten, install-policy, sign-guarded, sign-budget, snapshot, rollback, doctor, checkpoint, tripwires, sign-capability-eval, capability-eval, seccomp-profile, supervisor |
 
@@ -888,6 +894,7 @@ npm run owasp:evidence                # Regenerate docs/owasp-evidence.md
 | `test-adversarial.ts` | 67 | Compromised-agent attacks: manipulating other agents (impersonation, replay, re-addressing, injected messages, revoked agents), evading permissions (stolen or guessed capability handles, flooding, forged or revoked leases, bypass flags in nested arguments, MCP allowlist bypasses), modifying its own governance (guarded-path tricks, self-approval, agent-signed policy, loosening limits) |
 | `test-owasp.ts` | 33 | OWASP Agentic Top 10 evidence: every risk cites at least 3 real tests, every cited test exists in a registered suite, `docs/owasp-evidence.md` shows them all passing |
 | `test-ai-detector.ts` | 209 | AI detector: recognizing tools, connections, and startup programs; what is new since the last check; findings marked as yours; what is never reported |
+| `test-host-guard.ts` | 80 | Alarm and emergency stop: settings, the administrator step, what touched a trap file, changed instructions, stop and undo; the real setup on Windows runs in its own workflow |
 | `test.ts` | 40 | Core orchestrator smoke tests |
 
 ---

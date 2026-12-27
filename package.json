@@ -72,6 +72,7 @@
     "test:mcp-influence": "ts-node test-mcp-influence.ts",
     "test:legacy-shield": "ts-node test-legacy-shield.ts",
     "test:ai-detector": "ts-node test-ai-detector.ts",
+    "test:host-guard": "ts-node test-host-guard.ts",
     "test:defence": "ts-node test-defence.ts",
     "test:adversarial": "ts-node test-adversarial.ts",
     "test:owasp": "ts-node test-owasp.ts",

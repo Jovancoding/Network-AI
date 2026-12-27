@@ -20,6 +20,7 @@ import { LockedBlackboard } from '../lib/locked-blackboard';
 import { AuthGuardian } from '../index';
 import { FederatedBudget } from '../lib/federated-budget';
 import { EnvironmentManager } from '../lib/env-manager';
+import { alarmStatus, emergencyStop, listAlarm, removeAlarm, setUpAlarm, undoEmergencyStop } from '../lib/host-guard';
 import { detectAi, formatDetectorReport, trustDetected, untrustDetected } from '../lib/ai-detector';
 import { ClaudeHookBridge } from '../lib/claude-hooks';
 import { isLoopbackHost } from '../lib/http-guards';
@@ -1018,6 +1019,76 @@ detectCmd.command('untrust <id>')
       return die(err instanceof Error ? err.message : String(err));
     }
   });
+
+// ── alarm and emergency-stop (Windows) ─────────────────────────────────────────
+
+const collectValues = (value: string, before: string[]): string[] => [...before, value];
+const ADMIN_NOTE = 'Windows now asks for administrator rights. Look at the window it opens.';
+
+/** Runs one step of the host guard and reports it like the other commands. */
+async function guardStep(cmd: Command, step: () => Promise<string>, done: string): Promise<void> {
+  const g = cmd.optsWithGlobals<{ json?: boolean }>();
+  try {
+    if (!g.json && process.platform === 'win32') console.error(ADMIN_NOTE);
+    const said = await step();
+    print(g.json ? { ok: true, message: said || done } : said || done, g.json === true);
+  } catch (err) {
+    return die(err instanceof Error ? err.message : String(err));
+  }
+}
+
+const alarmCmd = program.command('alarm')
+  .description('Alarm with trap files, and messages when instructions of AI tools change (Windows)');
+
+alarmCmd.command('on')
+  .description('Set up the alarm and the emergency stop. Windows asks for administrator rights')
+  .option('--ignore <program>', 'full path of a program that may open the trap files, such as a backup program (repeatable)', collectValues, [])
+  .option('--keep <program>', 'program that the emergency stop never closes: a full path, or a name such as Tool.exe (repeatable)', collectValues, [])
+  .option('--watch <file>', 'full path of another instruction file to watch (repeatable)', collectValues, [])
+  .action(async (opts: { ignore: string[]; keep: string[]; watch: string[] }, cmd: Command) =>
+    guardStep(cmd, () => setUpAlarm(opts, pkg.version), 'The alarm is on. The administrator window showed the trap files.'));
+
+alarmCmd.command('off')
+  .description('Remove the alarm and the emergency stop, and put the Windows setting back')
+  .action(async (_opts: object, cmd: Command) => guardStep(cmd, removeAlarm, 'Done. The administrator window showed the result.'));
+
+alarmCmd.command('list')
+  .description('Show the trap files and any problems, in an administrator window')
+  .action(async (_opts: object, cmd: Command) => guardStep(cmd, listAlarm, 'The administrator window showed the list.'));
+
+alarmCmd.command('status')
+  .description('Show whether the alarm works')
+  .action((_opts: object, cmd: Command) => {
+    const g = cmd.optsWithGlobals<{ json?: boolean }>();
+    try {
+      const s = alarmStatus();
+      if (g.json) return print(s, true);
+      if (!s.on) return print('The alarm is off. Set it up with: network-ai alarm on', false);
+      console.log(`The alarm is on (${s.traps} trap files, ${s.instructions?.length ?? 0} instruction files, last check ${s.checked ?? 'unknown'}).`);
+      if (s.late) console.log('Warning: Windows has not run the check for more than 15 minutes. If the computer just started, look again in 5 minutes.');
+      if (s.problems) console.log(`Warning: the last check found ${s.problems} problem(s). Show them with: network-ai alarm list`);
+      if (s.stopped) console.log('The emergency stop is on. Undo it with: network-ai emergency-stop undo');
+    } catch (err) {
+      return die(err instanceof Error ? err.message : String(err));
+    }
+  });
+
+const stopCmd = program.command('emergency-stop')
+  .description('Cut the internet of this computer now, then choose programs to close (Windows, after "alarm on")')
+  .action(async (_opts: object, cmd: Command) => {
+    const g = cmd.optsWithGlobals<{ json?: boolean }>();
+    try {
+      await emergencyStop();
+      const text = 'The emergency stop was started. Its window shows the result.';
+      print(g.json ? { ok: true, message: text } : text, g.json === true);
+    } catch (err) {
+      return die(err instanceof Error ? err.message : String(err));
+    }
+  });
+
+stopCmd.command('undo')
+  .description('Switch the same internet connections on again. Windows asks for administrator rights')
+  .action(async (_opts: object, cmd: Command) => guardStep(cmd, undoEmergencyStop, 'Done. The administrator window showed the result.'));
 
 // ── inspect ───────────────────────────────────────────────────────────────────
 
