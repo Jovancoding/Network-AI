@@ -1,0 +1,43 @@
+name: TEMP race
+
+"on":
+  push:
+    branches: [claude/project-thread-7pc421]
+
+permissions:
+  contents: read
+
+jobs:
+  race:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        node-version: [20, 22, 24]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce  # v6
+        with:
+          node-version: ${{ matrix.node-version }}
+          cache: 'npm'
+      - run: npm ci
+      - name: Remove a folder while a file is being written into it
+        run: |
+          cat > race.js <<'JS'
+          const fs = require('fs'), os = require('os'), path = require('path');
+          async function round(label, options) {
+            let errors = 0, n = 0; const end = Date.now() + 60000;
+            while (Date.now() < end) {
+              const d = fs.mkdtempSync(path.join(os.tmpdir(), 'race-'));
+              const w = fs.promises.appendFile(path.join(d, 'a.jsonl'), 'x').catch(() => {});
+              try { fs.rmSync(d, { recursive: true, force: true, ...options }); } catch (e) { errors++; if (errors === 1) console.log(label, e.code); }
+              await w; fs.rmSync(d, { recursive: true, force: true }); n++;
+            }
+            console.log(`${label}: ${errors} errors in ${n} rounds`);
+            return errors;
+          }
+          (async () => { await round('without retry', {}); process.exitCode = (await round('with retry', { maxRetries: 5, retryDelay: 200 })) ? 1 : 0; })();
+          JS
+          node race.js
+      - name: CLI tests, 30 times
+        run: for i in $(seq 30); do npx ts-node test-cli.ts > out.txt 2>&1 || { tail -20 out.txt; exit 1; }; done; tail -3 out.txt
