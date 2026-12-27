@@ -29,7 +29,8 @@
  */
 
 import type { MCPToolDefinition, BlackboardToolResult, IBlackboard } from './mcp-blackboard-tools';
-import type { McpLineage } from './mcp-blackboard-tools';
+import { materialWarning, type McpLineage } from './mcp-blackboard-tools';
+import { unwatched } from './caution';
 import type { LineageEntry } from './governance/lineage';
 import {
   ContextComposer,
@@ -227,6 +228,7 @@ export class ContextMcpTools {
     return {
       ok: true,
       tool: 'context_pack',
+      ...materialWarning(pack.included.map((i) => snapshot[i.key]), agentId),
       data: {
         text: pack.text,
         used_tokens: pack.usedTokens,
@@ -281,6 +283,7 @@ export class ContextMcpTools {
     return {
       ok: true,
       tool: 'blackboard_search',
+      ...materialWarning(results.map((r) => snapshot[r.key]), agentId),
       data: {
         mode: this.semantic ? 'semantic' : 'lexical',
         results,
@@ -304,9 +307,9 @@ export class ContextMcpTools {
 
   private _snapshot(agentId: string): Record<string, unknown> {
     if (this.blackboard.getScopedSnapshot) {
-      return this.blackboard.getScopedSnapshot(agentId);
+      return unwatched(() => this.blackboard.getScopedSnapshot!(agentId));
     }
-    return this.blackboard.getSnapshot();
+    return unwatched(() => this.blackboard.getSnapshot());
   }
 
   private _requireString(args: Record<string, unknown>, field: string): string {

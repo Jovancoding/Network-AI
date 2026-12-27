@@ -16,6 +16,7 @@ import {
   NamespaceViolationError,
   ValidationError,
 } from './errors';
+import { noticedEntry } from './caution';
 import { CONFIG } from './orchestrator-types';
 import { matchesSecret, secretDigest } from './server-guards';
 import { membersMerge, packValue, unpackValue, type PackedValue } from './plain-data';
@@ -160,6 +161,12 @@ export class SharedBlackboard {
    * @throws {@link ValidationError} if `key` is not a non-empty string
    */
   read(key: string): BlackboardEntry | null {
+    const entry = this.entry(key);
+    noticedEntry(entry);
+    return entry;
+  }
+
+  private entry(key: string): BlackboardEntry | null {
     if (!key || typeof key !== 'string') {
       throw new ValidationError('key must be a non-empty string');
     }
@@ -271,13 +278,19 @@ export class SharedBlackboard {
    * @param key - The entry key to check
    */
   exists(key: string): boolean {
-    return this.read(key) !== null;
+    return this.entry(key) !== null;
   }
 
   /**
    * Get a full snapshot of all blackboard entries.
    */
   getSnapshot(): Record<string, BlackboardEntry> {
+    const snapshot = this.allEntries();
+    for (const entry of Object.values(snapshot)) noticedEntry(entry);
+    return snapshot;
+  }
+
+  private allEntries(): Record<string, BlackboardEntry> {
     const raw = this.backend.getSnapshot();
     const normalized: Record<string, BlackboardEntry> = {};
     for (const [key, entry] of Object.entries(raw)) {
@@ -300,11 +313,12 @@ export class SharedBlackboard {
     if (!agentId || typeof agentId !== 'string') {
       throw new ValidationError('agentId must be a non-empty string');
     }
-    const full = this.getSnapshot();
+    const full = this.allEntries();
     const scoped: Record<string, BlackboardEntry> = {};
     for (const [key, entry] of Object.entries(full)) {
       if (this.canAccessKey(agentId, key)) {
         scoped[key] = entry;
+        noticedEntry(entry);
       }
     }
     return scoped;

@@ -14,6 +14,8 @@
 
 import { EventEmitter } from 'events';
 import type { MCPServerConnection, MCPTool } from '../adapters/mcp-adapter';
+import { hidingOrdersIn } from './hiding-orders';
+import { noticed, plainName } from './caution';
 import { PACKAGE_VERSION } from './package-version';
 import { requireProgram } from './program-path';
 import { scanToolResult, type ToolPinStore, type McpServerAllowList } from './defence/tool-supply-chain';
@@ -68,8 +70,10 @@ export interface MCPConsumerOptions {
    */
   pins?: ToolPinStore;
   /**
-   * Scan tool results for prompt-injection indicators: `'off'` (default),
-   * `'flag'` (emit `tool-result-flagged`), or `'block'` (also withhold the result).
+   * Scan tool results for prompt-injection indicators: `'flag'` (default) emits
+   * `tool-result-flagged`, and puts an agent that calls the tool during a task
+   * of `SwarmOrchestrator` under caution when the result looks like an attack;
+   * `'block'` also withholds the result; `'off'` does not check.
    */
   resultScan?: 'off' | 'flag' | 'block';
   /** Shield used for result scanning (default: a new PromptInjectionShield). */
@@ -275,7 +279,7 @@ export class MCPToolConsumer extends EventEmitter implements MCPServerConnection
     this.callTimeoutMs = options.callTimeoutMs ?? 30_000;
     this.prefix = options.prefix ?? 'mcp';
     this.pins = options.pins;
-    this.resultScan = options.resultScan ?? 'off';
+    this.resultScan = options.resultScan ?? 'flag';
     this.shield = options.shield ?? new PromptInjectionShield();
   }
 
@@ -409,10 +413,16 @@ export class MCPToolConsumer extends EventEmitter implements MCPServerConnection
   /** Apply the result-scan policy to `scanned`; withhold `result` in block mode. */
   private screenResult(name: string, result: ToolCallResult, scanned: unknown): ToolCallResult {
     if (this.resultScan === 'off') return result;
-    const scan = scanToolResult(scanned, this.shield);
-    if (scan.safe) return result;
-    this.emit('tool-result-flagged', { tool: name, ...scan });
-    if (this.resultScan !== 'block') return result;
+    const text = withoutMedia(scanned);
+    const found = scanToolResult(scanned, this.shield);
+    const hiding = hidingOrdersIn(text);
+    const scan = hiding.length === 0 ? found : { ...found, safe: false, matchedRules: [...found.matchedRules, ...hiding] };
+    if (!scan.safe) this.emit('tool-result-flagged', { tool: name, ...scan });
+    if (scan.safe || this.resultScan !== 'block') {
+      // The agent gets it. This check also counts what is too long to be checked.
+      noticed(text, `the result of the tool ${plainName(name)}`);
+      return result;
+    }
     return {
       content: [{ type: 'text', text: `Tool result withheld: prompt-injection indicators (${scan.matchedRules.join(', ')})` }],
       isError: true,
@@ -441,4 +451,11 @@ export class MCPToolConsumer extends EventEmitter implements MCPServerConnection
   getPrefix(): string {
     return this.prefix;
   }
+}
+
+/** A tool result without the encoded data of its images and sounds. */
+function withoutMedia(result: unknown): unknown {
+  const content = (result as { content?: unknown } | null | undefined)?.content;
+  if (!Array.isArray(content)) return result;
+  return { ...(result as object), content: content.map((part: unknown) => (['image', 'audio'].includes(String((part as { type?: unknown } | null)?.type)) ? { ...(part as object), data: '' } : part)) };
 }

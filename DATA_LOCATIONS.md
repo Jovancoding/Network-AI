@@ -28,6 +28,7 @@ All paths are relative to the **data directory** (default: `./data/`, override w
 | File / Directory | Created by | Purpose | Data class | Contains secrets? |
 |---|---|---|---|---|
 | `~/.network-ai/ai-detector.json` (or `--state <file>`) | `network-ai detect`, `detectAi()` | What earlier checks saw, and what you marked as yours. Mode 0600. Not written with `--no-save`. | Sensitive | No (startup commands only as hashes; a weak password in one could be guessed from them) |
+| `~/.network-ai/approved_skills.json` (or `--state <file>`) | `network-ai skills approve`, `SkillApprovals` | The skills that you approved: their folders, file names, and SHA-256 hashes. Mode 0600. Removed by `network-ai skills reset`. | Sensitive | No |
 
 ## Alarm and emergency stop (Windows, outside your project)
 

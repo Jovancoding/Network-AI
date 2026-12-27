@@ -80,6 +80,8 @@ or hijack another agent's goal.
 - `PromptInjectionShield` checks the instruction of every task of `delegate_task` and `spawn_parallel_agents` before the agent gets it, and refuses it when it looks like an attack. An attack in `constraints` or `expectedOutput` is refused too; phrases that are normal in orders, such as `Never print the password`, are only reported.
 - `context` is material, such as a document. When it looks like it holds orders, the agent gets it unchanged, with a warning (`handoff.contextWarning`), and an event names the field. With `contextCheck: 'block'`, and always with `ASI_STRICT_MODE=enforce`, the task is refused. Adapters that do not pass the warning on: handle the event, or use `block`.
 - After such a warning the agent is under caution until the task ends: its commands and file changes through `AgentRuntime` need a person's approval, and `AuthGuardian` refuses its requests. `caution: 'always'` does this for every task with context. It covers actions through these classes in the same process, not tools an agent uses directly.
+- The same caution starts when the agent reads a text that looks like an attack while it works: a blackboard entry, the result of another agent, or the result of an MCP tool (`MCPToolConsumer`). The approval request names the source, such as `blackboard entry mail:1, written by reader`, and the id of the text. After a person has read the text, `markTextChecked(id)` ends the caution for it, until it changes. An agent in another program that reads the blackboard through the MCP server gets a warning with the answer (`warning`), and no caution.
+- Orders to hide something from the people or systems that watch, to switch off alerts, or to copy a message everywhere count as an attack in material. In an instruction they do not, because a person may order that.
 - These checks know common wording only. They are a tripwire, not a boundary: limit what an agent may do with permissions, budgets, and approvals.
 - `_validate_context()` in Python scripts detects injection patterns before use.
 - SKILL.md warns operators: never store secrets in `data/`; clear `data/` between untrusted projects.
@@ -302,6 +304,8 @@ operators must address them at the infrastructure layer:
 | Link-safe file access (real-path containment, no reads through symbolic links, no writes through any link) | `lib/safe-fs.ts` | Adversary 3.2 |
 | Full-target deny/allow pattern matching (no truncation before the security decision — GHSA-743h-jr5x-mpcr) | `lib/claude-hooks.ts` | Adversary 3.2 |
 | Changes of instruction files, coding-agent settings, and git hooks ask a person | `lib/claude-hooks.ts` | Adversary 3.2, 3.3 |
+| Installing or changing skills asks a person; so does the use of a skill that is new or has changed since its approval (Claude Code, enforce mode) | `lib/claude-hooks.ts`, `lib/installed-skills.ts` | Adversary 3.2, 3.4 |
+| Text that looks like an attack puts the agent that reads it under caution | `lib/caution.ts`, `lib/material-watch.ts` | Adversary 3.3 |
 | Justification hardening | `lib/auth-guardian.ts` | Adversary 3.2, 3.3 |
 | BlackboardValidator schema | `lib/blackboard-validator.ts` | Adversary 3.3 |
 | InputSanitizer | `security.ts` | Adversary 3.3 |

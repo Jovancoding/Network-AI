@@ -147,7 +147,7 @@ npx ts-node examples/08-control-plane-stress-demo.ts
 
 ## 10 · NemoClaw Sandbox Swarm
 
-No API key required. Three agents in isolated NVIDIA NemoClaw sandboxes with deny-by-default network policies.
+No API key required. Three agents in isolated NVIDIA NemoClaw sandboxes with deny-by-default network policies. The example simulates OpenShell. **The `NemoClawAdapter` does not work with the current OpenShell** (checked with 0.1.14, December 2026). OpenShell has changed its commands, so no sandbox starts and the agent does not run. An update of the adapter is planned.
 
 ```bash
 npx ts-node examples/10-nemoclaw-sandbox-swarm.ts

@@ -66,6 +66,8 @@
     "test:exact-text": "ts-node test-exact-text.ts",
     "test:task-material": "ts-node test-task-material.ts",
     "test:caution": "ts-node test-caution.ts",
+    "test:agent-reads": "ts-node test-agent-reads.ts",
+    "test:installed-skills": "ts-node test-installed-skills.ts",
     "test:approval-stop": "ts-node test-approval-stop.ts",
     "test:governance": "ts-node test-governance.ts",
     "test:influence": "ts-node test-influence.ts",

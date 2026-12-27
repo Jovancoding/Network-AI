@@ -22,7 +22,7 @@ import type {
   AdapterEventHandler,
   AdapterEventType,
 } from '../types/agent-adapter';
-import { passCaution } from '../lib/caution';
+import { noticedResult, passCaution, startsTask } from '../lib/caution';
 import { AdapterAlreadyRegisteredError, AdapterNotFoundError, ValidationError } from '../lib/errors';
 import { CircuitBreaker, CircuitOpenError } from '../lib/circuit-breaker';
 import type { CircuitBreakerConfig, CircuitState } from '../lib/circuit-breaker';
@@ -444,7 +444,11 @@ export class AdapterRegistry {
     payload: AgentPayload,
     context: AgentContext
   ): Promise<AgentResult> {
-    return passCaution(context?.agentId, agentId, () => this.route(agentId, payload, context));
+    const starts = startsTask(agentId);
+    const result = await passCaution(context?.agentId, agentId, () => this.route(agentId, payload, context));
+    // An agent that calls another one reads its result.
+    if (!starts) noticedResult(result, agentId, context?.agentId);
+    return result;
   }
 
   private async route(

@@ -32,7 +32,8 @@ import { SharedBlackboard } from './lib/shared-blackboard';
 import { AuthGuardian, type JustificationMode } from './lib/auth-guardian';
 import { checkInstruction, injectionMessage, instructionProblem } from './lib/instruction-limit';
 import { checkMaterial, contextCheckOf, cautionReason, contextWarning, type ContextCheck, type MaterialResult } from './lib/task-material';
-import { cautionFor, cautionSettingOf, passCaution, withCaution, type CautionSetting } from './lib/caution';
+import { cautionToPass, cautionSettingOf, noticedEntry, noticedResult, passCaution, runTask, suspiciousEntries, unwatched, type CautionSetting, type OnNoticed } from './lib/caution';
+import { MaterialWatch } from './lib/material-watch';
 import { attachRequest, detached, OriginalRequestStore, type OriginalRequest } from './lib/original-request';
 import { ExplainabilityTracer } from './lib/explainability';
 import type { DecisionCard, DecisionFactor } from './lib/explainability';
@@ -145,6 +146,10 @@ export class SwarmOrchestrator implements OpenClawSkill {
   private readonly requireOriginalRequest: boolean;
   private readonly contextCheck: ContextCheck;
   private readonly caution: CautionSetting;
+  /** Checks what agents read while they work, or `null` when that is off */
+  private readonly watch: MaterialWatch | null;
+  /** Kept also when nothing is checked, so that saving {@link checkedTexts} then loses none */
+  private readonly materialWatch: MaterialWatch;
   /** Root workspace path -- used as the parent for named board subdirectories */
   private _workspacePath: string;
 
@@ -171,10 +176,14 @@ export class SwarmOrchestrator implements OpenClawSkill {
       contextCheck?: ContextCheck;
       /**
        * Which tasks put their agent under caution until they end: `'flagged'` (default), those with a warning about
-       * their context; `'always'`, every task with context; `'off'`, none. Under caution, commands and file changes
-       * through {@link AgentRuntime} need approval, and requests to {@link AuthGuardian} are refused.
+       * their context, and those in which the agent reads a text that looks like an attack: a blackboard entry, a
+       * result of another agent, or a result of an MCP tool; `'always'`, also every task with context; `'off'`, none.
+       * Under caution, commands and file changes through {@link AgentRuntime} need approval, and requests to
+       * {@link AuthGuardian} are refused.
        */
       caution?: CautionSetting;
+      /** Ids of texts that a person has checked, from {@link SwarmOrchestrator.checkedTexts} of an earlier run */
+      checkedTexts?: readonly string[];
     }
   ) {
     if (workspacePath !== undefined && typeof workspacePath !== 'string') {
@@ -189,6 +198,9 @@ export class SwarmOrchestrator implements OpenClawSkill {
     this.requireOriginalRequest = options?.requireOriginalRequest ?? false;
     this.contextCheck = contextCheckOf(options?.contextCheck);
     this.caution = cautionSettingOf(options?.caution);
+    this.injectionShield = new PromptInjectionShield();
+    this.materialWatch = new MaterialWatch(this.injectionShield, options?.checkedTexts);
+    this.watch = this.contextCheck === 'off' || this.caution === 'off' ? null : this.materialWatch;
     this._workspacePath = workspacePath;
     this.blackboard = new SharedBlackboard(workspacePath);
     this.authGuardian = new AuthGuardian({
@@ -197,7 +209,6 @@ export class SwarmOrchestrator implements OpenClawSkill {
       justificationMode: options?.justificationMode,
     });
     this.adapters = adapterRegistry ?? new AdapterRegistry();
-    this.injectionShield = new PromptInjectionShield();
     this.taskDecomposer = new TaskDecomposer(this.blackboard, this.authGuardian, this.adapters, {
       systemToken: this.systemToken,
       injectionShield: this.injectionShield,
@@ -205,6 +216,8 @@ export class SwarmOrchestrator implements OpenClawSkill {
       contextCheck: this.contextCheck,
       caution: this.caution,
       onMaterial: (result, agentId, targetAgent) => this.reportMaterial(result, agentId, targetAgent),
+      ...(this.watch ? { watch: this.watch } : {}),
+      onNoticed: (source, id, agentId) => this.reportNoticed(source, id, agentId),
     });
     this.gateway = new SecureSwarmGateway();
     this.qualityGate = new QualityGateAgent({
@@ -437,7 +450,45 @@ export class SwarmOrchestrator implements OpenClawSkill {
     log.warn(`Task material ${outcome}`, { targetAgent, fields, rules, incomplete: result.incomplete });
   }
 
+  /** Trace, event, metric, and log line for a suspicious text that an agent has read. They name its source and id, never the text. */
+  private reportNoticed(source: string, id: string, agentId: string, parentTraceId?: string): void {
+    const traceId = this.tracer.record({
+      source: 'PromptInjectionShield', decision: 'material_read', outcome: 'flagged',
+      agentId, ...(parentTraceId ? { parentTraceId } : {}),
+      factors: [{ name: 'source', value: source }, { name: 'textId', value: id }],
+    });
+    this.eventBus.publish('injection', 'flagged', 'warn', { source, textId: id }, agentId, parentTraceId ?? traceId);
+    this.metrics.injectionWarnings.inc({ agent: agentId });
+    log.warn('An agent has read a suspicious text', { agentId, source, textId: id });
+  }
+
+  /**
+   * A person has read a text that caused caution: from now on it causes none,
+   * also for tasks that are running. The id is in the approval request
+   * (`caution`) and in the event. A changed text has another id. Call this
+   * from your own code, not from an agent.
+   *
+   * @param textId - The id, 64 characters
+   */
+  markTextChecked(textId: string): void {
+    if (!this.watch) throw new ValidationError('what agents read is not checked with this configuration');
+    this.watch.markChecked(textId);
+  }
+
+  /** The ids given to {@link markTextChecked}. Pass them as `checkedTexts` at the next start. */
+  checkedTexts(): string[] {
+    return this.materialWatch.checkedTexts();
+  }
+
   private async delegateTask(params: Record<string, unknown>, context: SkillContext): Promise<SkillResult> {
+    const answer = await this.delegate(params, context);
+    // The caller reads the result, or the text of an error.
+    noticedResult((answer.data as { result?: { data?: unknown } } | undefined)?.result, params['targetAgent'], context.agentId);
+    noticedResult({ error: answer.error }, params['targetAgent'], context.agentId);
+    return answer;
+  }
+
+  private async delegate(params: Record<string, unknown>, context: SkillContext): Promise<SkillResult> {
     const { request, refusal } = this.requestOf(context);
     if (refusal) return refusal;
     const targetAgent = params.targetAgent as string;
@@ -547,7 +598,7 @@ export class SwarmOrchestrator implements OpenClawSkill {
     const cacheKey = `task:${targetAgent}:${createHash('sha256').update(JSON.stringify(taskPayload)).digest('hex')}`;
     // A result is approved for one request only, and kept where no agent can write.
     const taskKey = request ? this.originalRequests.taskKey('delegate_task', targetAgent, taskPayload) : '';
-    const existingWork = request ? this.originalRequests.recall(request.id, taskKey) : this.blackboard.read(cacheKey);
+    const existingWork = request ? this.originalRequests.recall(request.id, taskKey) : unwatched(() => this.blackboard.read(cacheKey));
     if (existingWork) {
       return {
         success: true,
@@ -601,10 +652,11 @@ export class SwarmOrchestrator implements OpenClawSkill {
       if (material.refusal !== null) {
         return { success: false, error: { code: 'PROMPT_INJECTION_BLOCKED', message: material.refusal, recoverable: true, suggestedAction: 'Remove the order from the field, or pass the text as context' } };
       }
-      const warning = contextWarning(material);
 
       // P1: Namespace-scoped snapshot -- target agent only sees keys it's allowed to see
-      const scopedSnapshot = this.blackboard.getScopedSnapshot(targetAgent);
+      const scopedSnapshot = unwatched(() => this.blackboard.getScopedSnapshot(targetAgent));
+      const given = this.watch ? suspiciousEntries(this.watch, scopedSnapshot) : new Map<string, string>();
+      const warning = contextWarning(material, given.size > 0);
 
       const agentPayload: AgentPayload = {
         action: 'execute',
@@ -637,10 +689,12 @@ export class SwarmOrchestrator implements OpenClawSkill {
       const otelSpan = this.otel.startDelegation(context.agentId, targetAgent, handoff.handoffId);
       const execute = () => this.adapters.executeAgent(targetAgent, agentPayload, agentContext);
       // An agent under caution cannot shake it off by passing the work on.
-      const caution = cautionReason(material, taskPayload, this.caution) ?? cautionFor(context.agentId);
+      const caution = cautionReason(material, taskPayload, this.caution) ?? cautionToPass(context.agentId);
+      const onNoticed: OnNoticed = (source, id) => this.reportNoticed(source, id, targetAgent, delegationTraceId);
+      for (const [id, source] of given) onNoticed(source, id);
       const result = await Promise.race([
         // Until the adapter is done, also when the caller stops waiting.
-        caution === null ? execute() : withCaution(targetAgent, caution, execute),
+        runTask(targetAgent, caution, this.watch ? { watch: this.watch, onNoticed, given } : undefined, execute),
         this.timeoutPromise(timeout),
       ]);
       otelSpan.setAttribute('agent.result.success', result.success);
@@ -832,6 +886,7 @@ export class SwarmOrchestrator implements OpenClawSkill {
     if (scope === 'all' || scope === 'blackboard') {
       // P1: Namespace-scoped -- agent only sees keys it's allowed to access
       state.blackboardSnapshot = this.blackboard.getScopedSnapshot(context.agentId);
+      for (const entry of Object.values(state.blackboardSnapshot)) noticedEntry(entry, context.agentId);
     }
 
     if (scope === 'all' || scope === 'permissions') {
@@ -841,6 +896,7 @@ export class SwarmOrchestrator implements OpenClawSkill {
     if (scope === 'all' || scope === 'tasks') {
       // Extract tasks from scoped blackboard
       const snapshot = this.blackboard.getScopedSnapshot(context.agentId);
+      for (const [key, entry] of Object.entries(snapshot)) if (key.startsWith('task:')) noticedEntry(entry, context.agentId);
       state.pendingTasks = Object.entries(snapshot)
         .filter(([key]) => key.startsWith('task:'))
         .map(([, entry]) => ({
@@ -979,7 +1035,9 @@ export class SwarmOrchestrator implements OpenClawSkill {
       };
     }
 
-    const previousValue = this.blackboard.read(key)?.value ?? null;
+    const previous = this.blackboard.read(key);
+    noticedEntry(previous, context.agentId);
+    const previousValue = previous?.value ?? null;
 
     // Quality gate: validate before writing to blackboard. The size first, because the rules read all of it.
     this.blackboard.assertFits(value);
@@ -1329,7 +1387,9 @@ export type { ApprovalEntry, ApprovalInboxOptions, ApprovalStatus, InboxEvent, I
 export { ClaudeHookBridge, DEFAULT_TOOL_RESOURCE_MAP } from './lib/claude-hooks';
 export { isDestructiveCommand } from './lib/destructive-commands';
 export type { DestructiveCommandOptions } from './lib/destructive-commands';
-export type { ClaudeHookBridgeOptions, ClaudeHookInput, ClaudeHookEvent, HookPermissionDecision, PreToolUseHookOutput, BeforeToolHookOutput, HookAuditEntry } from './lib/claude-hooks';
+export type { ClaudeHookBridgeOptions, ClaudeHookInput, ClaudeHookEvent, HookPermissionDecision, PreToolUseHookOutput, BeforeToolHookOutput, UserPromptExpansionHookOutput, HookAuditEntry } from './lib/claude-hooks';
+export { SkillApprovals, defaultApprovedSkillsPath, listInstalledSkills } from './lib/installed-skills';
+export type { CheckedSkill, InstalledSkill, SkillPlaces, SkillStatus } from './lib/installed-skills';
 export { createElicitationApprovalCallback, StdioElicitationChannel } from './lib/mcp-elicitation';
 export type { ElicitationCreateParams, ElicitationResult, ElicitationRequestSender, ElicitationRequestedSchema, ElicitationSchemaProperty, ElicitationApprovalOptions } from './lib/mcp-elicitation';
 export { A2AServer } from './lib/a2a-server';
@@ -1876,12 +1936,14 @@ export function createSwarmOrchestrator(config?: Partial<typeof CONFIG> & {
   contextCheck?: ContextCheck;
   /** See the option of the same name of {@link SwarmOrchestrator} */
   caution?: CautionSetting;
+  /** See the option of the same name of {@link SwarmOrchestrator} */
+  checkedTexts?: readonly string[];
 }): SwarmOrchestrator {
   if (config !== undefined && (typeof config !== 'object' || config === null || Array.isArray(config))) {
     throw new ValidationError('config must be a plain object');
   }
   if (config) {
-    const { adapters: adapterList, adapterRegistry, trustLevels, resourceProfiles, validationConfig, qualityThreshold, aiReviewCallback, justificationMode, requireOriginalRequest, contextCheck, caution, ...rest } = config;
+    const { adapters: adapterList, adapterRegistry, trustLevels, resourceProfiles, validationConfig, qualityThreshold, aiReviewCallback, justificationMode, requireOriginalRequest, contextCheck, caution, checkedTexts, ...rest } = config;
     Object.assign(CONFIG, rest);
 
     const registry = adapterRegistry ?? new AdapterRegistry();
@@ -1895,6 +1957,7 @@ export function createSwarmOrchestrator(config?: Partial<typeof CONFIG> & {
       requireOriginalRequest,
       contextCheck,
       caution,
+      checkedTexts,
     });
 
     // Initialize adapters if provided

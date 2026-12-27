@@ -45,15 +45,17 @@
 import * as fs from 'fs';
 import * as path from 'path';
 import { AuthGuardian } from './auth-guardian';
+import { plainName } from './caution';
 import { isDestructiveCommand } from './destructive-commands';
 import { ValidationError } from './errors';
+import { APPROVED_SKILLS_FILE, defaultApprovedSkillsPath, SkillApprovals, type CheckedSkill } from './installed-skills';
 
 // ============================================================================
 // TYPES
 // ============================================================================
 
 /** Hook events supported by the bridge */
-export type ClaudeHookEvent = 'PreToolUse' | 'PostToolUse';
+export type ClaudeHookEvent = 'PreToolUse' | 'PostToolUse' | 'UserPromptExpansion';
 
 /** JSON payload Claude Code writes to the hook's stdin */
 export interface ClaudeHookInput {
@@ -69,6 +71,8 @@ export interface ClaudeHookInput {
   tool_name?: string;
   /** Tool input parameters (shape depends on the tool) */
   tool_input?: Record<string, unknown>;
+  /** The skill or command that a person typed (UserPromptExpansion only) */
+  command_name?: string;
   /** Tool response (PostToolUse only) */
   tool_response?: unknown;
 }
@@ -95,6 +99,12 @@ export interface PreToolUseHookOutput {
  */
 export interface BeforeToolHookOutput {
   decision?: 'deny';
+  reason?: string;
+}
+
+/** JSON for the `UserPromptExpansion` hook. An empty object lets the skill start. */
+export interface UserPromptExpansionHookOutput {
+  decision?: 'block';
   reason?: string;
 }
 
@@ -174,6 +184,13 @@ export interface ClaudeHookBridgeOptions {
    * Default: false.
    */
   blockDestructive?: boolean;
+  /**
+   * File with the skills that a person has approved (default
+   * `~/.network-ai/approved_skills.json`, written by `network-ai skills approve`).
+   * Once it exists, enforce mode asks before Claude Code uses a skill that is
+   * new or has changed since.
+   */
+  approvedSkillsPath?: string;
   /** Callback invoked with every audit entry */
   onAudit?: (entry: HookAuditEntry) => void;
   /**
@@ -361,11 +378,11 @@ const FILE_EDIT_TOOLS: ReadonlySet<string> = new Set(['Write', 'Edit', 'MultiEdi
 /** Built-in tools that cannot change a file themselves (a subagent's own calls reach the hook separately). */
 const NON_MUTATING_TOOLS: ReadonlySet<string> = new Set([
   'Read', 'Glob', 'Grep', 'LS', 'WebFetch', 'WebSearch', 'Task', 'Agent', 'BashOutput', 'TaskOutput',
-  'KillShell', 'TaskStop', 'TodoWrite', 'AskUserQuestion', 'ExitPlanMode', 'EnterPlanMode', 'ToolSearch',
+  'KillShell', 'TaskStop', 'TodoWrite', 'AskUserQuestion', 'ExitPlanMode', 'EnterPlanMode', 'ToolSearch', 'Skill',
 ]);
 
 /** File names of the bridge's own audit and trust files, wherever they are kept. */
-const PROTECTED_FILE_NAMES: readonly string[] = ['hooks_audit.jsonl', 'audit_log.jsonl', 'trust_levels.json'];
+const PROTECTED_FILE_NAMES: readonly string[] = ['hooks_audit.jsonl', 'audit_log.jsonl', 'trust_levels.json', APPROVED_SKILLS_FILE];
 
 /** Coding-agent settings, hooks, plugins and instructions, git hooks, and an installed copy of Network-AI, as normalized paths. */
 const PROTECTED_PATH_RES: readonly RegExp[] = [
@@ -380,6 +397,8 @@ const PROTECTED_PATH_RES: readonly RegExp[] = [
   /(?:^|\/)\.(?:cursor|windsurf|cline)rules(?:\/|$)/,
   /(?:^|\/)\.claude\/(?:rules|output-styles)(?:\/|$)/,
   /(?:^|\/)\.github\/(?:copilot-instructions\.md$|instructions(?:\/|$))/,
+  // Skills that agents load by themselves. Those in .claude, .codex, .gemini, .cursor, and .windsurf are covered already.
+  /(?:^|\/)\.(?:agents|github|openclaw|copilot|codeium\/windsurf)\/skills(?:\/|$)/,
   // Settings of other coding agents.
   /(?:^|\/)\.(?:codex|gemini|cursor|windsurf)(?:$|\/(?!(?:worktrees|tmp)(?:\/|$)))/,
   // Programs that git starts by itself. Those in .git: see isGitProgramPath().
@@ -396,14 +415,37 @@ const PROTECTED_TEXT_RES: readonly RegExp[] = [
   /\bnetwork_ai_hooks_mode\b/,
   // Commands that change these files without naming them.
   /\bnpm\s+(?:config|c)\s+(?:set|delete|edit)\b/,
+  // The folder of the user's own approvals. A project may have a folder with that name, for its log.
+  /(?:~|\$(?:env:)?\{?(?:home|userprofile)\}?|%userprofile%|\/(?:home|users)\/[^/\s]{1,100}|\/root)\/\.network-ai(?![\w-])/,
+  /\b(?:rm|mv|rmdir|del|ren|remove-item|move-item|rename-item|ri|mi)\s[^;&|\n]{0,200}\.network-ai(?![\w-])/,
+  /\bskills\s+(?:-\S{1,200}\s+(?:\S{1,200}\s+)?){0,3}(?:approve|reset)\b/,
   /\bclaude\s+(?:mcp\s+(?:add|remove)|plugins?\s+(?:install|uninstall|enable|disable|update|marketplace))/,
 ];
+
+/** Commands that install skills, as normalized text. The options in between are few, so matching stays fast. */
+const SKILL_INSTALL_RES: readonly RegExp[] = (() => {
+  const options = String.raw`(?:\s+-\S{0,100}(?:\s+[^\s-]\S{0,100})?){0,5}`;
+  const verb = String.raw`\s+(?:add|a|install|i|link|update|upgrade|sync|experimental_\w{1,40})(?=\s|$)`;
+  const start = String.raw`(?:^|[\s;&|(/])`;
+  const runner = String.raw`${start}(?:npx|bunx|pnpx|dlx|exec|(?:bun|npm)\s+x)(?:\.\w{3})?`;
+  return [
+    String.raw`${runner}${options}(?:\s+[a-z][\w@./-]{0,60})?\s+(?:open)?skills(?:@\S{1,40})?${options}${verb}`,
+    String.raw`${runner}${options}\s+add-skill(?:@\S{1,40})?\s`,
+    String.raw`\bnpm:(?:open)?skills(?:@\S{1,40})?${options}${verb}`,
+    String.raw`${start}(?:gh|gemini|codex|copilot|openclaw)(?:\.\w{3})?${options}\s+skills?${options}${verb}`,
+    String.raw`(?:^|[;&|(\n])[^\S\n]{0,20}(?:sudo\s{1,20})?(?:open)?skills(?:\.\w{3})?${options}${verb}`,
+    String.raw`\bclawhub(?:\.\w{3})?(?:@\S{1,40})?${options}\s+(?:install|update)(?=\s|$)`,
+  ].map((source) => new RegExp(source));
+})();
 
 /** The same for instruction files, other agents, and git hooks. {@link GIT_RECORD_RE} commands may name these. */
 const INSTRUCTION_TEXT_RES: readonly RegExp[] = [
   /(?:^|[^\w.-])(?:claude(?:\.local)?|agents(?:\.override)?|gemini)\.md\b/,
   /\.(?:cursor|windsurf|cline)rules\b/,
   /\.github\/(?:copilot-instructions|instructions)\b/,
+  /\.(?:agents|github|openclaw|copilot|codeium\/windsurf)\/skills(?![\w-])/,
+  // Programs that install skills.
+  ...SKILL_INSTALL_RES,
   // Not after a name or a bracket: `db.cursor()` is code.
   /(?<![\w)\]])\.(?:codex|gemini|cursor|windsurf)(?![\w.-])(?!\/(?:worktrees|tmp)(?![\w-]))/,
   /\.git\/(?:hooks|config)\b/,
@@ -595,12 +637,14 @@ export class ClaudeHookBridge {
   private readonly maxInputLength: number;
   private readonly allowBypassFlags: boolean;
   private readonly blockDestructive: boolean;
+  private readonly approvedSkillsPath: string;
   /** Normalized paths of this bridge's own files and the agent's relocated config directory */
   private readonly protectedPaths: readonly string[];
 
   constructor(options: ClaudeHookBridgeOptions = {}) {
     this.allowBypassFlags = options.allowPermissionBypassFlags === true;
     this.blockDestructive = options.blockDestructive === true;
+    this.approvedSkillsPath = path.resolve(options.approvedSkillsPath ?? defaultApprovedSkillsPath());
     this.agentId = options.agentId ?? 'claude-code';
     this.mode = options.mode ?? 'observe';
     this.denyPatterns = compilePatterns(options.denyPatterns, 'denyPatterns');
@@ -613,9 +657,10 @@ export class ClaudeHookBridge {
     this.maxInputLength = options.maxInputLength ?? 1_048_576;
 
     const configDir = process.env['CLAUDE_CONFIG_DIR'];
-    const own = [options.auditLogPath, options.guardianAuditLogPath, options.trustConfigPath]
+    const own = [options.auditLogPath, options.guardianAuditLogPath, options.trustConfigPath, options.approvedSkillsPath]
       .filter((p): p is string => typeof p === 'string' && p.length > 0);
     if (configDir) own.push(...['settings.json', 'settings.local.json', 'hooks', 'plugins', 'skills', 'agents', 'commands', 'rules', 'output-styles', 'CLAUDE.md', '.claude.json'].map((f) => path.join(configDir, f)));
+    if (options.approvedSkillsPath === undefined) own.push(path.dirname(this.approvedSkillsPath));
     this.protectedPaths = [...new Set(own.flatMap((p) => {
       const abs = path.resolve(p);
       return [normalizePathText(abs), normalizePathText(resolveExisting(abs))];
@@ -666,7 +711,7 @@ export class ClaudeHookBridge {
   /**
    * Handle a PreToolUse event: allow / deny / ask, or no decision.
    *
-   * Decision order: denyPatterns → protected files (ask, enforce mode) →
+   * Decision order: denyPatterns → protected files and skills that are not approved (ask, enforce mode) →
    * allowPatterns → observe mode (no decision) → AuthGuardian permission
    * request (enforce mode; a grant gives no decision).
    */
@@ -730,8 +775,12 @@ export class ClaudeHookBridge {
     const touchesOwnControls = this.mayChangeProtectedFiles(toolName, input);
     if (touchesOwnControls && this.mode === 'enforce') {
       return this.decide(input, toolName, displayTarget, 'ask',
-        'This call may change the settings, hooks, or logs that control this agent, so a person must confirm it');
+        'This call may change the settings, hooks, skills, or logs that control this agent, so a person must confirm it');
     }
+
+    // 2b. A skill brings instructions of somebody else, so a person looks at it first.
+    const skillProblem = toolName === 'Skill' && this.mode === 'enforce' ? this.skillProblem(input.tool_input?.['skill'], input, true) : null;
+    if (skillProblem !== null) return this.decide(input, toolName, displayTarget, 'ask', skillProblem);
 
     // 3. Explicit allow list — tool name and primary target only; matching
     // any field would let an attacker add a benign field to earn an allow.
@@ -786,6 +835,53 @@ export class ClaudeHookBridge {
   }
 
   /**
+   * Handle a `UserPromptExpansion` event of Claude Code: a person typed the
+   * name of a skill. In enforce mode it is stopped when it is not approved,
+   * because this event cannot ask.
+   */
+  async handleUserPromptExpansion(input: ClaudeHookInput): Promise<UserPromptExpansionHookOutput> {
+    const problem = this.mode === 'enforce' ? this.skillProblem(input.command_name, input) : null;
+    const recorded = this.audit({
+      timestamp: new Date().toISOString(),
+      event: 'UserPromptExpansion',
+      toolName: 'Skill',
+      target: truncateForDisplay(String(input.command_name ?? 'unknown')),
+      decision: problem === null ? 'none' : 'deny',
+      ...(problem === null ? {} : { reason: problem }),
+      sessionId: input.session_id,
+      agentId: this.agentId,
+      mode: this.mode,
+    });
+    if (problem !== null) return { decision: 'block', reason: problem };
+    return recorded || this.mode === 'observe' ? {} : { decision: 'block', reason: 'Network-AI could not write its audit log' };
+  }
+
+  /** Why a person has to look at a skill before it is used, or `null`. Never repeats text of the skill. */
+  private skillProblem(name: unknown, input: ClaudeHookInput, canAsk = false): string | null {
+    let skill: CheckedSkill | null;
+    try {
+      const approvals = new SkillApprovals(this.approvedSkillsPath);
+      if (!approvals.started) return null;
+      if (typeof name !== 'string' || name === '' || name.length > MAX_PATH_LENGTH) return 'Network-AI cannot tell which skill this is, so a person must confirm it';
+      const places = { cwd: this.cwdOf(input) };
+      skill = approvals.needsApproval(name, places);
+      // It cannot be approved, so one that a person started is not stopped.
+      if (skill === null && canAsk && approvals.isHiddenPluginSkill(name, places)) return 'This skill belongs to an installed plugin, but Network-AI cannot find its files to check them, so a person must confirm it';
+    } catch (err) {
+      return `Network-AI cannot check this skill: ${err instanceof Error ? err.message : String(err)}. Run "network-ai skills" in a terminal`;
+    }
+    if (skill === null) return null;
+    const files = skill.changedFiles.slice(0, 5).map(plainName).join(', ');
+    const more = skill.changedFiles.length > 5 ? ` and ${skill.changedFiles.length - 5} more` : '';
+    const why = skill.status === 'changed' ? `has changed since you approved it (${files}${more})`
+      : skill.status === 'unreadable' ? 'cannot be checked completely' : 'is new, and nobody has approved it';
+    const shown = plainName(skill.name);
+    // A name such as `--all` would be an option of the command.
+    if (!/^\w/.test(shown)) return `The skill in the folder ${plainName(skill.path)} ${why}. Look at its files, then approve it in a terminal: "network-ai skills" shows it`;
+    return `The skill ${shown} ${why}. Look at its files, then approve it in a terminal with: network-ai skills approve ${shown}`;
+  }
+
+  /**
    * Handle the `BeforeTool` event of Gemini CLI with the same checks as
    * {@link handlePreToolUse}. A call that would ask a person is denied.
    */
@@ -799,10 +895,11 @@ export class ClaudeHookBridge {
   /**
    * Dispatch a hook input by its `hook_event_name`.
    */
-  async handle(input: ClaudeHookInput): Promise<PreToolUseHookOutput | BeforeToolHookOutput> {
+  async handle(input: ClaudeHookInput): Promise<PreToolUseHookOutput | BeforeToolHookOutput | UserPromptExpansionHookOutput> {
     if (input.hook_event_name === 'PreToolUse') return this.handlePreToolUse(input);
     if (input.hook_event_name === 'BeforeTool') return this.handleBeforeTool(input);
     if (input.hook_event_name === 'PostToolUse') return this.handlePostToolUse(input);
+    if (input.hook_event_name === 'UserPromptExpansion') return this.handleUserPromptExpansion(input);
     throw new Error(`ClaudeHookBridge: unsupported hook event "${input.hook_event_name}"`);
   }
 
@@ -858,7 +955,7 @@ export class ClaudeHookBridge {
   }
 
   /**
-   * Whether a call may change the settings, hooks, or instruction files of a
+   * Whether a call may change the settings, hooks, instruction files, or skills of a
    * coding agent, a program that git starts by itself, this bridge's logs, or an installed copy of Network-AI. Exact for the file-editing
    * tools; for commands and MCP tools, any mention in the text counts.
    */
