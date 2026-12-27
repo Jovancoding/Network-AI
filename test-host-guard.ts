@@ -220,6 +220,18 @@ $m = @(Get-ChildItem -LiteralPath $Messages -Filter *.json | ForEach-Object { Re
   assert(touches.out.replace(/\s+/g, ' ') === 'C:\\u\\t\\a.txt>C:\\u\\?.txt> C:\\u\\t\\a.txt>C:\\u\\b.txt> C:\\u\\t\\a.txt>>C:\\x.exe', 'a second name for a trap file, and later reading it, raise the alarm', JSON.stringify(touches));
   for (const f of fs.readdirSync(path.join(root, 'messages'))) fs.unlinkSync(path.join(root, 'messages', f));
 
+  // Windows shows a record a moment after the touch: here each one appears only during a wait.
+  const shownLate = ps(lib(`function Start-GuardTask($n) { }; function Get-CimInstance($c) { }; [IO.File]::Delete((Join-Path $Private 'cursor.json'))
+$script:log = @(); $script:coming = @('one', 'two') + @('else') * 60
+function Start-Sleep { param($Milliseconds) if ($script:coming.Count) { $n = $script:coming[0]; $script:coming = @($script:coming | Select-Object -Skip 1); $o = [pscustomobject]@{ RecordId = $script:log.Count + 1; Id = 4663; TimeCreated = [DateTime]::Now; x = '<Event><EventData><Data Name="ObjectName">C:\\u\\' + $n + '\\a.txt</Data><Data Name="ProcessName">C:\\x.exe</Data><Data Name="ProcessId">0x10</Data></EventData></Event>' }; $o | Add-Member ScriptMethod ToXml { $this.x }; $script:log += $o } }
+function Get-WinEvent { param($LogName, $MaxEvents, [switch]$Oldest, $FilterXPath) if (-not $FilterXPath) { return $script:log | Select-Object -Last 1 }; $n = [long]([regex]::Match($FilterXPath, 'EventRecordID>(\\d+)').Groups[1].Value); $script:log | Where-Object { $_.RecordId -gt $n } }
+Start-Sleep 1; Find-Touches ([pscustomobject]@{ installed = '2020-01-01T00:00:00.0000000Z'; ignore = @(); traps = @('one', 'two' | ForEach-Object { [pscustomobject]@{ path = 'C:\\u\\' + $_ + '\\a.txt'; folder = 'C:\\u\\' + $_ } }) })
+(@(Get-ChildItem -LiteralPath $Messages -Filter *.json | ForEach-Object { (Read-Whole $_.FullName).file } | Sort-Object)) -join ' '
+'unseen ' + ($script:log.Count - (Read-Whole (Join-Path $Private 'cursor.json')).record)`)).out.split(/\r?\n/);
+  assert(shownLate[0] === 'C:\\u\\one\\a.txt C:\\u\\two\\a.txt', 'a second touch that Windows shows late raises the alarm in the same run', shownLate.join(' '));
+  assert(shownLate[1] === 'unseen 0', 'a look follows every wait, also when records keep coming', shownLate.join(' '));
+  for (const f of fs.readdirSync(path.join(root, 'messages'))) fs.unlinkSync(path.join(root, 'messages', f));
+
   const net = (body: string): string => { const r = ps(lib(`
 $script:net = @(@{ InterfaceGuid = '{1}'; Name = 'Ethernet'; InterfaceDescription = 'e'; Status = 'Up'; InterfaceAdminStatus = 1 }, @{ InterfaceGuid = '{2}'; Name = 'Wi-Fi'; InterfaceDescription = 'w'; Status = 'Disconnected'; InterfaceAdminStatus = 1 }, @{ InterfaceGuid = '{3}'; Name = 'Old'; InterfaceDescription = 'o'; Status = 'Disabled'; InterfaceAdminStatus = 2 }) | ForEach-Object { [pscustomobject]$_ }
 function Get-NetAdapter([switch]$IncludeHidden) { $script:net }

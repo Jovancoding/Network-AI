@@ -330,6 +330,7 @@ function Find-Touches($state) {
   $unread = 0
   $waited = $false
   for ($round = 0; $round -lt 100; $round++) {
+    if ($waited) { Start-Sleep -Milliseconds 1500 }
     $events = @(Get-WinEvent -LogName Security -Oldest -MaxEvents 2000 -FilterXPath ('*[System[(EventID=4663 or EventID=4664) and (EventRecordID>' + $last + ')]]') -ErrorAction SilentlyContinue)
     $all = $null
     foreach ($e in $events) {
@@ -357,8 +358,9 @@ function Find-Touches($state) {
     }
     if ($unread) { Send-Message 'problem' ([ordered]@{ problems = @('' + $unread + ' records of Windows about files could not be read. A program may have touched a trap file with an unusual name.') }); $unread = 0 }
     Write-Whole $cursorFile @{ record = $last; links = @($links) }
-    # One more look after a moment: the task is not started again while it runs.
-    if ($events.Count -eq 0) { if ($waited) { break }; $waited = $true; Start-Sleep -Milliseconds 1500 }
+    # One more look after a moment, each time something came: the task is not started again while it runs,
+    # and a record can take a second to appear.
+    if ($events.Count) { $waited = $false } elseif ($waited) { break } else { $waited = $true }
   }
 }
 

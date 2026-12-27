@@ -37,6 +37,9 @@ Network-AI now also looks at what an agent reads while it works, and at the skil
 - Beyond the first 5,000 folders of a project, skills are not found. A skill whose Python scripts write `__pycache__` into its folder counts as changed; set `PYTHONDONTWRITEBYTECODE=1`.
 - The hook does not know skills that a program has built in, that an organization installs, or that are named only on the command line of Claude Code, and does not ask before their use. For Codex and Gemini CLI, the use of a skill is not checked.
 
+### Fixed
+- The alarm on Windows no longer comes up to five minutes late when a second trap file is touched right after the first.
+
 ## [9.3.0] - 2026-12-27
 
 An alarm and an emergency stop for Windows, for programs that do not go through Network-AI. Both are off until you run `network-ai alarm on`, and `network-ai alarm off` takes them back. If you do nothing, nothing changes.
