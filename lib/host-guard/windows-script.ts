@@ -197,7 +197,7 @@ function Test-TrapAudit($path) {
 
 # The user, and so a rogue program, can put links in their own folders, at any moment. So a trap is finished in
 # the private folder and moved out as a whole, and what is deleted is first opened, then checked through that
-# same handle (its real place and what is in it), and deleted through it. No link can come in between.
+# same handle (its real place and what is in it), and deleted through it. So no link can lead the removal to another file.
 $Native = @'
 using System;
 using System.IO;
@@ -265,6 +265,7 @@ function New-Trap($plan, $sid) {
   if (-not [NetworkAiGuard]::IsReal([IO.Path]::GetDirectoryName($plan.folder))) { throw 'The folder for a trap file is a link.' }
   # Fails when something with this name is there.
   [IO.Directory]::Move($folder, $plan.folder)
+  if (-not [NetworkAiGuard]::IsReal($plan.folder)) { throw 'The folder for a trap file became a link during the setup.' }
 }
 
 # Deletes a trap only when it still is what setup made. Returns what was left alone.
@@ -308,6 +309,12 @@ function Get-Chain($all, $id, $before) {
 # Windows writes the drive of a file in more than one way. All trap files are on one drive.
 function Get-Key($path) { ($path -replace '^(\\Device\\[^\\]+|(\\\\\?\\|\\\?\?\\)?[A-Za-z]:)', '').ToLowerInvariant() }
 
+# Windows allows characters in file names that XML does not.
+function Read-Event($e) {
+  $text = $e.ToXml()
+  try { [xml]$text } catch { [xml]($text -replace '[\x00-\x08\x0B\x0C\x0E-\x1F\uFFFE\uFFFF]|[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]|&#x?[0-9A-Fa-f]+;', '?') }
+}
+
 function Find-Touches($state) {
   $traps = @{}; foreach ($t in @($state.traps)) { $traps[(Get-Key $t.path)] = $t.path; $traps[(Get-Key $t.folder)] = $t.path }
   $cursorFile = Join-Path $Private 'cursor.json'
@@ -320,6 +327,7 @@ function Find-Touches($state) {
   if ($newest -and $newest.RecordId -lt $last) { $last = 0 }   # the log was started again
   $since = [DateTime]::Parse($state.installed, $null, 'RoundtripKind')
   $seen = @{}
+  $unread = 0
   $waited = $false
   for ($round = 0; $round -lt 100; $round++) {
     $events = @(Get-WinEvent -LogName Security -Oldest -MaxEvents 2000 -FilterXPath ('*[System[(EventID=4663 or EventID=4664) and (EventRecordID>' + $last + ')]]') -ErrorAction SilentlyContinue)
@@ -327,7 +335,8 @@ function Find-Touches($state) {
     foreach ($e in $events) {
       $last = $e.RecordId
       if ($e.TimeCreated.ToUniversalTime() -lt $since) { continue }
-      $d = @{}; foreach ($x in ([xml]$e.ToXml()).Event.EventData.Data) { $d[$x.Name] = $x.'#text' }
+      # One bad record must not stop the alarm for all that come after it.
+      $d = @{}; try { foreach ($x in (Read-Event $e).Event.EventData.Data) { $d[$x.Name] = $x.'#text' } } catch { $unread++; continue }
       $object = [string]$d['ObjectName']
       if ($object.Contains('~')) { try { $object = [IO.Path]::GetFullPath($object) } catch { } }   # the short form of a name
       $link = ''
@@ -346,6 +355,7 @@ function Find-Touches($state) {
       if ($chain.Count -gt 0 -and $program -and $chain[0].path -and $chain[0].path -ne $program) { $chain = @() }
       Send-Message 'trap' ([ordered]@{ file = $file; link = $link; program = $program; pid = $id; user = [string]$d['SubjectUserName']; touchedAt = $e.TimeCreated.ToUniversalTime().ToString('o'); chain = @($chain) })
     }
+    if ($unread) { Send-Message 'problem' ([ordered]@{ problems = @('' + $unread + ' records of Windows about files could not be read. A program may have touched a trap file with an unusual name.') }); $unread = 0 }
     Write-Whole $cursorFile @{ record = $last; links = @($links) }
     # One more look after a moment: the task is not started again while it runs.
     if ($events.Count -eq 0) { if ($waited) { break }; $waited = $true; Start-Sleep -Milliseconds 1500 }
@@ -417,7 +427,9 @@ function Update-Health($state) {
   $problems = @()
   if (((Get-AuditSetting) -band 1) -eq 0) { $problems += 'File auditing in Windows is off, so the trap files cannot raise an alarm.' }
   foreach ($t in @($state.traps)) {
-    if (-not [IO.File]::Exists($t.path)) { $problems += 'A trap file is gone: ' + $t.path }
+    # First, so that Windows does not follow a link to another computer.
+    if ((Resolve-Local $t.path) -ne $t.path) { $problems += 'A trap file was replaced by a link: ' + $t.path }
+    elseif (-not [IO.File]::Exists($t.path)) { $problems += 'A trap file is gone: ' + $t.path }
     elseif (-not (Test-TrapAudit $t.path)) { $problems += 'A trap file was replaced and no longer raises an alarm: ' + $t.path }
   }
   # The watch sets this to 0 each time it finishes, and both run every five minutes.
@@ -506,6 +518,7 @@ function Restore-Network {
       if (& $pressed) { try { $now[0] | Disable-NetAdapter -Confirm:$false } catch { }; return $again }
       $on += $a
     }
+    if (& $pressed) { return $again }
     if ($failed.Count) { Write-Twice $StopFile ([ordered]@{ at = $state.at; adapters = @($failed) }) } else { Remove-Twice $StopFile }
     $t = @()
     if ($on.Count) { $t += 'Switched on again: ' + (@($on | ForEach-Object { $_.name }) -join ', ') + '.' }

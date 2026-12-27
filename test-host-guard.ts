@@ -211,13 +211,13 @@ ${body}`)).out.replace(/\s+/g, ' ');
   // Events as Windows writes them: a second name for the trap file, and then a read under that name.
   for (const f of fs.readdirSync(path.join(root, 'messages'))) fs.unlinkSync(path.join(root, 'messages', f));
   const touches = ps(lib(`function Start-GuardTask($n) { }; function Get-CimInstance($c) { }; [IO.File]::Delete((Join-Path $Private 'cursor.json'))
-function E($n, $id, $data) { $x = '<Event><EventData>' + (@($data.Keys | ForEach-Object { '<Data Name="' + $_ + '">' + $data[$_] + '</Data>' }) -join '') + '</EventData></Event>'; $o = [pscustomobject]@{ RecordId = $n; Id = $id; TimeCreated = [DateTime]::Now; x = $x }; $o | Add-Member ScriptMethod ToXml { $this.x }; $o }
-$script:log = @((E 1 4664 @{ FileName = 'C:\\u\\t\\a.txt'; LinkName = 'C:\\u\\b.txt' }), (E 2 4663 @{ ObjectName = 'C:\\u\\else.txt'; ProcessName = 'C:\\x.exe'; ProcessId = '0x10' }))
+function E($n, $id, $data) { $x = '<Event><EventData>' + (@($data.Keys | ForEach-Object { '<Data Name="' + $_ + '">' + $data[$_] + '</Data>' }) -join '') + '</EventData></Event>'; $o = [pscustomobject]@{ RecordId = $n + 1; Id = $id; TimeCreated = [DateTime]::Now; x = $x }; $o | Add-Member ScriptMethod ToXml { $this.x }; $o }
+$script:log = @((E 0 4664 @{ FileName = 'C:\\u\\t\\a.txt'; LinkName = ('C:\\u\\' + [char]0xFFFF + '.txt') }), (E 1 4664 @{ FileName = 'C:\\u\\t\\a.txt'; LinkName = 'C:\\u\\b.txt' }), (E 2 4663 @{ ObjectName = 'C:\\u\\else.txt'; ProcessName = 'C:\\x.exe'; ProcessId = '0x10' }))
 function Get-WinEvent { param($LogName, $MaxEvents, [switch]$Oldest, $FilterXPath) if (-not $FilterXPath) { return $script:log[-1] }; $n = [long]([regex]::Match($FilterXPath, 'EventRecordID>(\\d+)').Groups[1].Value); $script:log | Where-Object { $_.RecordId -gt $n } }
 $s = [pscustomobject]@{ installed = '2020-01-01T00:00:00.0000000Z'; ignore = @(); traps = @([pscustomobject]@{ path = 'C:\\u\\t\\a.txt'; folder = 'C:\\u\\t' }) }
 Find-Touches $s; $script:log += E 3 4663 @{ ObjectName = '\\Device\\HarddiskVolume3\\u\\b.txt'; ProcessName = 'C:\\x.exe'; ProcessId = '0x10' }; Find-Touches $s
 $m = @(Get-ChildItem -LiteralPath $Messages -Filter *.json | ForEach-Object { Read-Whole $_.FullName } | Sort-Object at); ($m | ForEach-Object { $_.file + '>' + $_.link + '>' + $_.program }) -join ' '`));
-  assert(touches.out === 'C:\\u\\t\\a.txt>C:\\u\\b.txt> C:\\u\\t\\a.txt>>C:\\x.exe', 'a second name for a trap file, and later reading it, raise the alarm', JSON.stringify(touches));
+  assert(touches.out.replace(/\s+/g, ' ') === 'C:\\u\\t\\a.txt>C:\\u\\?.txt> C:\\u\\t\\a.txt>C:\\u\\b.txt> C:\\u\\t\\a.txt>>C:\\x.exe', 'a second name for a trap file, and later reading it, raise the alarm', JSON.stringify(touches));
   for (const f of fs.readdirSync(path.join(root, 'messages'))) fs.unlinkSync(path.join(root, 'messages', f));
 
   const net = (body: string): string => { const r = ps(lib(`
@@ -238,13 +238,24 @@ ${body}`)); return r.out + (r.code === 0 ? '' : ` ERROR ${r.err}`); };
   const damage = (which: string): string => `Invoke-Stop; foreach ($p in ${which}) { [IO.File]::WriteAllBytes($p, (New-Object byte[] 40)) }; $r = Restore-Network; '' + $r.ok + ' ' + (State)`;
   assert(net(damage('@($StopFile)')) === 'True 112', 'a list that the power cut damaged is read from its copy', net(damage('@($StopFile)')));
   assert(net(damage("@($StopFile, ($StopFile + '.copy'))")) === 'False 222', 'two damaged lists are never taken for "the stop was not on"');
-  const during = (first: string): string => `Invoke-Stop
+  // A stop goes ahead after some seconds without the lock. These tests do not wait for that; the last but one does.
+  const free = 'function Use-Lock($name, $seconds, $anyway, $code) { & $code }';
+  const during = (first: string): string => `${free}
+Invoke-Stop
 function Enable-NetAdapter { param([Parameter(ValueFromPipeline = $true)]$a, [switch]$Confirm) process { $a.InterfaceAdminStatus = 1; if ($a.Name -eq '${first}') { Start-Sleep -Milliseconds 20; Invoke-Stop } } }
 $r = Restore-Network; '' + $r.ok + ' ' + (State)
 function Enable-NetAdapter { param([Parameter(ValueFromPipeline = $true)]$a, [switch]$Confirm) process { $a.InterfaceAdminStatus = 1 } }
 $r = Restore-Network; '' + $r.ok + ' ' + (State)`;
   for (const first of ['Ethernet', 'Wi-Fi']) assert(net(during(first)).replace(/\s+/g, ' ') === 'False 222 True 112', `a stop during the undo (at ${first}) wins, and the next undo works`, net(during(first)));
-  const late = `Invoke-Stop
+  const last = (gone: string): string => `${free}
+Invoke-Stop
+function Get-NetAdapter([switch]$IncludeHidden) { if ($IncludeHidden -and $script:net[0].InterfaceAdminStatus -eq 1 -and -not $script:done) { $script:done = $true; if (${gone}) { Start-Sleep -Milliseconds 20; Invoke-Stop; return @() } }; $script:net }
+function Enable-NetAdapter { param([Parameter(ValueFromPipeline = $true)]$a, [switch]$Confirm) process { if ($a.Name -eq 'Wi-Fi' -and -not (${gone}) -and -not $script:once) { $script:once = $true; Start-Sleep -Milliseconds 20; Invoke-Stop; throw 'no' }; $a.InterfaceAdminStatus = 1 } }
+$r = Restore-Network; '' + $r.ok + ' ' + (State); $script:done = $true; [void](Restore-Network); State`;
+  assert(net(last('$false')).replace(/\s+/g, ' ') === 'False 222 112', 'a stop while the last connection fails to come on keeps its list', net(last('$false')));
+  assert(net(last('$true')).replace(/\s+/g, ' ') === 'False 222 112', 'so does a stop while the last adapter is gone', net(last('$true')));
+  const late = `${free}
+Invoke-Stop
 function Enable-NetAdapter { param([Parameter(ValueFromPipeline = $true)]$a, [switch]$Confirm) process { Start-Sleep -Milliseconds 20; Invoke-Stop; $a.InterfaceAdminStatus = 1 } }
 [void](Restore-Network); State`;
   assert(net(late) === '222', 'a connection that comes on just after the new stop goes off again', net(late));
