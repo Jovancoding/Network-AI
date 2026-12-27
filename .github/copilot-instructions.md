@@ -2,7 +2,7 @@
 
 ## Project Overview
 
-Network-AI is a TypeScript/Node.js multi-agent orchestrator — shared state, guardrails, budgets, and cross-framework coordination (v9.2.0). 7,874 tests across 66 suites.
+Network-AI is a TypeScript/Node.js multi-agent orchestrator — shared state, guardrails, budgets, and cross-framework coordination (v9.3.0). 7,976 tests across 67 suites.
 
 ## Architecture
 
@@ -61,7 +61,7 @@ Network-AI is a TypeScript/Node.js multi-agent orchestrator — shared state, gu
 
 ```bash
 npm run typecheck              # Type-check (zero errors expected)
-npm run test:all              # All 7,874 tests across 66 suites
+npm run test:all              # All 7,976 tests across 67 suites
 npm test                      # Core orchestrator tests
 npm run test:adapters         # All 33 adapters
 ```

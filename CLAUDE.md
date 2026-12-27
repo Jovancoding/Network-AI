@@ -4,14 +4,14 @@ This file is read automatically by Claude Code when working in this repository.
 
 ## Project Overview
 
-Network-AI is a TypeScript/Node.js multi-agent orchestrator — shared state, guardrails, budgets, and cross-framework coordination. Version 9.2.0.
+Network-AI is a TypeScript/Node.js multi-agent orchestrator — shared state, guardrails, budgets, and cross-framework coordination. Version 9.3.0.
 
 ## Build & Test Commands
 
 ```bash
 npm install                   # Install dependencies
 npm run typecheck              # Type-check (zero errors expected)
-npm run test:all              # Run all 7,874 tests across 66 suites
+npm run test:all              # Run all 7,976 tests across 67 suites
 npm test                      # Core orchestrator tests only
 npm run test:security         # Security module tests
 npm run test:adapters         # All 33 adapter tests
@@ -63,9 +63,9 @@ All tests must pass before any commit. No test should be skipped or marked `.onl
 - `lib/ai-detector/` — AI detector, level 1 (read-only, on request): collectSnapshot (Windows PowerShell or /proc), analyzeSnapshot, detectAi, formatDetectorReport; CLI `network-ai detect`; never reports command lines, always states what it cannot see; docs/ai-detector.md
 - `lib/host-guard/` — Alarm and emergency stop (opt-in, Windows): one PowerShell script (`windows-script.ts`) that setup copies to an administrators-only folder; trap files with file auditing, changed instruction files, network off and undo; CLI `network-ai alarm` and `network-ai emergency-stop`; never runs Node.js with administrator rights; docs/host-guard.md
 - `adapters/` — 33 framework adapters (LangChain, AutoGen, CrewAI, MCP, Codex, Gemini, OpenAI Responses, Claude Agent SDK, MiniMax, NemoClaw, APS, Hermes, Orchestrator, etc.)
-- `bin/cli.ts` — CLI entry point (`npx -y network-ai@9.2.0`)
+- `bin/cli.ts` — CLI entry point (`npx -y network-ai@9.3.0`)
 - `bin/mcp-server.ts` — MCP server (SSE + stdio transport)
-- `bin/console.ts` — Interactive console with pipe mode (`npx -y -p network-ai@9.2.0 network-ai-console`)
+- `bin/console.ts` — Interactive console with pipe mode (`npx -y -p network-ai@9.3.0 network-ai-console`)
 - `scripts/` — Python helper scripts (blackboard, permissions, token management)
 - `types/` — TypeScript declaration files
 - `data/` — Runtime data (gitignored): audit log, pending changes
@@ -92,10 +92,10 @@ Network-AI exposes 24 tools over MCP (stdio and SSE transports):
 
 ```bash
 # Stdio (for Claude Code / Cursor / Glama):
-echo '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2024-11-05","capabilities":{},"clientInfo":{"name":"test","version":"1.0.0"}}}' | npx -y network-ai@9.2.0
+echo '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2024-11-05","capabilities":{},"clientInfo":{"name":"test","version":"1.0.0"}}}' | npx -y network-ai@9.3.0
 
 # SSE:
-npx -y -p network-ai@9.2.0 network-ai-server --port 3001
+npx -y -p network-ai@9.3.0 network-ai-server --port 3001
 ```
 
 Tools: `blackboard_read`, `blackboard_write`, `blackboard_list`, `blackboard_delete`, `blackboard_exists`, `budget_status`, `budget_spend`, `budget_reset`, `token_create`, `token_validate`, `token_revoke`, `audit_query`, `config_get`, `config_set`, `agent_list`, `agent_spawn`, `agent_stop`, `fsm_transition`, and more.

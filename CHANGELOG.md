@@ -7,12 +7,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [9.3.0] - 2026-12-27
+
+An alarm and an emergency stop for Windows, for programs that do not go through Network-AI. Both are off until you run `network-ai alarm on`, and `network-ai alarm off` takes them back. If you do nothing, nothing changes.
+
 ### Added
 - **Alarm with trap files, on Windows** (opt-in): `network-ai alarm on`. It places three files that nobody should open. When a program touches one, a window shows the program and what started it. The names differ on every computer. See [docs/host-guard.md](docs/host-guard.md).
 - **A message when the instructions of an AI tool change** (part of the alarm): the instruction and settings files of Claude Code, Codex, Gemini CLI, Cursor, Copilot, and Windsurf in your user folder, and files that you add with `--watch`.
 - **Emergency stop, on Windows** (part of the setup): a desktop shortcut, or `network-ai emergency-stop`, switches all network connections off and lets you choose programs to close. The undo switches the same connections on again.
 - `network-ai alarm off` takes everything back, including the Windows setting for file auditing.
 - `setUpAlarm()`, `removeAlarm()`, `alarmStatus()`, `listAlarm()`, `emergencyStop()`, and `undoEmergencyStop()` for your own code.
+
+### Known limits
+- Windows only.
+- A program with administrator rights can switch the alarm off, and a program that never touches a trap file is not noticed.
+- The setup, the alarm, the stop, and the undo are tested on a Windows machine at GitHub. The administrator question of Windows and a restart of the computer are not covered there.
 
 ## [9.2.0] - 2026-12-27
 
