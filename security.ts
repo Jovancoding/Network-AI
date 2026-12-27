@@ -102,6 +102,21 @@ export interface ExecutionReceipt {
   signature: string;
 }
 
+/** Write a field so that it cannot be read as two fields of the signed text. */
+function signedField(value: string): string {
+  return value.replace(/[%:]/g, (c) => (c === ':' ? '%3A' : '%25'));
+}
+
+/** The text that the signature of a token covers. */
+function tokenPayload(t: Omit<SecureToken, 'signature'>): string {
+  return `${signedField(t.tokenId)}:${signedField(t.agentId)}:${signedField(t.resourceType)}:${t.scope}:${t.issuedAt}:${t.expiresAt}`;
+}
+
+/** The text that the signature of a receipt covers. No token text starts like this, so a token is never a receipt. */
+function receiptPayload(r: Omit<ExecutionReceipt, 'signature'>): string {
+  return `receipt::${signedField(r.receiptId)}:${signedField(r.agentId)}:${signedField(r.action)}:${r.target}:${r.exitCode}:${r.outputHash}:${r.issuedAt}`;
+}
+
 /**
  * Cryptographically signed token manager using HMAC.
  *
@@ -132,7 +147,7 @@ export class SecureTokenManager {
     const expiresAt = issuedAt + this.config.maxTokenAge;
     
     // Create token payload
-    const payload = `${tokenId}:${agentId}:${resourceType}:${scope}:${issuedAt}:${expiresAt}`;
+    const payload = tokenPayload({ tokenId, agentId, resourceType, scope, issuedAt, expiresAt });
     
     // Sign the payload
     const signature = this.sign(payload);
@@ -152,6 +167,12 @@ export class SecureTokenManager {
    * Validate a token's authenticity and expiration
    */
   validateToken(token: SecureToken): { valid: boolean; reason?: string } {
+    // A token can come from outside: a list as id is never found among the revoked, a text as date never expires
+    if (![token.tokenId, token.agentId, token.resourceType, token.scope, token.signature].every((v) => typeof v === 'string')
+      || !Number.isInteger(token.issuedAt) || !Number.isInteger(token.expiresAt)) {
+      return { valid: false, reason: 'Invalid token' };
+    }
+    
     // Check if revoked
     if (this.revokedTokens.has(token.tokenId)) {
       return { valid: false, reason: 'Token has been revoked' };
@@ -163,7 +184,7 @@ export class SecureTokenManager {
     }
     
     // Verify signature
-    const payload = `${token.tokenId}:${token.agentId}:${token.resourceType}:${token.scope}:${token.issuedAt}:${token.expiresAt}`;
+    const payload = tokenPayload(token);
     const expectedSignature = this.sign(payload);
     
     if (!this.constantTimeCompare(token.signature, expectedSignature)) {
@@ -201,7 +222,7 @@ export class SecureTokenManager {
   ): ExecutionReceipt {
     const receiptId = randomBytes(16).toString('hex');
     const issuedAt = Date.now();
-    const payload = `${receiptId}:${agentId}:${action}:${target}:${exitCode}:${outputHash}:${issuedAt}`;
+    const payload = receiptPayload({ receiptId, agentId, action, target, exitCode, outputHash, issuedAt });
     const signature = this.sign(payload);
     return { receiptId, agentId, action, target, exitCode, outputHash, issuedAt, signature };
   }
@@ -213,12 +234,17 @@ export class SecureTokenManager {
    * @param receipt - The receipt to verify (as returned by generateReceipt)
    */
   validateReceipt(receipt: ExecutionReceipt): { valid: boolean; reason?: string; receipt?: ExecutionReceipt } {
+    // The target can hold any text, so the fields after it must keep their form
+    if (![receipt.receiptId, receipt.agentId, receipt.action, receipt.target, receipt.outputHash, receipt.signature].every((v) => typeof v === 'string')
+      || !Number.isInteger(receipt.exitCode) || !Number.isInteger(receipt.issuedAt) || receipt.outputHash.includes(':')) {
+      return { valid: false, reason: 'Invalid receipt' };
+    }
     // Age check — receipts are valid for the same window as tokens
     if (Date.now() > receipt.issuedAt + this.config.maxTokenAge) {
       return { valid: false, reason: 'Receipt has expired' };
     }
     // Signature verification
-    const payload = `${receipt.receiptId}:${receipt.agentId}:${receipt.action}:${receipt.target}:${receipt.exitCode}:${receipt.outputHash}:${receipt.issuedAt}`;
+    const payload = receiptPayload(receipt);
     const expected = this.sign(payload);
     if (!this.constantTimeCompare(receipt.signature, expected)) {
       return { valid: false, reason: 'Invalid receipt signature' };
@@ -1325,7 +1351,8 @@ export class PermissionHardener {
     }
     
     // Check scope
-    const scopeMatch = policy.maxScope.some(s => requestedScope.startsWith(s));
+    // "read" covers "read" and "read:invoices", but not "readwrite"
+    const scopeMatch = policy.maxScope.some(s => requestedScope === s || requestedScope.startsWith(s.endsWith(':') ? s : `${s}:`));
     if (!scopeMatch) {
       this.auditLogger.logViolation(agentId, 'SCOPE_EXCEEDED', {
         requestedScope,
@@ -1489,7 +1516,12 @@ export class SecureSwarmGateway {
     
     // 3. Validate token if provided
     if (token) {
-      const tokenValidation = this.tokenManager.validateToken(token);
+      const signatureCheck = this.tokenManager.validateToken(token);
+      // Tokens issued outside this gateway carry the agent ID as the caller writes it
+      const ownToken = token.agentId === sanitizedAgentId || token.agentId === agentId;
+      const tokenValidation = signatureCheck.valid && !ownToken
+        ? { valid: false, reason: 'Token belongs to another agent' }
+        : signatureCheck;
       if (!tokenValidation.valid) {
         const failedAuth = this.rateLimiter.recordFailedAuth(sanitizedAgentId);
         this.auditLogger.log('TOKEN_VALIDATION_FAILED', sanitizedAgentId, action, 'denied', {

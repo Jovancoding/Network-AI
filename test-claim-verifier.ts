@@ -129,6 +129,15 @@ async function testReceiptTamper() {
   const tampered3: ExecutionReceipt = { ...receipt, agentId: 'evil-agent' };
   const result3 = mgr.validateReceipt(tampered3);
   assert(!result3.valid, 'tampered agentId invalidates receipt');
+
+  // A failed command whose text tries to look like the end of a successful one
+  const failed = mgr.generateReceipt('agent-1', 'shell_execute', 'npm test:0:abc123', 1, 'def456');
+  const recut = { ...failed, target: 'npm test', exitCode: 0, outputHash: 'abc123', issuedAt: `1:def456:${failed.issuedAt}` };
+  const result4 = mgr.validateReceipt(recut as never);
+  assert(!result4.valid, 'a failed command cannot be passed off as a successful one', result4.reason);
+  const token = mgr.generateToken('agent-1', 'shell_execute', 'npm test:0');
+  const fromToken = { receiptId: token.tokenId, agentId: token.agentId, action: 'shell_execute', target: 'npm test', exitCode: 0, outputHash: String(token.issuedAt), issuedAt: token.expiresAt, signature: token.signature };
+  assert(!mgr.validateReceipt(fromToken).valid, 'a token cannot be passed off as a receipt');
 }
 
 async function testReceiptExpiry() {

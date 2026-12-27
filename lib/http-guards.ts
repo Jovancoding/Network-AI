@@ -14,7 +14,22 @@ import type { IncomingMessage } from 'http';
 /** Bind/host values treated as loopback. */
 export function isLoopbackHost(host: string): boolean {
   const h = host.toLowerCase();
-  return h === 'localhost' || h === '::1' || h === '[::1]' || h.startsWith('127.');
+  // Digits only: 127.example.com is a name that can point anywhere
+  return h === 'localhost' || h === '::1' || h === '[::1]' || /^127(\.\d{1,3}){1,3}$/.test(h);
+}
+
+/**
+ * May a secret be sent to this address? Yes with https, and with plain http
+ * only on this computer, because http can be read on the way.
+ */
+export function isSafeForSecrets(address: string): boolean {
+  let url: URL;
+  try {
+    url = new URL(address);
+  } catch {
+    return false;
+  }
+  return url.protocol === 'https:' || (url.protocol === 'http:' && isLoopbackHost(url.hostname));
 }
 
 /** Current server identity used to validate Host/Origin headers. */

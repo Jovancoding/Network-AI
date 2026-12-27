@@ -9,8 +9,8 @@
  *   npm run socket:check                            # alias for default mode
  *
  * Exit codes:
- *   0 — all fixable alerts absent (gptSecurity, debugAccess gone)
- *   1 — one or more fixable alerts still present, or scan failed
+ *   0 — every alert is a known one (EXPECTED_ALERTS)
+ *   1 — an alert that is not known, or scan failed
  *
  * Requires: @socketsecurity/cli, pinned to SOCKET_CLI below (run via npx on first use).
  */
@@ -27,14 +27,8 @@ const SOCKET_CLI = '@socketsecurity/cli@1.14.0';
 // ── Config ─────────────────────────────────────────────────────────────────
 
 /**
- * Alerts we are actively trying to eliminate.
- * Any of these present → exit 1.
- */
-const FIXABLE_ALERTS = ['gptSecurity', 'debugAccess'];
-
-/**
  * Alerts that are expected for this class of tool and are NOT considered
- * failures by this script. Document them here so the output is informative.
+ * failures by this script. Any other alert → exit 1.
  */
 const EXPECTED_ALERTS = {
   networkAccess:      'Expected — MCP/HTTP server + A2A adapter (product feature)',
@@ -45,7 +39,14 @@ const EXPECTED_ALERTS = {
   envVars:            'Expected — API key reading in adapters (operator-supplied)',
   filesystemAccess:   'Expected — LockedBlackboard file I/O (product feature)',
   urlStrings:         'Expected — comes from commander dependency, not network-ai',
+  dynamicRequire:     'Expected — own package.json and the optional post-quantum library',
+  debugAccess:        'Expected — ordinary Node modules (async_hooks, v8, perf_hooks, repl), no eval',
+  gptSecurity:        'Known — NoOpAuthValidator, for tests only; read the page for new files',
+  gptAnomaly:         'Known — AI notes on single files; read the page for new ones',
 };
+
+/** The report names no file for these, so a person has to read them on the page. */
+const READ_ON_PAGE = ['gptSecurity', 'gptAnomaly'];
 
 // ANSI colours (safe to use in any modern terminal)
 const c = {
@@ -150,10 +151,10 @@ function parseAlerts(text) {
   const alerts = [];
   if (scoreJson && scoreJson.self && Array.isArray(scoreJson.self.alerts)) {
     for (const a of scoreJson.self.alerts) {
-      if (a && typeof a.name === 'string') alerts.push({ severity: String(a.severity || 'low'), name: a.name });
+      alerts.push({ severity: String((a && a.severity) || 'low'), name: String((a && (a.name || a.type)) || 'unnamed') });
     }
   } else {
-    const tokenRe = /\[(middle|low|high|critical)\]\s+(\w+)/g;
+    const tokenRe = /\[(\w+)\]\s+(\w+)/g;
     let m;
     while ((m = tokenRe.exec(text)) !== null) {
       alerts.push({ severity: m[1], name: m[2] });
@@ -187,17 +188,9 @@ if (alerts.length > 0) {
   const sorted = [...alerts].sort((a, b) => (sevOrder[a.severity] ?? 9) - (sevOrder[b.severity] ?? 9));
 
   for (const alert of sorted) {
-    const isFixable  = FIXABLE_ALERTS.includes(alert.name);
     const isExpected = Object.prototype.hasOwnProperty.call(EXPECTED_ALERTS, alert.name);
 
-    let tag;
-    if (isFixable) {
-      tag = `${c.red}[FIXABLE]${c.reset}`;
-    } else if (isExpected) {
-      tag = `${c.gray}[expected]${c.reset}`;
-    } else {
-      tag = `${c.yellow}[review] ${c.reset}`;
-    }
+    const tag = isExpected ? `${c.gray}[expected]${c.reset}` : `${c.red}[NEW]     ${c.reset}`;
 
     const sevColour = alert.severity === 'middle' ? c.yellow : alert.severity === 'low' ? c.gray : c.red;
     const note = isExpected ? `  ${c.gray}${EXPECTED_ALERTS[alert.name]}${c.reset}` : '';
@@ -212,23 +205,26 @@ if (alerts.length > 0) {
 
 // ── Pass/fail judgment ───────────────────────────────────────────────────────
 
-const remainingFixable = alerts.filter(a => FIXABLE_ALERTS.includes(a.name));
+const unknown = alerts.filter(a => !Object.prototype.hasOwnProperty.call(EXPECTED_ALERTS, a.name));
+if (!localMode && alerts.some(a => READ_ON_PAGE.includes(a.name))) {
+  console.log(`\nRead what the AI alerts say: https://socket.dev/npm/package/${packageName}/alerts/${version}?alert_name=gptAnomaly (and gptSecurity)`);
+}
 
 console.log(`\n${c.gray}${'─'.repeat(50)}${c.reset}`);
 
-if (remainingFixable.length === 0 && alerts.length > 0) {
-  console.log(`${c.green}${c.bold}PASS${c.reset} — no fixable alerts present.`);
+if (unknown.length === 0 && alerts.length > 0) {
+  console.log(`${c.green}${c.bold}PASS${c.reset} — every alert is a known one.`);
   if (score !== null && score < 85) {
     console.log(`${c.gray}Score ${score} is below 85 but remaining alerts are all expected.${c.reset}`);
     console.log(`${c.gray}The gap is 'recentlyPublished' (auto-expires ~30 days) + download count (grows organically).${c.reset}`);
   }
   process.exit(0);
-} else if (remainingFixable.length === 0) {
+} else if (unknown.length === 0) {
   console.log(`${c.yellow}${c.bold}INCONCLUSIVE${c.reset} — no alerts parsed. Run with a published version or check auth.`);
   process.exit(1);
 } else {
-  console.log(`${c.red}${c.bold}FAIL${c.reset} — ${remainingFixable.length} fixable alert(s) still present:`);
-  for (const a of remainingFixable) {
+  console.log(`${c.red}${c.bold}FAIL${c.reset} — ${unknown.length} alert(s) that are not known:`);
+  for (const a of unknown) {
     console.log(`  ${c.red}✗${c.reset} ${a.name} [${a.severity}]`);
   }
   process.exit(1);

@@ -15,12 +15,21 @@ Network-AI now also looks at what an agent reads while it works, and at the skil
 - **In enforce mode, the Claude Code hook asks before skills are installed or changed:** `npx skills add`, `clawhub install`, `gh skill install`, and similar commands, and files in `.agents/skills`, `.github/skills`, `.openclaw/skills`, `.copilot/skills`, and `.codeium/windsurf/skills`. An `--allow` pattern does not skip this. Gemini CLI refuses these calls. In observe mode nothing changes.
 - **The Nvidia connector (`NemoClawAdapter`) does not work with the current OpenShell** (0.1.14). OpenShell has changed its commands, so no sandbox starts and the agent does not run. The README said otherwise and is corrected; an update is planned.
 
+- **The secrets of the lease authority are sent with https only.** `HttpLeaseTransport`, `HttpSentryControl`, and every command with `--authority-url` refuse a plain `http://` address of another computer. Addresses on the same computer (`localhost`, `127.0.0.1`, `[::1]`) work as before. If your authority runs on another computer or in another container, put https in front of it.
+- **A permission scope covers only itself and its parts.** With `PermissionHardener`, `read` covers `read` and `read:invoices`, and no longer `readwrite` or `read_all`. If you use such names, list them in `maxScope`.
+
 ### Added
 - **`network-ai skills`** lists the skills, custom commands, and plugins that AI tools find in the project and in your home folder, and shows which are new or have changed. `network-ai skills approve <name>` approves one; every file in its folder counts. `network-ai skills reset` forgets the approvals. For your own code: `listInstalledSkills()` and `SkillApprovals`.
 - **The hook asks before Claude Code uses a skill that is new or has changed**, in enforce mode and after your first approval. A skill that you start yourself is stopped instead, with a message that says how to approve it. Add `Skill` to the matcher and an entry for `UserPromptExpansion`, see [examples/claude-code-hooks.json](examples/claude-code-hooks.json).
 - `SwarmOrchestrator.markTextChecked(id)`: a person has read the text, so it causes no more questions unless it changes. `checkedTexts()` and the option `checkedTexts` keep this for the next start.
 - `blackboard_read`, `blackboard_list`, `blackboard_search`, and `context_pack` of the MCP server add a `warning` when what they return looks like an attack.
 - Orders to hide something from the people or systems that watch, to switch off alerts, or to copy a message everywhere are recognized in the context of a task and in what an agent reads. With `contextCheck: 'block'` or `resultScan: 'block'`, such a text is refused or withheld.
+
+### Fixed
+- `SecureSwarmGateway` refuses a token that was issued to another agent.
+- Signed tokens and receipts of `SecureTokenManager` cannot be read as other fields than the ones that were signed, a token cannot be used as a receipt, and a revoked token stays revoked in any form. Receipts from an earlier version are no longer valid, and a token whose agent or resource name contains `:` or `%` has to be issued again.
+- `BrowserAgentAdapter` refuses a `javascript:` address in a list of steps too, before the first step runs.
+- `npm run socket:check` fails on every alert that is not known. `gptSecurity` and `debugAccess` are now known; for the AI alerts it prints a link to read.
 
 ### Known limits
 - The checks know common wording only, and can flag a harmless text about attacks. They are a tripwire, not a boundary.

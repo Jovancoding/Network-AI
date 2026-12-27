@@ -398,6 +398,15 @@ async function testPermissionHardening() {
     fail('Data analyst has correct restrictions');
   }
   
+  // Test: a scope covers its own parts only
+  const scopes = ['read', 'read:invoices', 'readwrite', 'read,write', 'read-write', 'write']
+    .filter((scope) => permissionHardener.canAccess('data_analyst', 'SAP_API', scope).allowed);
+  if (scopes.join(' ') === 'read read:invoices') {
+    pass('A scope does not cover a longer word that starts the same');
+  } else {
+    fail('A scope does not cover a longer word that starts the same', scopes.join(' '));
+  }
+  
   // Test: Unknown agent denied
   log('\n  [BLOCK] Testing unknown agent denial...', 'blue');
   const unknownAccess = permissionHardener.canAccess('hacker_bot', 'SAP_API', 'read');
@@ -550,6 +559,34 @@ async function testSecureSwarmGateway() {
     log(`     Token ID: ${permResult.token.tokenId}`, 'cyan');
   } else {
     fail('Permission granted with secure token', permResult.reason);
+  }
+  
+  // Test: a token works only for its own agent, and only as it was signed
+  const own = permResult.token!;
+  const ownUse = await gateway.handleSecureRequest('orchestrator', 'query_state', {}, own);
+  const otherUse = await gateway.handleSecureRequest('other_agent', 'query_state', {}, own);
+  if (ownUse.allowed && !otherUse.allowed && otherUse.reason === 'Token belongs to another agent') {
+    pass('A token of one agent is refused from another');
+  } else {
+    fail('A token of one agent is refused from another', JSON.stringify([ownUse.reason, otherUse.reason]));
+  }
+  const tokens = new SecureTokenManager({ tokenSecret: randomBytes(32).toString('hex'), maxTokenAge: -1 });
+  const expired = tokens.generateToken('team:a', 'bob', 'read:x');
+  const undated = { ...expired, scope: 'read', issuedAt: 'x', expiresAt: `${expired.issuedAt}:${expired.expiresAt}` };
+  const live = new SecureTokenManager({ tokenSecret: randomBytes(32).toString('hex') });
+  const colon = live.generateToken('team:a', 'DB', 'read:x');
+  const moved = { ...colon, tokenId: `${colon.tokenId}:team`, agentId: 'a' };
+  if (!tokens.validateToken(undated as never).valid && live.validateToken(colon).valid && !live.validateToken(moved).valid) {
+    pass('A token cannot be cut into other fields');
+  } else {
+    fail('A token cannot be cut into other fields');
+  }
+  live.revokeToken(colon.tokenId);
+  const unsigned = await gateway.handleSecureRequest('orchestrator', 'query_state', {}, { ...own, signature: undefined } as never);
+  if (!live.validateToken({ ...colon, tokenId: [colon.tokenId] } as never).valid && !unsigned.allowed) {
+    pass('A revoked token stays revoked in any form, and one without a signature is refused');
+  } else {
+    fail('A revoked token stays revoked in any form, and one without a signature is refused');
   }
   
   // Test: Data encryption through gateway
