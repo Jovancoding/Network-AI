@@ -39,7 +39,9 @@ function tmpDir(): string {
 }
 
 function cleanup(dir: string): void {
-  fs.rmSync(dir, { recursive: true, force: true });
+  // The audit log is written in the background, so a file can still appear while
+  // the folder is being removed. Then try again.
+  fs.rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 });
 }
 
 // ── SECTION 1: LockedBlackboard (backing layer for bb commands) ───────────────
