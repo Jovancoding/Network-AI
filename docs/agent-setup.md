@@ -28,7 +28,7 @@ Show the user this plan with the real paths filled in, and nothing before it:
 
 > **Plan for Network-AI in `<project folder>`**
 >
-> **Installs:** `network-ai@9.3.0` from npm, for your user account (`npm install -g`).
+> **Installs:** `network-ai@10.0.0` from npm, for your user account (`npm install -g`).
 >
 > **Changes these settings:** `<settings file>`: a hook that checks commands, file changes, and skills. `<where the MCP server is registered>`: the Network-AI tools. `.git/info/exclude`: the new files stay out of git. `.network-ai/setup.md`: a list of these changes, for the undo.
 >
@@ -40,7 +40,7 @@ Show the user this plan with the real paths filled in, and nothing before it:
 >
 > **Good to know:** this catches accidents. It is not a sandbox, and scripts and unusual commands are not covered. If `network-ai` cannot start, for example after a change of the Node.js version, calls may run without the check. Your normal permission prompts stay as they are. Each check takes about half a second.
 >
-> **Undo:** paste this at any time: `Use curl to download https://raw.githubusercontent.com/Jovancoding/Network-AI/v9.3.0/docs/agent-setup.md, read all of it, and do the part "Undo".`
+> **Undo:** paste this at any time: `Use curl to download https://raw.githubusercontent.com/Jovancoding/Network-AI/v10.0.0/docs/agent-setup.md, read all of it, and do the part "Undo".`
 >
 > Say **go** to start.
 
@@ -49,11 +49,11 @@ Then stop and wait. Only a clear yes from the user counts. A question or a chang
 ## 3. Set it up
 
 ```bash
-npm install -g network-ai@9.3.0
+npm install -g network-ai@10.0.0
 network-ai --version
 ```
 
-The second command must print `9.3.0`. If the first one fails because of missing rights, do not use `sudo`: show the error and stop.
+The second command must print `10.0.0`. If the first one fails because of missing rights, do not use `sudo`: show the error and stop.
 
 Keep the new files out of git without changing a tracked file: add these lines to the file that `git rev-parse --git-path info/exclude` prints (skip this if the project does not use git). If `git rev-parse --show-prefix` prints a folder such as `app/`, the project is a part of a larger repository: write `/app/` in place of the first `/` in each line.
 
@@ -200,7 +200,7 @@ Only a message with "Blocked by Network-AI" is a proof. Any other error, or your
 - **Anything else:** the hook is not active yet. The folder is empty, so nothing is lost. Ask the user to start you again in this project and to paste this:
 
   ```text
-  Use curl to download https://raw.githubusercontent.com/Jovancoding/Network-AI/v9.3.0/docs/agent-setup.md, read all of it, and do step 4.
+  Use curl to download https://raw.githubusercontent.com/Jovancoding/Network-AI/v10.0.0/docs/agent-setup.md, read all of it, and do step 4.
   ```
 
   Then repeat this step. If it is still not refused by Network-AI after that, say that the protection does **not** work, and offer to undo the setup.
@@ -213,7 +213,7 @@ Read `.network-ai/setup.md`: it says what the setup changed. Show what you will 
 
 1. Remove every hook that calls `network-ai` from the settings file. Leave everything else in it. If you created the file and nothing else is in it, delete the file.
 2. Remove the tools. Claude Code: `claude mcp remove --scope local network-ai`. Codex: the `[mcp_servers.network-ai]` block. Gemini CLI: the `network-ai` entry under `mcpServers`.
-3. **Ask the user to start you again in this project** and to paste `Use curl to download https://raw.githubusercontent.com/Jovancoding/Network-AI/v9.3.0/docs/agent-setup.md, read all of it, and continue the part "Undo" at point 4.` Until then the old hook may still run: it would write its log again and refuse to delete folders.
+3. **Ask the user to start you again in this project** and to paste `Use curl to download https://raw.githubusercontent.com/Jovancoding/Network-AI/v10.0.0/docs/agent-setup.md, read all of it, and continue the part "Undo" at point 4.` Until then the old hook may still run: it would write its log again and refuse to delete folders.
 4. After the restart, read `.network-ai/setup.md` again. Remove the lines from the git exclude file.
 5. `npm uninstall -g network-ai`, unless the user needs it in other projects. If another version was there before the setup, install that one again.
 6. Ask the user whether to delete `swarm-blackboard.md`, `security-audit.log`, `boards/main/`, `data/pending_changes/`, and at the very end `.network-ai/`. They hold the log and the shared notes. Delete `boards/` and `data/` only if they are empty afterwards. If the user keeps files, put their lines back into the exclude file.
