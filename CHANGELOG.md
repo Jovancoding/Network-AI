@@ -5,18 +5,18 @@ All notable changes to Network-AI will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased]
+## [10.0.0] - 2026-12-27
 
-Network-AI now also looks at what an agent reads while it works, and at the skills that are installed. You may get more approval questions than before, so read the next part first.
+Network-AI now also looks at what an agent reads while it works, and at the skills that are installed. You may get more approval questions than before, and some defaults are stricter, so read the next part first. That is also why this is a new major version.
 
 ### Before you update
 - **More approval questions, for everyone.** When an agent reads a text that looks like an attack during its task, its commands and file changes through `AgentRuntime` need approval until the task ends, and `AuthGuardian` refuses its requests. Until now only the context of a task could cause this. Now blackboard entries, results of other agents, and results of MCP tools do too. The question names the source, for example `the blackboard entry mail:1, written by reader`. `caution: 'off'` switches it off, as before.
 - **Results of outside tools are checked by default.** The default of `resultScan` in `MCPToolConsumer` is `'flag'` instead of `'off'`: a suspicious result emits `tool-result-flagged` and starts the caution above, and the agent still gets it unchanged. `resultScan: 'off'` brings the old behaviour back.
 - **In enforce mode, the Claude Code hook asks before skills are installed or changed:** `npx skills add`, `clawhub install`, `gh skill install`, and similar commands, and files in `.agents/skills`, `.github/skills`, `.openclaw/skills`, `.copilot/skills`, and `.codeium/windsurf/skills`. An `--allow` pattern does not skip this. Gemini CLI refuses these calls. In observe mode nothing changes.
-- **The Nvidia connector (`NemoClawAdapter`) does not work with the current OpenShell** (0.1.14). OpenShell has changed its commands, so no sandbox starts and the agent does not run. The README said otherwise and is corrected; an update is planned.
-
 - **The secrets of the lease authority are sent with https only.** `HttpLeaseTransport`, `HttpSentryControl`, and every command with `--authority-url` refuse a plain `http://` address of another computer. Addresses on the same computer (`localhost`, `127.0.0.1`, `[::1]`) work as before. If your authority runs on another computer or in another container, put https in front of it.
 - **A permission scope covers only itself and its parts.** With `PermissionHardener`, `read` covers `read` and `read:invoices`, and no longer `readwrite` or `read_all`. If you use such names, list them in `maxScope`.
+- **Receipts of `SecureTokenManager` from an earlier version are no longer valid,** and a token whose agent or resource name contains `:` or `%` has to be issued again.
+- **The Nvidia connector (`NemoClawAdapter`) does not work with the current OpenShell** (0.1.14). OpenShell has changed its commands, so no sandbox starts and the agent does not run. The README said otherwise and is corrected; an update is planned.
 
 ### Added
 - **`network-ai skills`** lists the skills, custom commands, and plugins that AI tools find in the project and in your home folder, and shows which are new or have changed. `network-ai skills approve <name>` approves one; every file in its folder counts. `network-ai skills reset` forgets the approvals. For your own code: `listInstalledSkills()` and `SkillApprovals`.
@@ -27,18 +27,16 @@ Network-AI now also looks at what an agent reads while it works, and at the skil
 
 ### Fixed
 - `SecureSwarmGateway` refuses a token that was issued to another agent.
-- Signed tokens and receipts of `SecureTokenManager` cannot be read as other fields than the ones that were signed, a token cannot be used as a receipt, and a revoked token stays revoked in any form. Receipts from an earlier version are no longer valid, and a token whose agent or resource name contains `:` or `%` has to be issued again.
+- Signed tokens and receipts of `SecureTokenManager` cannot be read as other fields than the ones that were signed, a token cannot be used as a receipt, and a revoked token stays revoked in any form.
 - `BrowserAgentAdapter` refuses a `javascript:` address in a list of steps too, before the first step runs.
 - `npm run socket:check` fails on every alert that is not known. `gptSecurity` and `debugAccess` are now known; for the AI alerts it prints a link to read.
+- The alarm on Windows no longer comes up to five minutes late when a second trap file is touched right after the first.
 
 ### Known limits
 - The checks know common wording only, and can flag a harmless text about attacks. They are a tripwire, not a boundary.
 - The caution covers actions through `AgentRuntime`, `AuthGuardian`, and `EgressProxy` in the same process. An agent in another program gets a warning only, also for a text that was marked as checked.
 - Beyond the first 5,000 folders of a project, skills are not found. A skill whose Python scripts write `__pycache__` into its folder counts as changed; set `PYTHONDONTWRITEBYTECODE=1`.
 - The hook does not know skills that a program has built in, that an organization installs, or that are named only on the command line of Claude Code, and does not ask before their use. For Codex and Gemini CLI, the use of a skill is not checked.
-
-### Fixed
-- The alarm on Windows no longer comes up to five minutes late when a second trap file is touched right after the first.
 
 ## [9.3.0] - 2026-12-27
 
