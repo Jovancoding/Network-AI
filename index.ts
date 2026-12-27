@@ -32,7 +32,7 @@ import { SharedBlackboard } from './lib/shared-blackboard';
 import { AuthGuardian, type JustificationMode } from './lib/auth-guardian';
 import { checkInstruction, injectionMessage, instructionProblem } from './lib/instruction-limit';
 import { checkMaterial, contextCheckOf, cautionReason, contextWarning, type ContextCheck, type MaterialResult } from './lib/task-material';
-import { cautionFor, cautionToPass, cautionSettingOf, noticedEntry, noticedResult, passCaution, runTask, suspiciousEntries, unwatched, type CautionSetting, type OnNoticed } from './lib/caution';
+import { cautionToPass, cautionSettingOf, noticedEntry, noticedResult, passCaution, runTask, suspiciousEntries, unwatched, type CautionSetting, type OnNoticed } from './lib/caution';
 import { MaterialWatch } from './lib/material-watch';
 import { attachRequest, detached, OriginalRequestStore, type OriginalRequest } from './lib/original-request';
 import { ExplainabilityTracer } from './lib/explainability';

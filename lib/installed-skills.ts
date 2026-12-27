@@ -9,12 +9,12 @@
  */
 
 import { createHash, randomBytes } from 'crypto';
-import { closeSync, mkdirSync, openSync, readdirSync, readFileSync, readSync, realpathSync, renameSync, statSync, unlinkSync, type Dirent } from 'fs';
+import { closeSync, fstatSync, mkdirSync, openSync, readdirSync, readFileSync, readSync, realpathSync, renameSync, statSync, unlinkSync, type Dirent } from 'fs';
 import { homedir } from 'os';
 import { basename, dirname, join, resolve } from 'path';
 import { ValidationError } from './errors';
 import { InputSanitizer } from '../security';
-import { readTextFile, writeFileNoLinks } from './safe-fs';
+import { openForRead, readTextFile, writeFileNoLinks } from './safe-fs';
 
 /** Folders in which common AI tools look for skills, in a project and in the home folder. */
 export const SKILL_FOLDERS: readonly string[] = [
@@ -304,17 +304,20 @@ function hashesOf(root: string): Map<string, string> {
   let bytes = 0;
   const visit = (path: string, name: string, above: readonly string[]): void => {
     const real = realpathSync.native(path);
-    const s = statSync(real);
-    if (s.isDirectory()) {
+    if (isKind(real, 'folder')) {
       if (above.includes(real)) { hashes.set(`${name}/`, 'contains itself'); return; }
       if (above.length > MAX_DEPTH) throw new Error('its folders are nested too deeply');
       for (const entry of readdirSync(real)) visit(join(real, entry), name === '' ? entry : `${name}/${entry}`, [...above, real]);
       return;
     }
-    if (!s.isFile()) throw new Error('it contains something that is no file and no folder');
-    bytes += s.size;
-    if (hashes.size >= MAX_FILES || bytes > MAX_BYTES) throw new Error(`it has more than ${MAX_FILES} files or ${MAX_BYTES / 1024 / 1024} MB`);
-    hashes.set(name === '' ? basename(real) : name, createHash('sha256').update(readFileSync(real)).digest('hex'));
+    const fd = openForRead(real, { refuseHardLinks: false });
+    try {
+      bytes += fstatSync(fd).size;
+      if (hashes.size >= MAX_FILES || bytes > MAX_BYTES) throw new Error(`it has more than ${MAX_FILES} files or ${MAX_BYTES / 1024 / 1024} MB`);
+      hashes.set(name === '' ? basename(real) : name, createHash('sha256').update(readFileSync(fd)).digest('hex'));
+    } finally {
+      closeSync(fd);
+    }
   };
   visit(root, '', []);
   return hashes;
@@ -420,7 +423,8 @@ export class SkillApprovals {
     if (!this.started) return null;
     const wanted = foldName(name);
     // `apps/web:deploy` is the skill `deploy` of the folder `apps/web`.
-    const inFolder = /^[^:]*\/[^:]*:(.+)$/.exec(wanted)?.[1];
+    const colon = wanted.indexOf(':');
+    const inFolder = wanted.slice(0, Math.max(colon, 0)).includes('/') ? wanted.slice(colon + 1) : null;
     const skills = listInstalledSkills(places).filter((s) => s.claude);
     const named = skills.filter((s) => s.names.some((n) => foldName(n) === wanted || foldName(n) === inFolder));
     // One that hides its name could have this one.
