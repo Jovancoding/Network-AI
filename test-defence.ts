@@ -810,6 +810,8 @@ const KNOWN_SINKS: Record<string, number> = {
   'lib/ai-detector/collect.ts': 1,
   'lib/assurance/fact-check.ts': 1,
   'lib/governance/escalation-server.ts': 1,
+  // Windows PowerShell with a fixed script, started by the operator's `network-ai alarm` and `network-ai emergency-stop`.
+  'lib/host-guard/index.ts': 1,
   'lib/legacy-shield/flow.ts': 1,
   'lib/mcp-tool-consumer.ts': 4,
   'lib/perpetual/egress-proxy.ts': 2,

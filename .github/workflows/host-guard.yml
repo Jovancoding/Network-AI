@@ -1,0 +1,41 @@
+name: Alarm and emergency stop on Windows
+
+# Sets the alarm up for real, touches a trap file, cuts the network of the
+# runner and switches it on again, and removes everything. The other checks run
+# on Linux, where none of this exists. The runner already has administrator rights,
+# so the question of Windows for them is not covered here.
+
+"on":
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  windows:
+    runs-on: windows-latest
+    timeout-minutes: 20
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Setup Node.js
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce  # v6
+        with:
+          node-version: 22
+          cache: 'npm'
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Set up, alarm, stop, undo, and remove
+        run: npm run test:host-guard
+        env:
+          NETWORK_AI_GUARD_LIVE: '1'

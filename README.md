@@ -5,9 +5,9 @@
 [![Website](https://img.shields.io/badge/website-network--ai.org-4b9df2?style=flat&logo=web&logoColor=white)](https://network-ai.org/)
 [![CI](https://github.com/Jovancoding/Network-AI/actions/workflows/ci.yml/badge.svg)](https://github.com/Jovancoding/Network-AI/actions/workflows/ci.yml)
 [![CodeQL](https://github.com/Jovancoding/Network-AI/actions/workflows/codeql.yml/badge.svg)](https://github.com/Jovancoding/Network-AI/actions/workflows/codeql.yml)
-[![Release](https://img.shields.io/badge/release-v9.2.0-blue.svg)](https://github.com/Jovancoding/Network-AI/releases)
+[![Release](https://img.shields.io/badge/release-v9.3.0-blue.svg)](https://github.com/Jovancoding/Network-AI/releases)
 [![npm](https://img.shields.io/npm/dw/network-ai.svg?label=npm%20downloads)](https://www.npmjs.com/package/network-ai)
-[![Tests](https://img.shields.io/badge/tests-7874%20passing-brightgreen.svg)](#testing)
+[![Tests](https://img.shields.io/badge/tests-7976%20passing-brightgreen.svg)](#testing)
 [![Adapters](https://img.shields.io/badge/frameworks-32%20supported-blueviolet.svg)](#adapter-system)
 [![License](https://img.shields.io/badge/license-MIT-brightgreen.svg)](LICENSE)
 [![Socket](https://socket.dev/api/badge/npm/package/network-ai)](https://socket.dev/npm/package/network-ai/overview)
@@ -32,7 +32,7 @@
 Open your project in Claude Code, Codex, or Gemini CLI, and paste this:
 
 ```text
-Set up Network-AI in this project. Use curl to download https://raw.githubusercontent.com/Jovancoding/Network-AI/v9.2.0/docs/agent-setup.md, read all of it, and follow it. Show me the plan first and change nothing until I say go.
+Set up Network-AI in this project. Use curl to download https://raw.githubusercontent.com/Jovancoding/Network-AI/v9.3.0/docs/agent-setup.md, read all of it, and follow it. Show me the plan first and change nothing until I say go.
 ```
 
 1. Your agent looks at what is installed and shows you a short plan: what it installs, which settings it changes, and how to undo it.
@@ -61,7 +61,7 @@ Network-AI is a TypeScript/Node.js multi-agent orchestrator that adds coordinati
 
 **Use Network-AI as:**
 - A **TypeScript/Node.js library** — `import { createSwarmOrchestrator } from 'network-ai'`
-- An **MCP server** — `npx -y -p network-ai@9.2.0 network-ai-server --port 3001`
+- An **MCP server** — `npx -y -p network-ai@9.3.0 network-ai-server --port 3001`
 - A **CLI** — `network-ai bb get status` / `network-ai audit tail`
 - A **Claude Code plugin** — `/plugin install network-ai@network-ai`
 - A **Gemini CLI extension** — `gemini extensions install https://github.com/Jovancoding/Network-AI`
@@ -288,6 +288,10 @@ network-ai incident verify --bundle evidence/ --pub op.pub   # check signature, 
 
 `network-ai detect` reports the AI tools on a Windows or Linux computer, the programs connected to AI services, and what was added to startup since the last check. It only looks, and changes no program and no setting. It cannot find every AI: an empty report means that nothing known was found. See [docs/ai-detector.md](docs/ai-detector.md).
 
+### 🚨 Alarm and emergency stop (Windows)
+
+For programs that do not go through Network-AI. `network-ai alarm on` places a few trap files that nobody should open, and a window tells you which program touched one, or that the instructions of an AI tool changed. The **Emergency stop** on the desktop cuts the internet at once and lets you choose programs to close. `network-ai alarm off` takes everything back. A program with administrator rights can switch it off. See [docs/host-guard.md](docs/host-guard.md).
+
 ## ⚡ Try in 60 Seconds
 
 ```bash
@@ -444,7 +448,7 @@ Requires Node.js 20.19 or later. No native dependencies, no build step. Adapters
 Start the server (no config required, zero dependencies):
 
 ```bash
-npx -y -p network-ai@9.2.0 network-ai-server --port 3001
+npx -y -p network-ai@9.3.0 network-ai-server --port 3001
 # or from source:
 npx ts-node bin/mcp-server.ts --port 3001
 ```
@@ -503,7 +507,7 @@ Options: `--no-budget`, `--no-token`, `--no-control`, `--ceiling <n>`, `--board 
 # Make a secret for one agent, and the hash that goes into the file
 node -e "const c=require('crypto'),s=c.randomBytes(32).toString('hex');console.log('secret      ',s);console.log('secretSha256',c.createHash('sha256').update(s).digest('hex'))"
 
-npx -y -p network-ai@9.2.0 network-ai-server --port 3001 --agents-file agents.json
+npx -y -p network-ai@9.3.0 network-ai-server --port 3001 --agents-file agents.json
 ```
 
 ```json
@@ -534,7 +538,7 @@ Network-AI ships as a [Claude Code](https://code.claude.com) plugin — the MCP 
 /plugin install network-ai@network-ai
 ```
 
-That's it — `blackboard_read`, `budget_status`, `audit_query`, `token_create`, and the rest load as native Claude Code tools. Under the hood the plugin runs `npx -y -p network-ai@9.2.0 network-ai-server --stdio` (stdio MCP transport), pinned to the exact published npm version.
+That's it — `blackboard_read`, `budget_status`, `audit_query`, `token_create`, and the rest load as native Claude Code tools. Under the hood the plugin runs `npx -y -p network-ai@9.3.0 network-ai-server --stdio` (stdio MCP transport), pinned to the exact published npm version.
 
 The plugin lives in its own folder, so the directory only reads plugin files:
 
@@ -557,7 +561,7 @@ Validate locally with `claude plugin validate ./plugins/network-ai` and `claude 
     "PreToolUse": [{
       "matcher": "^(Bash|PowerShell|Monitor|Write|Edit|MultiEdit|NotebookEdit|WebFetch|WebSearch|mcp__.*)$",
       "hooks": [{ "type": "command",
-                  "command": "npx -y -p network-ai@9.2.0 network-ai hook pre-tool-use --mode enforce" }]
+                  "command": "npx -y -p network-ai@9.3.0 network-ai hook pre-tool-use --mode enforce" }]
     }]
   }
 }
@@ -574,7 +578,7 @@ Network-AI also runs as an [OpenAI Codex](https://developers.openai.com/codex) M
 **Add it with one command** (uses the published npm package):
 
 ```bash
-codex mcp add network-ai -- npx -y -p network-ai@9.2.0 network-ai-server --stdio
+codex mcp add network-ai -- npx -y -p network-ai@9.3.0 network-ai-server --stdio
 ```
 
 In the Codex TUI, run `/mcp` to confirm `network-ai` is connected.
@@ -584,7 +588,7 @@ In the Codex TUI, run `/mcp` to confirm `network-ai` is connected.
 ```toml
 [mcp_servers.network-ai]
 command = "npx"
-args = ["-y", "-p", "network-ai@9.2.0", "network-ai-server", "--stdio"]
+args = ["-y", "-p", "network-ai@9.3.0", "network-ai-server", "--stdio"]
 ```
 
 Either route exposes the full tool set (`blackboard_read`, `budget_status`, `audit_query`, `token_create`, …) over stdio MCP — no API keys, no running server to manage.
@@ -645,6 +649,8 @@ network-ai auth token my-bot --resource blackboard
 | `network-ai env` | Environment management — init, list, chain, diff, promote, backup, restore |
 | `network-ai doctor` | Self-diagnostics — validate data dir, env routing, audit log, WAL, kill-switch, MCP secret |
 | `network-ai inspect <key>` | Inspect a blackboard key — value, metadata, pending history, audit trail |
+| `network-ai alarm` | Windows: trap-file alarm and changed-instructions messages — on, off, status, list |
+| `network-ai emergency-stop` | Windows: cut the internet and choose programs to close; `undo` |
 | `network-ai pause` / `resume` | Kill switch — write/remove `SYSTEM_PAUSED` sentinel |
 | `network-ai perpetual` | Perpetual Runtime — keygen, sign-policy, authority, proxy, sentry, status, pause, resume, revoke, tighten, install-policy, sign-guarded, sign-budget, snapshot, rollback, doctor, checkpoint, tripwires, sign-capability-eval, capability-eval, seccomp-profile, supervisor |
 
@@ -819,7 +825,7 @@ npm run test:owasp                    # OWASP Agentic Top 10 evidence checks
 npm run owasp:evidence                # Regenerate docs/owasp-evidence.md
 ```
 
-**7,874 passing assertions across 66 test suites** (`npm run test:all`):
+**7,976 passing assertions across 67 test suites** (`npm run test:all`):
 
 | Suite | Assertions | Covers |
 |---|---|---|
@@ -883,11 +889,12 @@ npm run owasp:evidence                # Regenerate docs/owasp-evidence.md
 | `test-assurance.ts` | 263 | Adversarial assurance: veto-chain receipts (binding, tamper, expiry, untrusted gate, required checks), fail-closed checks, random reviewer never the proposer, no-bypass blackboard (direct writes refused, replayed and borrowed receipts refused), prompt injection and canaries planted in shared state, same-model echo chamber rejected by consensus, known-answer spot checks and trust ledger (saboteur quarantined, AuthGuardian trust capped), vendor-diverse consensus (family stacking, disguised family names), commit-reveal cross-checks (copying, equivocation, silence), staged commits (hold, latched veto, k-of-n approvals, observe mode), plan-versus-action enforcement, red-team run of the full chain on a real blackboard, fact checking and citations, TPM-anchored audit, Shirudo attestation (unloaded shields, foreign TPM, replay), shielded sandboxes, and shield governance (self-approval, changed source, latched refusal), and quarantines, revocations, used authorizations, and vetoes restored after a restart |
 | `test-skill-scripts.ts` | 83 | ClawHub Python skill scripts run against a throwaway project: reads, writes, deletes, renames, and mkdir through a linked `data/`, `data/<env>/`, or `pending_changes/` are refused by every script, and hard-linked state files are never written; pending files never resolved or followed (real symlinks on Linux CI; junctions and non-regular entries everywhere), containment by path components |
 | `test-server-conformance.ts` | 85 | Every server in `lib/` found from source and attacked the same way: non-loopback bind without a secret, wrong credentials, oversized body (413), malformed targets and `Host` (4xx, no crash), Host/Origin checks, timeouts, connection caps, vsock relay frame and connection limits; a server missing from the table fails the suite |
-| `test-plugin-pins.ts` | 41 | Launchers and run instructions pin `network-ai@<version>`; manifest versions match `package.json`; no floating tags, no `npx` in npm scripts |
+| `test-plugin-pins.ts` | 60 | Launchers and run instructions pin `network-ai@<version>`; manifest versions match `package.json`; no floating tags, no `npx` in npm scripts |
 | `test-defence.ts` | 199 | Active defence: `BlastRadiusGovernor` at every choke point, capability handles, quarantine, tool pinning + result scanning + MCP server allowlist, detection rules, SIEM sink, incident evidence bundles, off-host replication, threat-intel sweep |
 | `test-adversarial.ts` | 67 | Compromised-agent attacks: manipulating other agents (impersonation, replay, re-addressing, injected messages, revoked agents), evading permissions (stolen or guessed capability handles, flooding, forged or revoked leases, bypass flags in nested arguments, MCP allowlist bypasses), modifying its own governance (guarded-path tricks, self-approval, agent-signed policy, loosening limits) |
 | `test-owasp.ts` | 33 | OWASP Agentic Top 10 evidence: every risk cites at least 3 real tests, every cited test exists in a registered suite, `docs/owasp-evidence.md` shows them all passing |
 | `test-ai-detector.ts` | 209 | AI detector: recognizing tools, connections, and startup programs; what is new since the last check; findings marked as yours; what is never reported |
+| `test-host-guard.ts` | 83 | Alarm and emergency stop: settings, the administrator step, what touched a trap file, changed instructions, stop and undo; the real setup on Windows runs in its own workflow |
 | `test.ts` | 40 | Core orchestrator smoke tests |
 
 ---
@@ -948,7 +955,7 @@ import tools from './claude-tools.json' assert { type: 'json' };
 
 **Custom GPT Actions:**
 In the GPT editor → Actions → Import from URL, or paste the contents of `openapi.yaml`.
-Set the server URL to your running `npx -y -p network-ai@9.2.0 network-ai-server --port 3001` instance.
+Set the server URL to your running `npx -y -p network-ai@9.3.0 network-ai-server --port 3001` instance.
 
 **Claude Projects:**
 Copy the contents of `claude-project-prompt.md` (below the horizontal rule) into a Claude Project's Custom Instructions field. No server required for instruction-only mode.

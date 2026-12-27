@@ -16,7 +16,7 @@ Unsolicited PRs without a linked, approved issue will be closed.
 
 ### Code Quality
 
-- All 7,874 existing tests must pass (`npm run test:all`) — CI runs every suite on Node 20, 22, and 24 for each pull request
+- All 7,976 existing tests must pass (`npm run test:all`) — CI runs every suite on Node 20, 22, and 24 for each pull request
 - Zero TypeScript compile errors (`npm run typecheck`)
 - New features must include tests with >90% branch coverage
 - Follow existing code style and patterns
@@ -46,7 +46,7 @@ Unsolicited PRs without a linked, approved issue will be closed.
 2. Implement your change with tests
 3. Run the full test suite:
    ```bash
-   npm run test:all   # 7,874 tests across 66 suites
+   npm run test:all   # 7,976 tests across 67 suites
    npm run typecheck
    ```
 4. Open a PR referencing the approved issue
@@ -86,7 +86,7 @@ Requires Node.js 20.19 or newer (the post-quantum library is loaded with `requir
 git clone https://github.com/Jovancoding/Network-AI.git
 cd Network-AI
 npm install
-npm run test:all  # Run all 7,874 tests (66 suites)
+npm run test:all  # Run all 7,976 tests (67 suites)
 npm run test:all -- --shard 2/4  # The second of the four parts that CI runs
 npm run test:phase4  # Phase 4 behavioral control plane tests only
 npx ts-node test-perpetual.ts         # Perpetual Runtime: leases, durable authority state, egress, CLI
