@@ -27,6 +27,22 @@
   <b>If Network-AI is useful to you, consider <a href="https://github.com/Jovancoding/Network-AI">giving it a star ⭐</a> — it helps others find the project.</b>
 </p>
 
+## 🚀 Start with one message
+
+Open your project in Claude Code, Codex, or Gemini CLI, and paste this:
+
+```text
+Set up Network-AI in this project. Use curl to download https://raw.githubusercontent.com/Jovancoding/Network-AI/v9.1.0/docs/agent-setup.md, read all of it, and follow it. Show me the plan first and change nothing until I say go.
+```
+
+1. Your agent looks at what is installed and shows you a short plan: what it installs, which settings it changes, and how to undo it.
+2. You say **go**.
+3. It sets everything up, checks it, and shows you one refused command as proof.
+
+From then on, the usual commands that delete folders, force-push, or throw away uncommitted work are refused, every checked call is logged on your computer, and your agent has shared notes, budgets, and an audit log. This catches accidents; it is not a sandbox. You can read [the guide your agent follows](docs/agent-setup.md) first. Needs Node.js 20.19 or later.
+
+---
+
 Network-AI is a TypeScript/Node.js multi-agent orchestrator that adds coordination, guardrails, and governance to any AI agent stack.
 
 - **Shared blackboard with locking** — atomic `propose → validate → commit` prevents race conditions and split-brain failures across parallel agents
@@ -887,6 +903,7 @@ npm run owasp:evidence                # Regenerate docs/owasp-evidence.md
 | [THREAT_MODEL.md](THREAT_MODEL.md) | Adversary profiles (incl. self-modifying long-running agents, quantum-capable attackers, attackers between agents), trust boundaries, explicit non-goals, security controls summary |
 | [docs/owasp-evidence.md](docs/owasp-evidence.md) | Generated OWASP Agentic Top 10 evidence: the tests behind each risk and their last result |
 | [docs/audit-scope.md](docs/audit-scope.md) | Scope pack for the external cryptographic review and penetration test: constructions, signed formats, invariants, open questions |
+| [docs/agent-setup.md](docs/agent-setup.md) | Setup guide that a coding agent follows after one pasted message: plan, settings, proof, undo |
 | [docs/governance.md](docs/governance.md) | Escalation ledger, signed directives, and caps for large groups of agents |
 | [MIGRATION-8.0.md](MIGRATION-8.0.md) | Upgrading to 8.0 and later 8.x: receivers refuse plaintext by default, upgrade order, temporary opt-out |
 | [docs/hardened-deployment.md](docs/hardened-deployment.md) | Production deployment of the Perpetual Runtime: keys and signers, posture gate, durable authority state, tripwires, checkpoints, attestation, audit, compromise runbook, drills |

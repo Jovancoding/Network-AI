@@ -90,7 +90,7 @@ function testTextPins(): void {
     text.split('\n').forEach((line, i) => {
       if (/npx (?:-y )?(?:-p )?network-ai(?![-@\w])/.test(line) || /npx (?:-y )?network-ai-(?:server|console|dashboard)\b/.test(line)) unpinned.push(`${f}:${i + 1}`);
       if (/"-p",\s*"network-ai"/.test(line)) unpinned.push(`${f}:${i + 1}`);
-      for (const m of line.matchAll(/network-ai@(\d+\.\d+\.\d+)/g)) if (m[1] !== version) stale.push(`${f}:${i + 1} (${m[1]})`);
+      for (const m of line.matchAll(/(?:network-ai@|Network-AI\/v)(\d+\.\d+\.\d+)/g)) if (m[1] !== version) stale.push(`${f}:${i + 1} (${m[1]})`);
       if (/@latest\b/.test(line)) latest.push(`${f}:${i + 1}`);
     });
   }

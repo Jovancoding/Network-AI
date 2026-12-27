@@ -45,6 +45,7 @@
 import * as fs from 'fs';
 import * as path from 'path';
 import { AuthGuardian } from './auth-guardian';
+import { isDestructiveCommand } from './destructive-commands';
 import { ValidationError } from './errors';
 
 // ============================================================================
@@ -85,6 +86,16 @@ export interface PreToolUseHookOutput {
     permissionDecision?: HookPermissionDecision;
     permissionDecisionReason?: string;
   };
+}
+
+/**
+ * JSON for the Gemini CLI `BeforeTool` hook. A call that a person would have
+ * to confirm is denied, because not every version of Gemini CLI can ask. An empty object leaves the
+ * call to Gemini's own approval.
+ */
+export interface BeforeToolHookOutput {
+  decision?: 'deny';
+  reason?: string;
 }
 
 /** Audit entry emitted for every processed hook call */
@@ -156,6 +167,13 @@ export interface ClaudeHookBridgeOptions {
    * commands and MCP inputs ask even without deny patterns. Default: 1,048,576.
    */
   maxInputLength?: number;
+  /**
+   * Refuse shell commands that delete folders, force-push, or throw away
+   * uncommitted work ({@link isDestructiveCommand}), in both modes. Only the
+   * command is checked, so a file that mentions such a command can be written.
+   * Default: false.
+   */
+  blockDestructive?: boolean;
   /** Callback invoked with every audit entry */
   onAudit?: (entry: HookAuditEntry) => void;
   /**
@@ -181,6 +199,16 @@ export const PERMISSION_BYPASS_FLAGS: readonly RegExp[] = [
   /\bdanger-full-access\b/i,
   /(?:^|[^\w-])--yolo\b/i,
 ];
+
+/** Names of Gemini CLI tools, as the Claude Code tools that do the same. */
+const GEMINI_TOOL_NAMES: Record<string, string> = {
+  run_shell_command: 'Bash',
+  write_file: 'Write',
+  replace: 'Edit',
+  read_file: 'Read',
+  web_fetch: 'WebFetch',
+  google_web_search: 'WebSearch',
+};
 
 /**
  * A known coding-agent CLI at the start of one command segment (optionally
@@ -301,6 +329,15 @@ const READ_ONLY_COMMAND_RE = /^\s*(?:ls|dir|cat|type|head|tail|wc|grep|get-conte
 
 /** `git add` and `git commit` store files and do not change them. Without an operator, naming a file is harmless. */
 const GIT_RECORD_RE = /^\s*git (?:add|commit)(?:\s|$)/i;
+
+/**
+ * How to read the command of a shell tool. On Windows, Gemini CLI and Codex
+ * (whose events have a `turn_id`) run PowerShell but do not say so.
+ */
+function shellsOf(toolName: string, input: ClaudeHookInput): Array<'bash' | 'powershell'> {
+  if (toolName === 'PowerShell') return ['powershell'];
+  return process.platform === 'win32' && (input.hook_event_name === 'BeforeTool' || 'turn_id' in input) ? ['bash', 'powershell'] : ['bash'];
+}
 
 /** Whether a path is too long or deep to resolve safely in a hook. */
 function isPathTooLong(p: string): boolean {
@@ -557,11 +594,13 @@ export class ClaudeHookBridge {
   private readonly maxTargetLength: number;
   private readonly maxInputLength: number;
   private readonly allowBypassFlags: boolean;
+  private readonly blockDestructive: boolean;
   /** Normalized paths of this bridge's own files and the agent's relocated config directory */
   private readonly protectedPaths: readonly string[];
 
   constructor(options: ClaudeHookBridgeOptions = {}) {
     this.allowBypassFlags = options.allowPermissionBypassFlags === true;
+    this.blockDestructive = options.blockDestructive === true;
     this.agentId = options.agentId ?? 'claude-code';
     this.mode = options.mode ?? 'observe';
     this.denyPatterns = compilePatterns(options.denyPatterns, 'denyPatterns');
@@ -678,6 +717,14 @@ export class ClaudeHookBridge {
       }
     }
 
+    // 1b. Destructive commands.
+    const command = input.tool_input?.['command'];
+    if (this.blockDestructive && SHELL_TOOLS.has(toolName) && typeof command === 'string'
+      && shellsOf(toolName, input).some((shell) => isDestructiveCommand(command, { shell, exists: (p) => !isPathTooLong(p) && fs.existsSync(toAbsolute(this.cwdOf(input), p)) }))) {
+      return this.decide(input, toolName, displayTarget, 'deny',
+        'Blocked by Network-AI: this command can delete folders, force-push, or throw away uncommitted work. If it is really needed, a person can run it in a terminal');
+    }
+
     // 2. The agent must not quietly change what governs it. No allow pattern
     // covers this; observe mode only leaves it to the agent's own prompt.
     const touchesOwnControls = this.mayChangeProtectedFiles(toolName, input);
@@ -739,10 +786,22 @@ export class ClaudeHookBridge {
   }
 
   /**
+   * Handle the `BeforeTool` event of Gemini CLI with the same checks as
+   * {@link handlePreToolUse}. A call that would ask a person is denied.
+   */
+  async handleBeforeTool(input: ClaudeHookInput): Promise<BeforeToolHookOutput> {
+    const name = typeof input.tool_name === 'string' ? input.tool_name : 'unknown';
+    const out = await this.handlePreToolUse({ ...input, tool_name: Object.hasOwn(GEMINI_TOOL_NAMES, name) ? GEMINI_TOOL_NAMES[name] : name });
+    const { permissionDecision: decision, permissionDecisionReason: reason } = out.hookSpecificOutput;
+    return decision === 'deny' || decision === 'ask' ? { decision: 'deny', reason: reason ?? 'Blocked by Network-AI' } : {};
+  }
+
+  /**
    * Dispatch a hook input by its `hook_event_name`.
    */
-  async handle(input: ClaudeHookInput): Promise<PreToolUseHookOutput | Record<string, never>> {
+  async handle(input: ClaudeHookInput): Promise<PreToolUseHookOutput | BeforeToolHookOutput> {
     if (input.hook_event_name === 'PreToolUse') return this.handlePreToolUse(input);
+    if (input.hook_event_name === 'BeforeTool') return this.handleBeforeTool(input);
     if (input.hook_event_name === 'PostToolUse') return this.handlePostToolUse(input);
     throw new Error(`ClaudeHookBridge: unsupported hook event "${input.hook_event_name}"`);
   }

@@ -1327,7 +1327,9 @@ export type { EnvironmentHealth, EnvironmentHealthStatus, LandscapeAgentOptions 
 export { ApprovalInbox } from './lib/approval-inbox';
 export type { ApprovalEntry, ApprovalInboxOptions, ApprovalStatus, InboxEvent, InboxEventType, InboxStats } from './lib/approval-inbox';
 export { ClaudeHookBridge, DEFAULT_TOOL_RESOURCE_MAP } from './lib/claude-hooks';
-export type { ClaudeHookBridgeOptions, ClaudeHookInput, ClaudeHookEvent, HookPermissionDecision, PreToolUseHookOutput, HookAuditEntry } from './lib/claude-hooks';
+export { isDestructiveCommand } from './lib/destructive-commands';
+export type { DestructiveCommandOptions } from './lib/destructive-commands';
+export type { ClaudeHookBridgeOptions, ClaudeHookInput, ClaudeHookEvent, HookPermissionDecision, PreToolUseHookOutput, BeforeToolHookOutput, HookAuditEntry } from './lib/claude-hooks';
 export { createElicitationApprovalCallback, StdioElicitationChannel } from './lib/mcp-elicitation';
 export type { ElicitationCreateParams, ElicitationResult, ElicitationRequestSender, ElicitationRequestedSchema, ElicitationSchemaProperty, ElicitationApprovalOptions } from './lib/mcp-elicitation';
 export { A2AServer } from './lib/a2a-server';
