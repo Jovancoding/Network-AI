@@ -16,7 +16,7 @@
  */
 
 import * as http from 'node:http';
-import { writeFileSync, unlinkSync, existsSync } from 'node:fs';
+import { mkdirSync, writeFileSync, unlinkSync, existsSync } from 'node:fs';
 import { resolve } from 'node:path';
 
 import { MemoryBackend } from './lib/blackboard-backend';
@@ -350,6 +350,7 @@ async function testExtendedAudit(): Promise<void> {
     { timestamp: '2026-01-01T11:00:00.000Z', eventId: 'a2', eventType: 'AUTH',       agentId: 'agent-2', action: 'TOKEN_USE',  outcome: 'failure', details: {} },
     { timestamp: '2026-01-01T12:00:00.000Z', eventId: 'a3', eventType: 'PERMISSION', agentId: 'agent-1', action: 'FILE_WRITE', outcome: 'denied',  details: {} },
   ];
+  mkdirSync('./data', { recursive: true });
   writeFileSync(auditPath, entries.map(e => JSON.stringify(e)).join('\n') + '\n');
 
   const tools = new ExtendedMcpTools({ auditLogPath: auditPath });

@@ -87,6 +87,7 @@ git clone https://github.com/Jovancoding/Network-AI.git
 cd Network-AI
 npm install
 npm run test:all  # Run all 7,874 tests (66 suites)
+npm run test:all -- --shard 2/4  # The second of the four parts that CI runs
 npm run test:phase4  # Phase 4 behavioral control plane tests only
 npx ts-node test-perpetual.ts         # Perpetual Runtime: leases, durable authority state, egress, CLI
 npx ts-node test-perpetual-safety.ts  # Perpetual Runtime: guarded paths, sandbox, sentries, pipeline, budget

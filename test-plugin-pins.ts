@@ -8,8 +8,9 @@
  */
 
 import * as fs from 'fs';
+import * as os from 'os';
 import * as path from 'path';
-import { execFileSync } from 'child_process';
+import { execFileSync, spawnSync } from 'child_process';
 
 let passed = 0;
 let failed = 0;
@@ -145,11 +146,65 @@ function testClawHubTags(): void {
   assert(!beforePublish.includes('clawhub-tags-check') && !beforePublish.includes('clawhub:tags'), 'the tag check never runs before a publish, when latest is still behind');
 }
 
+/** Runs run-tests.ts without running any suite. */
+function runner(...args: string[]): { status: number | null; out: string } {
+  const r = spawnSync(process.execPath, ['-r', 'ts-node/register/transpile-only', 'run-tests.ts', ...args], { cwd: root, encoding: 'utf8' });
+  return { status: r.status, out: `${r.stdout}${r.stderr}` };
+}
+
+function testSplitRun(): void {
+  section('CI runs every suite, split over several machines');
+  const suites = runner('--list').out.trim().split('\n').map((l) => l.trim());
+  const ci = read('.github/workflows/ci.yml').replace(/\r\n/g, '\n');
+  const shards = (/^ {8}shard: \[([\d, ]+)\]$/m.exec(ci)?.[1] ?? '').split(',').map((n) => Number(n));
+  assert(shards.length > 1 && shards.every((n, i) => n === i + 1), 'ci.yml starts parts 1, 2, 3, ...', shards.join());
+  assert(ci.includes(`--shard \${{ matrix.shard }}/${shards.length} --out suite-results.json`), `ci.yml splits into ${shards.length} parts`);
+  const parts = shards.map((n) => runner('--shard', `${n}/${shards.length}`, '--list').out.trim().split('\n').map((l) => l.trim()));
+  assert(suites.length > 60 && parts.flat().sort().join() === [...suites].sort().join(), 'every suite is in exactly one part');
+  const job = (name: string) => new RegExp(`^  ${name}:\\n((?:(?: {4}.*)?\\n)+)`, 'm').exec(ci)?.[1] ?? '';
+  assert(/^ {4}needs: suites$/m.test(job('test')) && /^ {4}if: always\(\)$/m.test(job('test')), 'the required test checks run even when a part failed');
+  assert(job('test').includes('--verify suite-results') && job('test').includes('needs.suites.result'), 'the required test checks look at every part');
+  assert(/^ {4}needs: \[test, build\]$/m.test(job('publish')), 'publishing waits for the tests and the build');
+  assert(json<{ scripts: Record<string, string> }>('package.json').scripts['prepublishOnly'].endsWith('npm run test:all'), 'publishing runs every suite again, in one piece');
+
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'suite-results-'));
+  const good = parts.map((p) => p.map((suite) => ({ suite, passed: 2, failed: 0, ok: true })));
+  const verify = (saved: unknown[]) => {
+    fs.rmSync(dir, { recursive: true, force: true });
+    saved.forEach((part, i) => {
+      fs.mkdirSync(path.join(dir, `part-${i}`), { recursive: true });
+      fs.writeFileSync(path.join(dir, `part-${i}`, 'suite-results.json'), typeof part === 'string' ? part : JSON.stringify(part));
+    });
+    return runner('--verify', dir);
+  };
+  const altered = (change: object) => [[{ ...good[0][0], ...change }, ...good[0].slice(1)], ...good.slice(1)];
+  const all = verify(good);
+  assert(all.status === 0 && all.out.includes(`ALL ${suites.length * 2} TESTS PASSED`), 'complete results pass', all.out.slice(-300));
+  const refused: [string, unknown[], string][] = [
+    ['a missing part', good.slice(1), `${good[0][0].suite} did not run`],
+    ['a missing suite', [good[0].slice(1), ...good.slice(1)], `${good[0][0].suite} did not run`],
+    ['a suite that ran twice', [...good, [good[0][0]]], 'ran 2 times'],
+    ['a failed check', altered({ failed: 1, ok: false }), `${good[0][0].suite} failed`],
+    ['a suite that crashed', altered({ ok: false }), `${good[0][0].suite} failed`],
+    ['an unknown suite', [...good, [{ ...good[0][0], suite: 'test-other.ts' }]], 'not a known suite'],
+    ['a cut-off result file', [...good, '[{"suite":'], 'unreadable'],
+  ];
+  for (const [label, saved, message] of refused) {
+    const r = verify(saved);
+    assert(r.status === 1 && r.out.includes(message), `${label} fails the run`, r.out.slice(-300));
+  }
+  fs.rmSync(dir, { recursive: true, force: true });
+  for (const bad of [['--shard', '5/4'], ['--shard', '0/4'], ['--shard'], ['--shards', '1/4']]) {
+    assert(runner(...bad).status === 2, `${bad.join(' ')} is refused`);
+  }
+}
+
 function main(): void {
   process.stdout.write(`Release pins — ${PIN}\n`);
   testManifests();
   testTextPins();
   testClawHubTags();
+  testSplitRun();
   process.stdout.write(`\n${passed} passed, ${failed} failed\n`);
   if (failed > 0) {
     for (const f of failures) process.stdout.write(`  - ${f}\n`);
