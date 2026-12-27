@@ -178,8 +178,14 @@ Every release is published via GitHub Actions CI with:
 - name: Publish to npm
   run: npm publish --provenance --access public
   env:
-    NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
+    NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }} # only a fallback
 ```
+
+The publish job supports [trusted publishing](https://docs.npmjs.com/trusted-publishers): once
+it is set up for the package on npm, npm accepts the release from this workflow with a
+short-lived credential. The stored token is used whenever that does not work, until it is
+removed from the workflow. A version published without the token has a `trustedPublisher`
+entry under `_npmUser` in its registry data.
 
 The `--provenance` flag publishes a signed SLSA Build Level 2 attestation to the
 [Sigstore transparency log](https://search.sigstore.dev/). This attestation links the
