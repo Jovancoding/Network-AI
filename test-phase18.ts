@@ -751,6 +751,8 @@ async function testBlockDestructive() {
   if (process.platform === 'win32') {
     assert((await checkout.handleBeforeTool({ hook_event_name: 'BeforeTool', tool_name: 'run_shell_command', tool_input: windowsPath })).decision === 'deny', 'Gemini on Windows: the same');
     assert((await checkout.handlePreToolUse({ ...preToolUseInput('Bash', windowsPath), turn_id: 't' } as ClaudeHookInput)).hookSpecificOutput.permissionDecision === 'deny', 'Codex on Windows: the same');
+  } else {
+    process.stdout.write('  - skipped: Gemini CLI and Codex run PowerShell only on Windows\n');
   }
   const off = new ClaudeHookBridge({ mode: 'observe' });
   assert((await off.handlePreToolUse(preToolUseInput('Bash', { command: 'rm -rf build' }))).hookSpecificOutput.permissionDecision === undefined, 'off by default');

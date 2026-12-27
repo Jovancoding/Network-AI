@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [9.2.0] - 2026-12-27
+
+You can now set Network-AI up by pasting one message into Claude Code, Codex, or Gemini CLI. The setup refuses the usual commands that delete folders, force-push, or throw away uncommitted work. The hook also stores its files in one place now: if you use it with a `trust_levels.json`, read "Changed" before you update.
+
 ### Added
 - **Setup with one pasted message.** The README has a line to paste into Claude Code, Codex, or Gemini CLI. The agent then follows [docs/agent-setup.md](docs/agent-setup.md): it shows a plan, waits for your "go", sets Network-AI up, and shows a refused command as proof. The guide also says how to undo it.
 - `network-ai hook pre-tool-use --block-destructive` (`blockDestructive` in `ClaudeHookBridge`) refuses the usual Bash and PowerShell commands that delete folders, force-push (also `--force-with-lease`), or throw away uncommitted work. A file, commit message, or search that only mentions such a command is not affected. It is a tripwire against accidents, not a sandbox: it does not look into scripts. `isDestructiveCommand()` is the same check for your own code.
