@@ -2,7 +2,7 @@
 
 ## Project Overview
 
-Network-AI is a TypeScript/Node.js multi-agent orchestrator — shared state, guardrails, budgets, and cross-framework coordination (v9.2.0). 7,874 tests across 66 suites.
+Network-AI is a TypeScript/Node.js multi-agent orchestrator — shared state, guardrails, budgets, and cross-framework coordination (v9.3.0). 7,976 tests across 67 suites.
 
 ## Architecture
 
@@ -54,13 +54,14 @@ Network-AI is a TypeScript/Node.js multi-agent orchestrator — shared state, gu
 - `lib/defence/` — Active defence (opt-in): BlastRadiusGovernor at every choke point, CapabilityStore, QuarantineManager, ToolPinStore + McpServerAllowList, DetectionEngine, SiemSink, incident evidence, OffHostReplicator; attack suite `test-adversarial.ts`
 - `lib/governance/` — Governance for large groups (opt-in): EscalationLedger + EscalationServer/EscalationClient (append-only reports, signed mutes), signDirective/DirectiveVerifier, SpreadDetector, GroupGovernor, SponsorGovernor, PopulationGuard; CLI `network-ai escalations`; docs/governance.md
 - `lib/ai-detector/` — AI detector, level 1 (read-only, on request): collectSnapshot (Windows PowerShell or /proc), analyzeSnapshot, detectAi, formatDetectorReport; CLI `network-ai detect`; never reports command lines, always states what it cannot see; docs/ai-detector.md
+- `lib/host-guard/` — Alarm and emergency stop (opt-in, Windows): one PowerShell script (`windows-script.ts`) that setup copies to an administrators-only folder; trap files with file auditing, changed instruction files, network off and undo; CLI `network-ai alarm` and `network-ai emergency-stop`; never runs Node.js with administrator rights; docs/host-guard.md
 - `adapters/` — 33 framework adapters (LangChain, AutoGen, CrewAI, MCP, Codex, Gemini, OpenAI Responses, Claude Agent SDK, MiniMax, NemoClaw, APS, Hermes, Orchestrator, etc.)
 
 ## Build & Test
 
 ```bash
 npm run typecheck              # Type-check (zero errors expected)
-npm run test:all              # All 7,874 tests across 66 suites
+npm run test:all              # All 7,976 tests across 67 suites
 npm test                      # Core orchestrator tests
 npm run test:adapters         # All 33 adapters
 ```
