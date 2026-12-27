@@ -63,6 +63,8 @@ const SUITES = [
   'test-exact-text.ts',
   'test-task-material.ts',
   'test-caution.ts',
+  'test-agent-reads.ts',
+  'test-installed-skills.ts',
   'test-approval-stop.ts',
   'test-governance.ts',
   'test-influence.ts',

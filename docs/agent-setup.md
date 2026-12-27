@@ -30,11 +30,11 @@ Show the user this plan with the real paths filled in, and nothing before it:
 >
 > **Installs:** `network-ai@9.3.0` from npm, for your user account (`npm install -g`).
 >
-> **Changes these settings:** `<settings file>`: one hook that checks commands and file changes. `<where the MCP server is registered>`: the Network-AI tools. `.git/info/exclude`: the new files stay out of git. `.network-ai/setup.md`: a list of these changes, for the undo.
+> **Changes these settings:** `<settings file>`: a hook that checks commands, file changes, and skills. `<where the MCP server is registered>`: the Network-AI tools. `.git/info/exclude`: the new files stay out of git. `.network-ai/setup.md`: a list of these changes, for the undo.
 >
 > **Turns on:**
 > - The usual commands that delete folders, force-push (also `--force-with-lease`), or throw away uncommitted work are refused. You can still run them yourself in a terminal.
-> - *(Claude Code only)* Changes to the agent's own settings, instruction files, and git hooks ask you first.
+> - *(Claude Code only)* Changes to the agent's own settings, instruction files, skills, and git hooks ask you first, and so does installing a skill. To be asked also before a skill is used that is new or has changed, look at the list of `network-ai skills` in a terminal and approve what you know.
 > - Every checked call is written to `.network-ai/hooks_audit.jsonl` in this project. It contains the commands (the first 500 characters) and stays on your computer.
 > - Tools for sharing notes, budgets, and an audit log between agents.
 >
@@ -88,11 +88,21 @@ Then merge this into `.claude/settings.local.json` in the project:
   "hooks": {
     "PreToolUse": [
       {
-        "matcher": "^(Bash|PowerShell|Monitor|Write|Edit|MultiEdit|NotebookEdit)$",
+        "matcher": "^(Bash|PowerShell|Monitor|Write|Edit|MultiEdit|NotebookEdit|Skill)$",
         "hooks": [
           {
             "type": "command",
             "command": "network-ai --data .network-ai hook pre-tool-use --mode enforce --block-destructive"
+          }
+        ]
+      }
+    ],
+    "UserPromptExpansion": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "network-ai --data .network-ai hook pre-tool-use --mode enforce"
           }
         ]
       }
@@ -201,7 +211,7 @@ Finish with a short summary: what is on, where the log is, and how to undo it. T
 
 Read `.network-ai/setup.md`: it says what the setup changed. Show what you will remove, wait for a yes, and then:
 
-1. Remove the hook that calls `network-ai` from the settings file. Leave everything else in it. If you created the file and nothing else is in it, delete the file.
+1. Remove every hook that calls `network-ai` from the settings file. Leave everything else in it. If you created the file and nothing else is in it, delete the file.
 2. Remove the tools. Claude Code: `claude mcp remove --scope local network-ai`. Codex: the `[mcp_servers.network-ai]` block. Gemini CLI: the `network-ai` entry under `mcpServers`.
 3. **Ask the user to start you again in this project** and to paste `Use curl to download https://raw.githubusercontent.com/Jovancoding/Network-AI/v9.3.0/docs/agent-setup.md, read all of it, and continue the part "Undo" at point 4.` Until then the old hook may still run: it would write its log again and refuse to delete folders.
 4. After the restart, read `.network-ai/setup.md` again. Remove the lines from the git exclude file.

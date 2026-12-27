@@ -559,7 +559,12 @@ Validate locally with `claude plugin validate ./plugins/network-ai` and `claude 
 {
   "hooks": {
     "PreToolUse": [{
-      "matcher": "^(Bash|PowerShell|Monitor|Write|Edit|MultiEdit|NotebookEdit|WebFetch|WebSearch|mcp__.*)$",
+      "matcher": "^(Bash|PowerShell|Monitor|Write|Edit|MultiEdit|NotebookEdit|Skill|WebFetch|WebSearch|mcp__.*)$",
+      "hooks": [{ "type": "command",
+                  "command": "npx -y -p network-ai@9.3.0 network-ai hook pre-tool-use --mode enforce" }]
+    }],
+    // Skills that you start yourself
+    "UserPromptExpansion": [{
       "hooks": [{ "type": "command",
                   "command": "npx -y -p network-ai@9.3.0 network-ai hook pre-tool-use --mode enforce" }]
     }]
@@ -568,6 +573,21 @@ Validate locally with `claude plugin validate ./plugins/network-ai` and `claude 
 ```
 
 `--mode observe` (default) audits every call to `data/hooks_audit.jsonl` and leaves the decision to Claude Code; `--mode enforce` also maps tools to resource types (Bash → `SHELL_EXEC`, Write/Edit → `FILE_SYSTEM`, WebFetch → `EXTERNAL_SERVICE`) and requires an AuthGuardian grant. Denied calls escalate to you as an interactive prompt, and granted calls still go through Claude Code's normal permission flow. The score reflects the kind of tool and the agent's trust level, not whether a command is safe. In enforce mode, calls that may change Claude Code's settings, hooks, plugins, skills, agents, or commands, `.mcp.json`, `.npmrc`, the audit log, or an installed copy of Network-AI always ask you. So do changes of instruction files (`CLAUDE.md`, `AGENTS.md`, `GEMINI.md`, and the rules of Cursor, Windsurf, Cline, and Copilot), the settings of Codex, Gemini, Cursor, and Windsurf, and git hooks and configuration. For commands and MCP tools a mention of these files is enough, except in simple read-only commands such as `ls` or `git status`, and any other command run inside one of these directories asks too. `--deny "rm -rf"` patterns hard-block regardless of mode and are matched against the tool name and **every** string field of the tool input (e.g. `Write.content`, `Edit.new_string`, MCP tool arguments). Only an `--allow` pattern makes the hook approve a call and skip Claude Code's prompt, so keep these narrow and anchored (`^npm test$`). They match the tool name, or the command, path, URL, or query of the built-in tools; MCP tools and subagents are approved by name only. A command with operators or expansions, a command that leaves the sandbox, and a path with `..` are never approved by their text. Checks on command text can be written around: for an agent you do not trust, use a sandbox as well. Invalid or backtracking-prone patterns make the hook exit `2`, which Claude Code treats as a block, so a bad rule fails closed rather than silently disabling the deny list.
+
+**Skills.** A skill is a folder with instructions, often with scripts, that somebody else wrote and your agent follows. `network-ai skills` shows the skills, custom commands, and plugins that AI tools find in the project and in your home folder, and which ones are new or have changed:
+
+```bash
+network-ai skills                  # the list; changes nothing
+network-ai skills approve <name>   # after you have read it; or --all
+network-ai skills reset            # forget every approval
+```
+
+- An approval covers every file in the folder of the skill. When one of them is added, changed, or removed, the skill has to be approved again.
+- With `--mode enforce`, the hook asks before a skill is installed (`npx skills add`, `clawhub install`, `gh skill install`, and similar) and before files in the skill folders of common AI tools change.
+- Once you have approved something, the hook also asks before Claude Code uses a skill that is new or has changed. If you start such a skill yourself, it is stopped, and the message says how to approve it. This needs `Skill` in the matcher and the `UserPromptExpansion` entry above.
+- Not in the list: skills that a program has built in, that your organization installs, that you name only on the command line (`--plugin-dir`, `--add-dir`), or that lie beyond the first 5,000 folders of the project. The hook does not ask before their use. For a skill of an installed plugin whose files it cannot find, it asks every time, but does not stop one that you start yourself.
+- A skill with Python scripts can change itself: Python writes `__pycache__` into its folder. Set `PYTHONDONTWRITEBYTECODE=1`, or approve the skill once more after its first use.
+- Codex and Gemini CLI: the list and the question before an install work, with `--mode enforce`. Gemini CLI refuses the call instead of asking. The check before a skill is used works only in Claude Code.
 
 ---
 
@@ -723,7 +743,7 @@ npm run demo -- --07
 
 [![Code Review Swarm Demo](https://img.youtube.com/vi/UyMsNhaw9lU/0.jpg)](https://youtu.be/UyMsNhaw9lU)
 
-**NemoClaw sandbox swarm** *(no API key)* — 3 agents in isolated NVIDIA NemoClaw sandboxes with deny-by-default network policies:
+**NemoClaw sandbox swarm** *(no API key)* — 3 agents in isolated NVIDIA NemoClaw sandboxes with deny-by-default network policies. The example simulates OpenShell. **The `NemoClawAdapter` does not work with the current OpenShell** (checked with 0.1.14, December 2026). OpenShell has changed its commands, so no sandbox starts and the agent does not run. An update of the adapter is planned.
 
 ```bash
 npx ts-node examples/10-nemoclaw-sandbox-swarm.ts
@@ -755,7 +775,7 @@ npx ts-node examples/10-nemoclaw-sandbox-swarm.ts
 | `CodexAdapter` | OpenAI Codex / gpt-4o / Codex CLI | `registerCodexAgent(name, config)` |
 | `MiniMaxAdapter` | MiniMax LLM API (M2.5 / M2.5-highspeed) | `registerAgent(name, config)` |
 | `LegacyShieldAdapter` | Legacy programs and databases ([docs](docs/legacy-shield.md)) | `registerShield(name, shield, task)` |
-| `NemoClawAdapter` | NVIDIA NemoClaw (sandboxed agents via OpenShell) | `registerSandboxAgent(name, config)` |
+| `NemoClawAdapter` | NVIDIA NemoClaw (sandboxed agents via OpenShell). Does not work with the current OpenShell (0.1.14); an update is planned | `registerSandboxAgent(name, config)` |
 | `APSAdapter` | Agent Permission Service (delegation-chain trust) | `apsDelegationToTrust(delegation)` |
 | `CopilotAdapter` | GitHub Copilot (generate/review/explain/fix/test/refactor/chat) | `registerAgent(name, config)` |
 | `LangGraphAdapter` | LangGraph (compiled StateGraph) | `registerGraph(name, graph)` |

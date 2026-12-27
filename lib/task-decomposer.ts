@@ -17,7 +17,8 @@ import { attachRequest, detached, type OriginalRequest, type OriginalRequestStor
 import { SharedBlackboard } from './shared-blackboard';
 import { checkMaterial, contextCheckOf, cautionReason, contextWarning, type ContextCheck, type MaterialResult } from './task-material';
 import { AuthGuardian } from './auth-guardian';
-import { cautionFor, cautionSettingOf, passCaution, withCaution, type CautionSetting } from './caution';
+import { cautionToPass, cautionSettingOf, noticed, passCaution, plainName, runTask, suspiciousEntries, unwatched, type CautionSetting, type OnNoticed } from './caution';
+import { MaterialWatch } from './material-watch';
 import { CONFIG } from './orchestrator-types';
 import type {
   SkillContext,
@@ -48,6 +49,8 @@ export class TaskDecomposer {
   private readonly onInjection: ((result: PromptInjectionResult, agentId: string) => void) | undefined;
   private readonly contextCheck: ContextCheck;
   private readonly caution: CautionSetting;
+  private readonly watch: MaterialWatch | null;
+  private readonly onNoticed: ((source: string, id: string, agentId: string) => void) | undefined;
   private readonly onMaterial: ((result: MaterialResult, agentId: string, targetAgent: string) => void) | undefined;
 
   constructor(
@@ -65,6 +68,10 @@ export class TaskDecomposer {
       contextCheck?: ContextCheck;
       /** Which tasks put their agent under caution (default `'flagged'`) */
       caution?: CautionSetting;
+      /** Checks what agents read while they work (default: a new one, unless `contextCheck` or `caution` is `'off'`) */
+      watch?: MaterialWatch;
+      /** Told when an agent has read a suspicious text */
+      onNoticed?: (source: string, id: string, agentId: string) => void;
       /** Told when `context`, `constraints`, or `expectedOutput` is flagged or refused, with the sender and the agent it is for */
       onMaterial?: (result: MaterialResult, agentId: string, targetAgent: string) => void;
     }
@@ -87,6 +94,8 @@ export class TaskDecomposer {
     this.onInjection = options?.onInjection;
     this.contextCheck = contextCheckOf(options?.contextCheck);
     this.caution = cautionSettingOf(options?.caution);
+    this.watch = this.contextCheck === 'off' || this.caution === 'off' ? null : options?.watch ?? new MaterialWatch(this.injectionShield);
+    this.onNoticed = options?.onNoticed;
     this.onMaterial = options?.onMaterial;
   }
 
@@ -129,7 +138,7 @@ export class TaskDecomposer {
     const uncachedTasks: ParallelTask[] = [];
 
     for (const task of tasks) {
-      const cached = request ? request.store.recall(request.id, this.taskKey(task, request)) : this.blackboard.read(this.cacheKey(task));
+      const cached = request ? request.store.recall(request.id, this.taskKey(task, request)) : unwatched(() => this.blackboard.read(this.cacheKey(task)));
 
       if (cached) {
         individualResults.push({
@@ -165,6 +174,9 @@ export class TaskDecomposer {
         }
       }
     }
+
+    // The caller reads every result, also the text of an error.
+    for (const { agentType, result } of individualResults) noticed(result, `the result of the agent ${plainName(agentType)}`, context.agentId);
 
     // Synthesize results based on strategy
     const synthesizedResult = this.synthesize(individualResults, synthesisStrategy);
@@ -217,10 +229,11 @@ export class TaskDecomposer {
       const material = checkMaterial(this.injectionShield, task.taskPayload, this.contextCheck);
       if (material.refusal !== null || material.incomplete || material.findings.length > 0) this.onMaterial?.(material, context.agentId, task.agentType);
       if (material.refusal !== null) throw new Error(material.refusal);
-      const warning = contextWarning(material);
 
       // Use namespace-scoped snapshot -- target agent only sees keys it's allowed to see
-      const scopedSnapshot = this.blackboard.getScopedSnapshot(task.agentType);
+      const scopedSnapshot = unwatched(() => this.blackboard.getScopedSnapshot(task.agentType));
+      const given = this.watch ? suspiciousEntries(this.watch, scopedSnapshot) : new Map<string, string>();
+      const warning = contextWarning(material, given.size > 0);
 
       // Route through the adapter registry (framework-agnostic)
       const agentPayload: AgentPayload = {
@@ -253,8 +266,10 @@ export class TaskDecomposer {
 
       const execute = () => this.adapterRegistry.executeAgent(task.agentType, agentPayload, agentContext);
       // An agent under caution cannot shake it off by passing the work on.
-      const caution = cautionReason(material, task.taskPayload, this.caution) ?? cautionFor(context.agentId);
-      const result = await (caution === null ? execute() : withCaution(task.agentType, caution, execute));
+      const caution = cautionReason(material, task.taskPayload, this.caution) ?? cautionToPass(context.agentId);
+      const onNoticed: OnNoticed = (source, id) => this.onNoticed?.(source, id, task.agentType);
+      for (const [id, source] of given) onNoticed(source, id);
+      const result = await runTask(task.agentType, caution, this.watch ? { watch: this.watch, onNoticed, given } : undefined, execute);
 
       // Drop unsafe keys from adapter output before returning/caching; its text stays as it is
       let sanitizedData = result.data;

@@ -3,11 +3,21 @@
   "hooks": {
     "PreToolUse": [
       {
-        "matcher": "^(Bash|PowerShell|Monitor|Write|Edit|MultiEdit|NotebookEdit|WebFetch|WebSearch|mcp__.*)$",
+        "matcher": "^(Bash|PowerShell|Monitor|Write|Edit|MultiEdit|NotebookEdit|Skill|WebFetch|WebSearch|mcp__.*)$",
         "hooks": [
           {
             "type": "command",
             "command": "npx -y -p network-ai@9.3.0 network-ai hook pre-tool-use --mode enforce --deny \"\\brm\\s([^\\n]{0,200}\\s)?-(\\w*r|-recursive)\" --deny \"git push[^\\n]{0,200} (--force|-f)\""
+          }
+        ]
+      }
+    ],
+    "UserPromptExpansion": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "npx -y -p network-ai@9.3.0 network-ai hook pre-tool-use --mode enforce"
           }
         ]
       }

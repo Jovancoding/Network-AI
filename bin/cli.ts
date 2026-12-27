@@ -23,6 +23,7 @@ import { EnvironmentManager } from '../lib/env-manager';
 import { alarmStatus, emergencyStop, listAlarm, removeAlarm, setUpAlarm, undoEmergencyStop } from '../lib/host-guard';
 import { detectAi, formatDetectorReport, trustDetected, untrustDetected } from '../lib/ai-detector';
 import { ClaudeHookBridge } from '../lib/claude-hooks';
+import { listInstalledSkills, SkillApprovals, type CheckedSkill } from '../lib/installed-skills';
 import { isLoopbackHost } from '../lib/http-guards';
 import {
   AuditTail,
@@ -1192,11 +1193,92 @@ function resolveHookData(opts: { data?: string }): string {
   return project ? path.resolve(project, opts.data ?? 'data') : resolveData(opts);
 }
 
+// ── skills ────────────────────────────────────────────────────────────────────
+
+/** Text of a skill for the terminal: control and direction characters could change what the list shows. */
+const shownName = (s: string): string => s.replace(/[\p{C}\p{Zl}\p{Zp}]/gu, '?').slice(0, 300);
+
+function skillLines(skill: CheckedSkill): string[] {
+  const files = skill.changedFiles.slice(0, 10).map(shownName);
+  if (skill.changedFiles.length > files.length) files.push(`and ${skill.changedFiles.length - files.length} more`);
+  return [
+    `${skill.status.toUpperCase().padEnd(10)} ${shownName(skill.name)}`,
+    `           ${shownName(skill.path)}`,
+    ...(files.length > 0 ? [`           Changed files: ${files.join(', ')}`] : []),
+    ...(skill.problem ? [`           It cannot be checked: ${shownName(skill.problem)}`] : []),
+  ];
+}
+
+const skillsCmd = program.command('skills')
+  .description('Show the skills that AI tools find in this project and in your home folder, and which are new or have changed. Changes nothing')
+  .enablePositionalOptions()
+  .option('--state <file>', 'where approvals are saved (default: ~/.network-ai/approved_skills.json)')
+  .action((opts: { state?: string }, cmd: Command) => {
+    const g = cmd.optsWithGlobals<{ json?: boolean }>();
+    try {
+      const approvals = new SkillApprovals(opts.state);
+      const skills = listInstalledSkills().map((s) => approvals.check(s));
+      if (g.json) return print({ approvalsStarted: approvals.started, skills }, true);
+      for (const line of skills.flatMap(skillLines)) console.log(line);
+      const open = skills.filter((s) => s.status !== 'approved').length;
+      console.log(`\n${skills.length} skills and commands found, ${open} of them not approved.`);
+      console.log('Read a skill before you approve it: open the folder shown above. Then: network-ai skills approve <name>, or --all.');
+      if (!approvals.started) console.log('Nothing is approved yet, so nothing is checked. After the first approval, the hook for Claude Code in enforce mode asks before a skill is used that is new or has changed.');
+    } catch (err) {
+      return die(err instanceof Error ? err.message : String(err));
+    }
+  });
+
+skillsCmd.command('approve [names...]')
+  .description('Approve skills as they are now, by their names or folders in the list. Every file of a skill counts')
+  .option('--all', 'approve every skill in the list')
+  .option('--state <file>', 'where approvals are saved')
+  .action((names: string[], opts: { all?: boolean }, cmd: Command) => {
+    const g = cmd.optsWithGlobals<{ json?: boolean; state?: string }>();
+    if ((names.length > 0) === (opts.all === true)) return die('give the names of the skills, or --all');
+    try {
+      const approvals = new SkillApprovals(g.state);
+      const all = listInstalledSkills();
+      const chosen = opts.all ? all : names.flatMap((name) => {
+        const byPath = all.filter((s) => s.path === name || s.foundIn.some((place) => path.resolve(name) === path.join(place, path.basename(s.path))));
+        const found = byPath.length > 0 ? byPath : all.filter((s) => s.names.includes(name));
+        if (found.length === 0) die(`there is no skill ${JSON.stringify(name)}; "network-ai skills" shows the names`);
+        // The same files under two names or for two installs are one decision.
+        if (new Set(found.map((s) => s.path)).size > 1) die(`${JSON.stringify(name)} is the name of ${found.length} skills; give the folder instead:\n${found.map((s) => shownName(s.path)).join('\n')}`);
+        return found;
+      });
+      const refused = approvals.approve(chosen);
+      const approved = chosen.filter((s) => !refused.some((r) => r.id === s.id));
+      if (g.json) print({ approved: approved.map((s) => s.path), refused }, true);
+      else {
+        for (const s of approved) console.log(`Approved: ${shownName(s.name)} (${shownName(s.path)})`);
+        for (const line of refused.flatMap(skillLines)) console.log(line);
+      }
+      if (refused.length > 0) process.exitCode = 1;
+    } catch (err) {
+      return die(err instanceof Error ? err.message : String(err));
+    }
+  });
+
+skillsCmd.command('reset')
+  .description('Forget every approval. The hook then no longer asks before a skill is used')
+  .option('--state <file>', 'where approvals are saved')
+  .action((_opts: object, cmd: Command) => {
+    const g = cmd.optsWithGlobals<{ json?: boolean; state?: string }>();
+    try {
+      // A damaged list can be removed too.
+      SkillApprovals.reset(g.state);
+      print(g.json ? { ok: true } : 'All approvals are forgotten.', g.json === true);
+    } catch (err) {
+      return die(err instanceof Error ? err.message : String(err));
+    }
+  });
+
 const hookCmd = program.command('hook')
-  .description('Coding-agent hook bridge — audit/gate tool calls through AuthGuardian (PreToolUse/PostToolUse of Claude Code and Codex, BeforeTool of Gemini CLI)');
+  .description('Coding-agent hook bridge — audit/gate tool calls through AuthGuardian (PreToolUse/PostToolUse of Claude Code and Codex, UserPromptExpansion of Claude Code, BeforeTool of Gemini CLI)');
 
 hookCmd.command('pre-tool-use')
-  .description('Handle a PreToolUse hook event: reads hook JSON from stdin, writes a permission decision to stdout')
+  .description('Handle a PreToolUse, BeforeTool, or UserPromptExpansion hook event: reads hook JSON from stdin, writes a permission decision to stdout')
   .option('--mode <mode>', "'observe' (audit only) or 'enforce' (AuthGuardian-gated); neither skips Claude Code\'s own permission prompt", process.env['NETWORK_AI_HOOKS_MODE'] ?? 'observe')
   .option('--agent <id>', 'agent identity for permission requests', 'claude-code')
   .option('--trust <level>', 'trust level for the agent identity (0-1)', (v: string) => parseFloat(v), 0.7)
@@ -1204,7 +1286,8 @@ hookCmd.command('pre-tool-use')
   .option('--block-destructive', 'deny shell commands that delete folders, force-push, or throw away uncommitted work (a tripwire, not a sandbox)')
   .option('--allow <pattern...>', 'regex pattern(s) — matching tool calls are allowed and skip Claude Code\'s permission prompt; anchor them (^...$)')
   .option('--blocked-decision <decision>', "decision when the guardian denies: 'ask' (escalate to human) or 'deny'", 'ask')
-  .action(async (opts: { mode: string; agent: string; trust: number; deny?: string[]; blockDestructive?: boolean; allow?: string[]; blockedDecision: string }, cmd: Command) => {
+  .option('--approved-skills <file>', 'the skills that "network-ai skills approve" has saved (default: ~/.network-ai/approved_skills.json)')
+  .action(async (opts: { approvedSkills?: string; mode: string; agent: string; trust: number; deny?: string[]; blockDestructive?: boolean; allow?: string[]; blockedDecision: string }, cmd: Command) => {
     const g = cmd.optsWithGlobals<{ data: string; json: boolean }>();
     // Claude Code only blocks a PreToolUse call on exit code 2; any other
     // failure lets the tool run, so every error here must fail closed.
@@ -1224,13 +1307,16 @@ hookCmd.command('pre-tool-use')
         denyPatterns: opts.deny,
         allowPatterns: opts.allow,
         blockedDecision: opts.blockedDecision,
+        approvedSkillsPath: opts.approvedSkills,
         auditLogPath: path.join(dataDir, 'hooks_audit.jsonl'),
         guardianAuditLogPath: path.join(dataDir, 'audit_log.jsonl'),
         trustConfigPath: path.join(dataDir, 'trust_levels.json'),
       });
       const raw = await readStdinFully();
       const input = ClaudeHookBridge.parseInput(raw);
-      const out = input.hook_event_name === 'BeforeTool' ? await bridge.handleBeforeTool(input) : await bridge.handlePreToolUse(input);
+      const out = input.hook_event_name === 'BeforeTool' ? await bridge.handleBeforeTool(input)
+        : input.hook_event_name === 'UserPromptExpansion' ? await bridge.handleUserPromptExpansion(input)
+        : await bridge.handlePreToolUse(input);
       process.stdout.write(JSON.stringify(out) + '\n');
     } catch (err) {
       failClosed(err instanceof Error ? err.message : String(err));

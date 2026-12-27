@@ -46,6 +46,8 @@ All tests must pass before any commit. No test should be skipped or marked `.onl
 - `lib/circuit-breaker.ts` — CircuitBreaker CLOSED/OPEN/HALF_OPEN state machine; CircuitOpenError; per-adapter in AdapterRegistry with fallbackChain
 - `lib/telemetry-provider.ts` — ITelemetryProvider BYOT interface; NullTelemetryProvider, CapturingTelemetryProvider; createOtelHooks() factory for AdapterHookManager
 - `lib/claude-hooks.ts` — ClaudeHookBridge: AuthGuardian-gated coding-agent tool calls (Claude Code PreToolUse/PostToolUse hooks), observe/enforce modes, `network-ai hook` CLI
+- `lib/installed-skills.ts` — listInstalledSkills(), SkillApprovals: skills, commands, and plugins of AI tools, approved by the hash of every file; used by the hook before installs and use; CLI `network-ai skills`
+- `lib/caution.ts` — Caution for an agent whose task or reading may hold an attack; `lib/task-material.ts` checks tasks, `lib/material-watch.ts` what an agent reads (blackboard, agent results, MCP tool results), `lib/hiding-orders.ts` has the rules for orders to hide something
 - `lib/destructive-commands.ts` — isDestructiveCommand(): reads Bash/PowerShell commands for `hook pre-tool-use --block-destructive`; docs/agent-setup.md is the setup guide agents follow
 - `lib/mcp-elicitation.ts` — StdioElicitationChannel + createElicitationApprovalCallback: native in-client approval prompts over MCP elicitation (fail closed)
 - `lib/a2a-server.ts` — A2AServer: expose the orchestrator as a Google A2A agent (agent card + tasks/send, Bearer-gated)

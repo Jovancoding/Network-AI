@@ -84,7 +84,7 @@ Network-AI ships 33 adapters. Map your existing agents to the right one:
 | A2A protocol | `A2AAdapter` | Agent-to-Agent protocol interop |
 | OpenAI Codex CLI | `CodexAdapter` | Codex CLI task execution |
 | MiniMax | `MiniMaxAdapter` | MiniMax chat completions (M2.5) |
-| NVIDIA NemoClaw | `NemoClawAdapter` | Sandboxed agent execution via OpenShell |
+| NVIDIA NemoClaw | `NemoClawAdapter` | Sandboxed agent execution via OpenShell. Does not work with the current OpenShell (0.1.14); an update is planned |
 | APS delegation chains | `APSAdapter` | Delegation-chain trust mapping for AuthGuardian |
 | GitHub Copilot | `CopilotAdapter` | Code generate/review/explain/fix/test/refactor/chat |
 | Anthropic Computer Use | `AnthropicComputerUseAdapter` | Screenshot/click/type/scroll browser automation |
