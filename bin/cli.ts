@@ -96,7 +96,7 @@ import { signQuarantineRelease } from '../lib/defence/quarantine';
 import { newIncidentId, signEvidence, snapshotEvidence, verifyEvidence } from '../lib/defence/evidence';
 import { createPrivateKey } from 'crypto';
 import { packValue } from '../lib/plain-data';
-import { DirectiveVerifier, EscalationLedger, LedgerInUseError, MAX_DIRECTIVE_MS, signDirective, startEscalationServer, verifyLedgerFile, type EscalationLedgerOptions, type EscalationMessage } from '../lib/governance';
+import { DirectiveVerifier, EscalationLedger, LedgerInUseError, MAX_DIRECTIVE_MS, signDirective, startEscalationServer, verifyLedgerFile, type DirectiveBody, type EscalationLedgerOptions, type EscalationMessage } from '../lib/governance';
 import type { SecurityEvent } from '../lib/defence/siem';
 
 // eslint-disable-next-line @typescript-eslint/no-var-requires
@@ -593,14 +593,22 @@ escalationsCmd.command('serve')
   .option('--notify-arg <args...>', 'arguments for --notify-cmd')
   .requiredOption('--file <file>', 'ledger file, in a directory that agents can neither read nor write')
   .option('--expect-head <seq:hash>', 'newest entry your SIEM received (details.ledgerSeq and details.ledgerHash); refuse to start when it is missing')
+  .option('--no-reminders', 'do not repeat critical alerts that you have not confirmed; they stay in the digest')
+  .option('--pause-after <minutes>', 'pause the agent named in a critical report when nobody confirms it for this long (1 to 1440); needs a PauseGuard where the agents run (default: off)', (v) => Number(v))
+  .option('--watch-monitors <names...>', 'tell you when one of these monitors has stopped; they have to sign in regularly')
+  .option('--silent-after <minutes>', 'how long a watched monitor may be silent (1 to 1440, default 5)', (v) => Number(v))
   .option('--port <n>', 'port', (v) => parseInt(v, 10), 4714)
   .option('--host <host>', 'bind address (default: loopback)')
   .option('--allow-remote', 'allow another address than loopback; put TLS in front of it')
-  .action(async (opts: { operatorPub: string; notifyCmd: string; notifyArg?: string[]; file: string; expectHead?: string; port: number; host?: string; allowRemote?: boolean }) => {
+  .action(async (opts: { operatorPub: string; notifyCmd: string; notifyArg?: string[]; file: string; expectHead?: string; reminders: boolean; pauseAfter?: number; watchMonitors?: string[]; silentAfter?: number; port: number; host?: string; allowRemote?: boolean }) => {
     try {
       const file = path.resolve(opts.file);
       const operatorSecret = process.env[LEDGER_OPERATOR_ENV];
       if (!operatorSecret) die(`set ${LEDGER_OPERATOR_ENV}`);
+      const monitors = namedSecrets(LEDGER_MONITOR_PREFIX);
+      const watched = (opts.watchMonitors ?? []).map((name) => name.toLowerCase());
+      if (opts.silentAfter !== undefined && watched.length === 0) die('--silent-after needs --watch-monitors');
+      for (const name of watched) if (!Object.prototype.hasOwnProperty.call(monitors, name)) die(`--watch-monitors: ${name} has no secret (${LEDGER_MONITOR_PREFIX}${name.toUpperCase()})`);
       const notify = notifyWith(opts.notifyCmd, opts.notifyArg ?? []);
       // The forwarder behind the pipe can end or hang. The ledger goes on without it, and you hear about it.
       let forwarding = true;
@@ -618,6 +626,9 @@ escalationsCmd.command('serve')
       const options: EscalationLedgerOptions = {
         file, secret: ledgerSecret(), directives: new DirectiveVerifier({ operatorKeys: [readPublicKey(opts.operatorPub)] }), notify,
         ...(opts.expectHead ? { expectHead: parseHead(opts.expectHead) } : {}),
+        reminders: opts.reminders,
+        ...(opts.pauseAfter !== undefined ? { pauseAfterMs: Math.round(opts.pauseAfter * 60_000) } : {}),
+        ...(watched.length > 0 ? { watchMonitors: { names: watched, silentAfterMs: Math.round((opts.silentAfter ?? 5) * 60_000) } } : {}),
         siem: { record: (e: SecurityEvent) => {
           if (process.stdout.writableLength > 16 * 1024 * 1024) lost('nobody reads it');
           if (forwarding) process.stdout.write(`${JSON.stringify(e)}\n`);
@@ -636,7 +647,7 @@ escalationsCmd.command('serve')
       }
       const open = ledger;
       running = open;
-      const server = startEscalationServer(ledger, { port: opts.port, host: opts.host, allowRemote: opts.allowRemote === true, secrets: { operator: operatorSecret, monitors: namedSecrets(LEDGER_MONITOR_PREFIX), agents: namedSecrets(LEDGER_AGENT_PREFIX) } });
+      const server = startEscalationServer(ledger, { port: opts.port, host: opts.host, allowRemote: opts.allowRemote === true, secrets: { operator: operatorSecret, monitors, agents: namedSecrets(LEDGER_AGENT_PREFIX) } });
       server.on('error', (err) => die(err.message));
       ledger.start();
       server.on('listening', () => {
@@ -710,8 +721,52 @@ escalationsCmd.command('sign-revoke <directiveId>')
     }
   });
 
+/** What `confirm` and `resume` have in common: sign with the operator key, then send, or write to a file with --out. */
+interface AnswerOptions { entry: number; issuer: string; url: string; key?: string; signerCmd?: string; signerArg?: string[]; signerPub?: string; out?: string }
+
+function answerCommand(name: string, description: string): Command {
+  return escalationsCmd.command(name)
+    .description(`${description} (secret: ${LEDGER_OPERATOR_ENV})`)
+    .requiredOption('--entry <n>', 'the entry number in the message you read; anything newer stays open', (v) => Number(v))
+    .requiredOption('--issuer <name>', 'your name')
+    .option('--key <file>', 'operator private key (.key)')
+    .option('--signer-cmd <program>', 'sign with an external program (HSM/KMS/YubiKey bridge) instead of --key')
+    .option('--signer-arg <args...>', 'arguments for --signer-cmd')
+    .option('--signer-pub <file>', 'public key the --signer-cmd signs for (.pub)')
+    .option('--out <file>', 'only sign, and write the directive to a new file; send it within a day with `escalations mute <file>`')
+    .option('--url <url>', 'ledger address', 'http://127.0.0.1:4714');
+}
+
+async function answer(body: DirectiveBody, opts: AnswerOptions, done: string): Promise<void> {
+  try {
+    const signed = signDirective({ issuer: opts.issuer, ttlMs: opts.out ? MAX_DIRECTIVE_MS.acknowledge : 10 * 60_000, body }, operatorKeyFrom(opts));
+    if (opts.out) fs.writeFileSync(path.resolve(opts.out), `${JSON.stringify(signed, null, 2)}\n`, { encoding: 'utf8', flag: 'wx' });
+    else {
+      await ledgerCall(opts.url, 'POST', '/v1/directives', signed);
+      print(`✓ ${done}`, false);
+    }
+  } catch (err) {
+    die(err instanceof Error ? err.message : String(err));
+  }
+}
+
+answerCommand('confirm [groups...]', 'Confirm that you have seen critical alerts, so that no more reminders come. A new critical report alerts you again. A paused agent stays paused')
+  .option('--all', 'every critical alert that was sent to you, up to --entry')
+  .action(async (groups: string[], opts: AnswerOptions & { all?: boolean }) => {
+    if ((groups.length > 0) === (opts.all === true)) die('name the groups, or use --all');
+    await answer({ kind: 'acknowledge', groups: opts.all ? 'all' : groups, upTo: opts.entry }, opts, 'confirmed');
+  });
+
+answerCommand('resume <agents...>', 'Let paused agents continue')
+  .action(async (agents: string[], opts: AnswerOptions) => { await answer({ kind: 'resume', agents, upTo: opts.entry }, opts, `${agents.join(', ')} can continue`); });
+
+escalationsCmd.command('paused')
+  .description(`Show the agents that are paused, and the entry to name in \`resume\` (secret: ${LEDGER_OPERATOR_ENV})`)
+  .option('--url <url>', 'ledger address', 'http://127.0.0.1:4714')
+  .action(async (opts: { url: string }) => { print(await ledgerCall(opts.url, 'GET', '/v1/paused'), true); });
+
 escalationsCmd.command('mute <directiveFile>')
-  .description(`Send a signed mute or revocation to the ledger (secret: ${LEDGER_OPERATOR_ENV})`)
+  .description(`Send a signed mute, revocation, confirmation, or order to resume to the ledger (secret: ${LEDGER_OPERATOR_ENV})`)
   .option('--url <url>', 'ledger address', 'http://127.0.0.1:4714')
   .action(async (file: string, opts: { url: string }) => {
     await ledgerCall(opts.url, 'POST', '/v1/directives', readJsonFile(file));

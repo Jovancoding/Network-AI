@@ -29,7 +29,7 @@ await ledger.report({ severity: 'high', kind: 'sandbox-escape', subject: 'agent-
 |-----|--------|
 | Monitor | Report a problem, add evidence, raise the severity |
 | Agent | Add evidence, raise the severity |
-| Operator | Read everything, apply a signed mute |
+| Operator | Read everything, apply a signed mute, confirmation, or order to resume |
 | Nobody | Lower, change, or delete an entry |
 
 - Reports of the same `kind` and `subject` form one group with a count. Choose a `subject` that names the thing, such as the agent id, and put everything that varies into `summary`.
@@ -38,6 +38,55 @@ await ledger.report({ severity: 'high', kind: 'sandbox-escape', subject: 'agent-
 - Each monitor may add 64 MiB a day and each agent 1 MiB (`dailyBytes`), so nobody can fill the disk. You are told when a monitor reaches its share; after that, only its critical reports are recorded until the next day. The digest is also sent on a quiet day, so a missing digest means that something is wrong.
 - When the ledger cannot be reached, the client keeps the report in its spool file, raises an alarm in your SIEM, and tries again. It writes a report there before it sends it, so a crash does not lose it either. The ledger records each report once.
 - Every entry is chained to the one before it. `network-ai escalations verify` finds changed, removed, and added entries. It can only notice entries cut off at the end when you pass the last hash your SIEM received (`--expect-head`, from `details.ledgerSeq` and `details.ledgerHash`).
+
+### Critical alerts come back until you confirm them
+
+A critical alert is sent again every 15 minutes in its first hour, and then every hour. One reminder covers all of them. Every daily digest lists them too, also when there is no news. This is on by default; `--no-reminders` (`reminders: false`) leaves only the digest.
+
+```bash
+network-ai escalations confirm <group> --entry <entry> --issuer jo --key operator.key
+```
+
+The group and the entry are in the message. Confirming means "I have seen this": it covers the reports up to that entry, and a new critical report alerts you again. It needs your operator key, so an agent cannot confirm for you. `--all` instead of a group confirms every critical alert that was sent to you, up to that entry. What has not been sent yet stays open. With `--out <file>` you sign on one computer and send the file from another with `escalations mute <file>`.
+
+### Pausing an agent when nobody answers
+
+Off by default. With `--pause-after 30`, an agent is paused when a monitor named it (`agentId`) in a critical report and nobody confirmed the report for 30 minutes. A paused agent cannot start commands, change files, or get permissions. What already runs goes on, and nothing is deleted. You are told at once.
+
+The ledger only decides. The process that runs the agents asks it every 10 seconds. Give it a secret of its own, for example `NETWORK_AI_LEDGER_AGENT_SECRET_GUARD`, and keep that away from the agents: with it, one of them could keep the ledger from answering, and everybody would be paused.
+
+```typescript
+const guard = new PauseGuard({ url: 'http://127.0.0.1:4714', secret, onChange: (e) => log(e) });
+await guard.refresh();                                          // until the first answer, every agent is paused
+const governor = composeGovernors(blastRadius, guard);          // or the guard alone
+new AgentRuntime({ policy, governor });                         // commands and file changes
+createSwarmOrchestrator({ governor });                          // permissions, and starting agents
+```
+
+```bash
+network-ai escalations paused
+network-ai escalations resume <agent> --entry <entry> --issuer jo --key operator.key
+```
+
+- A confirmation alone does not end a pause; `resume` does. After it, only a newer critical report can pause the agent again.
+- Only a critical **report** of a monitor counts. An agent can raise the severity of a group and add evidence, but that never pauses anybody. A monitor that raises a group to critical pauses nobody either. A monitor that is wrong, or was talked into a false report, can pause an agent for as long as you do not answer.
+- The agent id in the report has to be the one that your code gives to `AgentRuntime` and `AuthGuardian`.
+- When the ledger does not answer for 2 minutes (`graceMs`), every agent behind the guard is paused, because otherwise it would be enough to switch the ledger off. Expect this when you restart the ledger and it takes longer.
+- Only what asks the governor is refused. A permission given before the pause stays valid until it expires, and an agent in a program without the guard goes on. A paused agent can still read files, unless reading needs approval.
+- While a mute with `--include-critical` lasts, no reminder comes and nobody new is paused. Afterwards the time starts again.
+- Starting the ledger without `--pause-after` ends every pause.
+
+### Monitors that stop
+
+A monitor that has crashed looks like a monitor that finds nothing. Name the ones that should always run:
+
+```bash
+network-ai escalations serve ... --watch-monitors watcher --silent-after 5
+```
+
+You get a message when one of them has not been heard of for 5 minutes (at least 1), and one when it is back. The digest lists the silent ones. They have to sign in more often than that: with `signInEveryMs: 60_000` in `EscalationClient`, or `POST /v1/sign-in` with the monitor's secret. That only shows that the process runs. If your monitor can get stuck, call `client.signIn()` after each round of work instead. Reports count as well. Nobody is paused because a monitor is silent.
+
+If the computer that runs the ledger is off, it cannot tell you anything. A missing daily digest is the sign.
 
 ### Mutes
 

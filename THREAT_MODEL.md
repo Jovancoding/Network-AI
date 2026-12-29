@@ -200,10 +200,11 @@ or hijack another agent's goal.
 
 **Mitigations** (`lib/governance/`, opt-in):
 - Monitors write to an `EscalationLedger` in a process of the operator. No agent can lower, change, or delete an entry, and only an operator-signed, limited mute holds back an alert.
+- A critical alert is repeated until the operator confirms it with a signature. Opt-in, the agent that a monitor named in it is paused when nobody does in time (`PauseGuard`), and also when the ledger does not answer. Agents cannot cause a pause: raising the severity does not count, and the guard has a secret of its own that agents must not have. The ledger reports monitors that stop signing in.
 - A rule is an order only with an operator's signature over its text, scope, and end. Text from agents is labelled `authority: none` and, in enforce mode, cannot be pinned into a context.
 - Caps for principals, groups, and everybody refuse without halting. An agent with several sponsors gets only what all of them have. The signed lease limits how many agents live and how deep they spawn.
 
-**Residual risk**: a model may still follow text it reads; a monitor may miss a problem; reworded rules escape the spread report; agents started without `PopulationGuard` are not counted.
+**Residual risk**: a model may still follow text it reads; a monitor may miss a problem; reworded rules escape the spread report; agents started without `PopulationGuard` are not counted; a compromised or misled monitor can get agents paused until the operator answers, and a monitor that signs in without working is not noticed.
 
 **After a compromise (v8.4.0+)**: `LineageTracker` finds what a quarantined agent influenced through recorded reads and refuses commits based on it. `MonitorPanel` and `MemoryIntegrityCheck` show whether monitors can be relied on and whether agents rewrote their copies of escalations. Influence without a recorded read stays invisible, and monitors can share a blind spot. `network-ai-server --influence` does the same for agents that connect over MCP: only the operator can quarantine, on a port that agents cannot use from another computer, and a record that cannot be written stops every tool call. An agent that runs under the operator's own account can read the secret and the file, so run agents under another account.
 

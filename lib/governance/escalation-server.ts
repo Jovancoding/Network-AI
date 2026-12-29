@@ -82,7 +82,18 @@ export function escalationHandler(ledger: EscalationLedger, options: EscalationS
     let caller: Caller | undefined;
     for (const c of callers) if (matchesSecret(token, c.digest) && !caller) caller = c.caller;
     if (!caller) return send(res, allowed(`failed\0${req.socket?.remoteAddress ?? ''}`, 60) ? 401 : 429, { error: 'unauthorized' });
+    // Asking who is paused is what a PauseGuard does, so it does not show that a monitor works.
+    if (caller.role === 'monitor' && target.path !== '/v1/paused') ledger.signIn(caller);
     if (req.method === 'GET') {
+      if (target.path === '/v1/paused') {
+        if (!allowed(`paused\0${caller.role}\0${caller.name}`, 600)) return send(res, 429, { error: 'too many requests' });
+        try {
+          return send(res, 200, { paused: ledger.pausedAgents() });
+        } catch {
+          // Whoever asks must not take this for "nobody".
+          return send(res, 503, { error: 'the ledger cannot tell this now' });
+        }
+      }
       if (target.path === '/v1/head' && caller.role !== 'agent') return send(res, 200, ledger.head());
       if (caller.role !== 'operator') return send(res, 403, { error: 'forbidden' });
       if (target.path === '/v1/groups') return send(res, 200, { groups: ledger.groups() });
@@ -93,6 +104,8 @@ export function escalationHandler(ledger: EscalationLedger, options: EscalationS
     const within = caller.role === 'operator' || allowed(`${caller.role}\0${caller.name}`, limits[caller.role]);
     // A monitor over its limit still gets critical reports through, up to as many again, so that harmless ones cannot block them.
     if (!within && caller.role !== 'monitor') return send(res, 429, { error: 'too many requests' });
+    // Its request was enough.
+    if (target.path === '/v1/sign-in') return caller.role === 'monitor' ? send(res, within ? 200 : 429, within ? { ok: true } : { error: 'too many requests' }) : send(res, 403, { error: 'forbidden' });
     let body: Record<string, unknown>;
     try {
       body = parseJsonObject((await readRequestBody(req, MAX_BODY)).toString('utf8'));
@@ -163,6 +176,13 @@ export interface EscalationClientOptions {
   siem: { record(event: SecurityEvent): unknown };
   /** Time between attempts (default 30 s) */
   retryMs?: number;
+  /**
+   * Monitors only: sign in this often, so that the ledger notices when this
+   * process ends (`watchMonitors`). This only shows that the process runs. Call
+   * {@link EscalationClient.signIn} after each round of work instead when the
+   * monitor can also get stuck.
+   */
+  signInEveryMs?: number;
   timeoutMs?: number;
   fetch?: typeof fetch;
 }
@@ -181,6 +201,7 @@ export class EscalationClient {
   private readonly base: string;
   private readonly spool: string;
   private readonly timer: ReturnType<typeof setInterval>;
+  private readonly signInTimer: ReturnType<typeof setInterval> | null = null;
   /** Not recorded yet, oldest first */
   private readonly waiting = new Map<string, Queued>();
   private readonly sending = new Set<string>();
@@ -199,9 +220,16 @@ export class EscalationClient {
     mkdirSync(dirname(this.spool), { recursive: true, mode: 0o700 });
     const every = options.retryMs ?? 30_000;
     if (!Number.isInteger(every) || every < 100) throw new TypeError('EscalationClient: retryMs must be at least 100');
+    const signIn = options.signInEveryMs;
+    if (signIn !== undefined && (!Number.isInteger(signIn) || signIn < 100)) throw new TypeError('EscalationClient: signInEveryMs must be at least 100');
     this.load();
     this.timer = setInterval(() => { void this.flush(); }, every);
     this.timer.unref?.();
+    if (signIn !== undefined) {
+      this.signInTimer = setInterval(() => { void this.signIn(); }, signIn);
+      this.signInTimer.unref?.();
+      void this.signIn();
+    }
   }
 
   /** Report a problem (monitors only). A summary or subject that is too long is shortened. */
@@ -217,6 +245,17 @@ export class EscalationClient {
   /** Raise the severity of a group. */
   raise(raise: Omit<EscalationRaise, 'id'> & { id?: string }): Promise<EscalationReceipt> {
     return this.deliver('raise', { ...raise, reason: shorten(raise.reason, 2_000) });
+  }
+
+  /** Tell the ledger that this monitor works. Never throws; `false` when the ledger did not take it. A report counts as well. */
+  async signIn(): Promise<boolean> {
+    try {
+      const res = await (this.options.fetch ?? fetch)(`${this.base}/v1/sign-in`, { method: 'POST', redirect: 'error', signal: AbortSignal.timeout(this.options.timeoutMs ?? 10_000), headers: { Authorization: `Bearer ${this.options.secret}` } });
+      await res.arrayBuffer().catch(() => undefined);
+      return res.ok;
+    } catch {
+      return false;
+    }
   }
 
   /** Try to deliver what is kept: critical reports first, then in order. Returns how many are left. */
@@ -236,6 +275,7 @@ export class EscalationClient {
   /** Stop trying again. Kept reports stay in the file for the next start. */
   async close(): Promise<void> {
     clearInterval(this.timer);
+    if (this.signInTimer) clearInterval(this.signInTimer);
     await this.flushing;
   }
 

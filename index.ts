@@ -31,6 +31,7 @@ import type { IAgentAdapter, AgentPayload, AgentContext, AdapterConfig } from '.
 import { SharedBlackboard } from './lib/shared-blackboard';
 import { AuthGuardian, type JustificationMode } from './lib/auth-guardian';
 import { checkInstruction, injectionMessage, instructionProblem } from './lib/instruction-limit';
+import type { ActionGovernor } from './lib/defence/blast-radius';
 import { checkMaterial, contextCheckOf, cautionReason, contextWarning, type ContextCheck, type MaterialResult } from './lib/task-material';
 import { cautionToPass, cautionSettingOf, noticedEntry, noticedResult, passCaution, runTask, suspiciousEntries, unwatched, type CautionSetting, type OnNoticed } from './lib/caution';
 import { MaterialWatch } from './lib/material-watch';
@@ -167,6 +168,11 @@ export class SwarmOrchestrator implements OpenClawSkill {
       aiReviewCallback?: AIReviewCallback;
       /** How an agent's justification counts in the permission score (see {@link AuthGuardian}) */
       justificationMode?: JustificationMode;
+      /**
+       * Agents that this governor halted or paused (`BlastRadiusGovernor`, `PauseGuard`) get no permission. The default
+       * adapter registry asks it before each execution; give it to your own registry, and to `AgentRuntime`, yourself.
+       */
+      governor?: ActionGovernor;
       /** Refuse to hand over work without a `requestId` from {@link SwarmOrchestrator.registerOriginalRequest} (default false) */
       requireOriginalRequest?: boolean;
       /**
@@ -207,8 +213,9 @@ export class SwarmOrchestrator implements OpenClawSkill {
       trustLevels: options?.trustLevels,
       resourceProfiles: options?.resourceProfiles,
       justificationMode: options?.justificationMode,
+      ...(options?.governor ? { governor: options.governor } : {}),
     });
-    this.adapters = adapterRegistry ?? new AdapterRegistry();
+    this.adapters = adapterRegistry ?? new AdapterRegistry(options?.governor ? { governor: options.governor } : undefined);
     this.taskDecomposer = new TaskDecomposer(this.blackboard, this.authGuardian, this.adapters, {
       systemToken: this.systemToken,
       injectionShield: this.injectionShield,
@@ -1931,6 +1938,8 @@ export function createSwarmOrchestrator(config?: Partial<typeof CONFIG> & {
   qualityThreshold?: number;
   aiReviewCallback?: AIReviewCallback;
   justificationMode?: JustificationMode;
+  /** See the option of the same name of {@link SwarmOrchestrator} */
+  governor?: ActionGovernor;
   requireOriginalRequest?: boolean;
   /** See the option of the same name of {@link SwarmOrchestrator} */
   contextCheck?: ContextCheck;
@@ -1943,10 +1952,10 @@ export function createSwarmOrchestrator(config?: Partial<typeof CONFIG> & {
     throw new ValidationError('config must be a plain object');
   }
   if (config) {
-    const { adapters: adapterList, adapterRegistry, trustLevels, resourceProfiles, validationConfig, qualityThreshold, aiReviewCallback, justificationMode, requireOriginalRequest, contextCheck, caution, checkedTexts, ...rest } = config;
+    const { adapters: adapterList, adapterRegistry, trustLevels, resourceProfiles, validationConfig, qualityThreshold, aiReviewCallback, justificationMode, governor, requireOriginalRequest, contextCheck, caution, checkedTexts, ...rest } = config;
     Object.assign(CONFIG, rest);
 
-    const registry = adapterRegistry ?? new AdapterRegistry();
+    const registry = adapterRegistry ?? new AdapterRegistry(governor ? { governor } : undefined);
     const orchestrator = new SwarmOrchestrator(undefined, registry, {
       trustLevels,
       resourceProfiles,
@@ -1954,6 +1963,7 @@ export function createSwarmOrchestrator(config?: Partial<typeof CONFIG> & {
       qualityThreshold,
       aiReviewCallback,
       justificationMode,
+      governor,
       requireOriginalRequest,
       contextCheck,
       caution,

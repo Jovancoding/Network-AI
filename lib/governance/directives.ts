@@ -23,7 +23,7 @@ export const GROUP_ID = /^[0-9a-f]{64}$/;
 const DIRECTIVE_ID = /^[0-9a-f]{32}$/;
 const DAY_MS = 24 * 60 * 60 * 1000;
 /** Longest lifetime of a directive, by kind. */
-export const MAX_DIRECTIVE_MS = Object.freeze({ instruction: 90 * DAY_MS, mute: 7 * DAY_MS, 'mute-critical': DAY_MS, revoke: 90 * DAY_MS, 'clear-taint': DAY_MS });
+export const MAX_DIRECTIVE_MS = Object.freeze({ instruction: 90 * DAY_MS, mute: 7 * DAY_MS, 'mute-critical': DAY_MS, revoke: 90 * DAY_MS, 'clear-taint': DAY_MS, acknowledge: DAY_MS, resume: DAY_MS });
 
 /** Whose agents an instruction covers. */
 export type DirectiveScope =
@@ -40,7 +40,11 @@ export type DirectiveBody =
   /** End another directive early */
   | { kind: 'revoke'; target: string }
   /** Clear the taint of the named entries and messages (`LineageTracker`) */
-  | { kind: 'clear-taint'; ids: readonly string[] };
+  | { kind: 'clear-taint'; ids: readonly string[] }
+  /** You have seen these escalation groups up to ledger entry `upTo`. `all` means every unconfirmed group you were alerted to. */
+  | { kind: 'acknowledge'; groups: readonly string[] | 'all'; upTo: number }
+  /** Let agents that the escalation ledger paused continue. A pause recorded after entry `upTo` stays. */
+  | { kind: 'resume'; agents: readonly string[]; upTo: number };
 
 /** The signed part of a directive. */
 export interface Directive {
@@ -94,6 +98,12 @@ function bodyProblem(b: DirectiveBody): string | null {
       return typeof b.target === 'string' && DIRECTIVE_ID.test(b.target) ? only('kind', 'target') : 'target must be a directive id';
     case 'clear-taint':
       return Array.isArray(b.ids) && b.ids.length > 0 && b.ids.length <= 10_000 && b.ids.every((i) => typeof i === 'string' && GROUP_ID.test(i)) ? only('kind', 'ids') : 'ids must list 1-10,000 entries or messages';
+    case 'acknowledge':
+      if (b.groups !== 'all' && !(Array.isArray(b.groups) && b.groups.length > 0 && b.groups.length <= 1_000 && b.groups.every((g) => typeof g === 'string' && GROUP_ID.test(g)))) return 'groups must be "all" or list 1-1,000 escalation groups';
+      return Number.isSafeInteger(b.upTo) && b.upTo > 0 ? only('kind', 'groups', 'upTo') : 'upTo must be the number of a ledger entry';
+    case 'resume':
+      if (!Array.isArray(b.agents) || b.agents.length === 0 || b.agents.length > 1_000 || !b.agents.every((a) => typeof a === 'string' && a !== '' && a.length <= 256)) return 'agents must list 1-1,000 agent ids';
+      return Number.isSafeInteger(b.upTo) && b.upTo > 0 ? only('kind', 'agents', 'upTo') : 'upTo must be the number of a ledger entry';
     default:
       return 'unknown kind';
   }

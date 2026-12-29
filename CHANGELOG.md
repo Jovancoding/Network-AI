@@ -5,6 +5,19 @@ All notable changes to Network-AI will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+Critical alerts come back until somebody answers, and you can let agents pause when nobody does.
+
+### Before you update
+- **Critical alerts of the escalation ledger come back until you confirm them** (`network-ai escalations serve`, `EscalationLedger`): every 15 minutes in the first hour, then every hour, and in every daily digest. Critical alerts from before the update count too. Confirm them all at once with `network-ai escalations confirm --all --entry <entry>`; the reminder shows the entries. `--no-reminders` or `reminders: false` leaves only the digest. Nothing changes if you do not run the ledger.
+
+### Added
+- **Confirm a critical alert with your operator key:** `network-ai escalations confirm`. Agents cannot do it for you, and a new report alerts you again.
+- **Pause an agent when nobody answers** (opt-in): with `escalations serve --pause-after 30` and a `PauseGuard` where the agents run, an agent that a monitor named in a critical report can start no commands, change no files, and get no permissions after 30 minutes without your confirmation. `escalations paused` shows who is paused, and `escalations resume` lets them continue. When the ledger does not answer, the agents behind the guard are paused as well.
+- **Notice monitors that stop** (opt-in): `escalations serve --watch-monitors <names>`, together with `signInEveryMs` or `signIn()` in `EscalationClient`.
+- `AuthGuardian` and `SwarmOrchestrator` take a `governor`: an agent that it halted or paused gets no permission.
+
 ## [10.0.0] - 2026-12-27
 
 Network-AI now also looks at what an agent reads while it works, and at the skills that are installed. You may get more approval questions than before, and some defaults are stricter, so read the next part first. That is also why this is a new major version.

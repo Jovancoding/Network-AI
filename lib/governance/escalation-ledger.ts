@@ -16,6 +16,13 @@
  *   somebody else's report. Within that share the kinds of problem take turns,
  *   so many harmless reports of one kind do not hide another kind. A failed
  *   delivery is tried again until it works.
+ * - **Confirmed only by signature.** A critical alert comes back until you
+ *   confirm it with your key: every 15 minutes in the first hour, then every
+ *   hour, and in every digest. With `pauseAfterMs`, agents that a monitor named
+ *   in a critical report are paused when nobody confirms it in time (see
+ *   `PauseGuard`).
+ * - **Watched itself.** You are told when a monitor of `watchMonitors` stops
+ *   signing in.
  * - **Muted only by signature.** An operator-signed directive can silence the
  *   alerts of one group for a limited time. Muted reports are still recorded
  *   and listed in the digest.
@@ -59,6 +66,16 @@ const MAX_LINE = 256 * 1024;
 const SEEN_MS = 7 * DAY_MS;
 const NOTIFY_TIMEOUT_MS = 30_000;
 const RETRY_MS = 60_000;
+/** An unconfirmed critical alert comes back this often in its first hour */
+const REMIND_MS = 15 * 60_000;
+/** And this often afterwards */
+const REMIND_LATER_MS = 60 * 60_000;
+/** Messages about new pauses come at most this often */
+const PAUSE_NEWS_MS = 60_000;
+/** Pauses recorded at once, so that many of them cannot hold up everything else */
+const PAUSES_AT_ONCE = 200;
+/** Longest list of names in a message */
+const NAMES_CHARS = 300;
 
 /** Who is calling, as authenticated by the server or your code. */
 export interface EscalationCaller {
@@ -109,7 +126,13 @@ export type LedgerRecord =
   | { type: 'alerted'; groups: { id: string; severity: SecuritySeverity }[]; upTo: number }
   /** `page` is 0 when nothing was left over */
   | { type: 'digested'; groups: string[]; upTo: number; page: number }
-  | { type: 'recovered'; droppedBytes: number };
+  | { type: 'recovered'; droppedBytes: number }
+  /** Unconfirmed critical groups that you were reminded of. `news`: the message was about new pauses, and everything else still waits for its reminder. */
+  | { type: 'reminded'; groups: string[]; upTo: number; news?: true }
+  /** The time after which agents are paused was changed; `null` switches pausing off and ends every pause */
+  | { type: 'pausing'; afterMs: number | null }
+  | { type: 'paused'; agentId: string; group: string }
+  | { type: 'monitor-silent' | 'monitor-back'; monitor: string };
 
 /** One line of the ledger. */
 export interface LedgerEntry {
@@ -136,6 +159,23 @@ export interface EscalationGroup {
   lastSummary: string;
   /** Alerts are muted until then */
   mutedUntil?: number;
+  /** The newest entry about this group; a confirmation names it */
+  lastSeq?: number;
+  /** Something critical was said then, and nobody has confirmed it */
+  unconfirmedSince?: number;
+  /** Agents that are paused because of this group */
+  pausedAgents?: string[];
+}
+
+/** An agent that is paused, because a critical report about it was not confirmed in time. */
+export interface PausedAgent {
+  agentId: string;
+  /** When the pause began */
+  since: number;
+  /** The entry that records it; an order to resume has to name this one or a later one. When very many are paused at once, some are recorded a little later: ask again for their entry. */
+  seq: number;
+  /** The group that led to it */
+  group: string;
 }
 
 /** A message for the operator. `text` is ready to send; the rest is the same as data. */
@@ -143,8 +183,10 @@ export interface EscalationMessage {
   type: 'alert' | 'digest';
   text: string;
   groups: EscalationGroup[];
-  /** Digest only: groups that did not fit */
+  /** Groups that did not fit */
   more?: number;
+  /** Alert only: it repeats what you have not confirmed, or says that an agent is paused because of it */
+  reminder?: true;
 }
 
 /** Position and hash of an entry, for a witness outside the ledger's process. */
@@ -205,6 +247,16 @@ export interface EscalationLedgerOptions {
   dailyBytes?: { monitor?: number; agent?: number };
   /** Time between digests (default 24 h) */
   digestEveryMs?: number;
+  /** Repeat critical alerts until you confirm them (default true). Without it they are still in every digest. */
+  reminders?: boolean;
+  /**
+   * Pause the agent that a monitor named (`agentId`) in a critical report when
+   * nobody confirms the report for this long (1 minute to 24 hours). Off by
+   * default. It takes effect where a `PauseGuard` asks this ledger.
+   */
+  pauseAfterMs?: number;
+  /** Tell you when one of these monitors has not been heard of for `silentAfterMs` (default 5 min, at least 1 min). They have to sign in more often than that. */
+  watchMonitors?: { names: readonly string[]; silentAfterMs?: number };
   now?: () => number;
 }
 
@@ -220,8 +272,8 @@ interface Turn {
   overdue?: boolean;
 }
 
-/** Kinds of messages, each with its own order: alerts for many groups, alerts for a group that failed before, and digests. */
-type Mode = 'together' | 'alone' | 'digest';
+/** Kinds of messages, each with its own order: alerts for many groups, alerts for a group that failed before, digests, and reminders. */
+type Mode = 'together' | 'alone' | 'digest' | 'reminder';
 
 interface GroupState {
   view: EscalationGroup;
@@ -238,6 +290,18 @@ interface GroupState {
   retryAt: number;
   /** A message with this group failed: from now on it is sent alone, so that it cannot hold back others */
   alone: boolean;
+  /** Something critical that nobody has confirmed: since when, its first and newest entry, and what was said in them */
+  open: { since: number; first: number; last: number; text: string; latest: string } | null;
+  /** Agents that monitors named in unconfirmed critical reports: when their time began to run, and the first and newest entry. `from` replaces a time that lies in the future, because the clock was moved. */
+  accused: Map<string, { at: number; first: number; last: number; from?: number }>;
+  /** When you were last told about `open` */
+  remindedAt: number;
+  /** An alert covered everything up to this entry */
+  toldSeq: number;
+  /** Agents that are paused because of this group */
+  paused: Set<string>;
+  /** The newest pause that you do not know about yet, or 0 */
+  pauseNews: number;
 }
 
 /** Id of the group that reports of this kind and subject belong to. */
@@ -285,11 +349,18 @@ function line(s: string, max: number): string {
 
 /** A group without anything that somebody could write freely. Names of reporters come from your configuration. */
 function withoutText(g: EscalationGroup): EscalationGroup {
-  return { ...g, kind: '', subject: '', lastSummary: '' };
+  const { pausedAgents: _pausedAgents, ...rest } = g;
+  return { ...rest, kind: '', subject: '', lastSummary: '' };
+}
+
+function duration(ms: number): string {
+  const minutes = Math.max(1, Math.floor(ms / 60_000));
+  const [n, unit] = minutes < 120 ? [minutes, 'minute'] : minutes < 48 * 60 ? [Math.floor(minutes / 60), 'hour'] : [Math.floor(minutes / 1_440), 'day'];
+  return `${n} ${unit}${n === 1 ? '' : 's'}`;
 }
 
 function bareLine(g: EscalationGroup): string {
-  return `${g.count} report(s) from ${g.reporters.slice(0, 5).join(', ')}, group ${g.id.slice(0, 16)}`;
+  return `${g.count} report(s) from ${g.reporters.slice(0, 5).join(', ')}, group ${g.id}`;
 }
 
 /** The most severe of these; of equal ones the first, so that a later one cannot hide it. */
@@ -398,6 +469,26 @@ export class EscalationLedger {
   private noticeRetryAt = -Infinity;
   /** Groups on the pages of the current digest */
   private readonly onDigest = new Set<string>();
+  /** Groups with something critical that nobody has confirmed */
+  private readonly unconfirmed = new Set<GroupState>();
+  private readonly paused = new Map<string, PausedAgent>();
+  private readonly pauseAfter: number | null;
+  /** What the file says about pausing, and since when it is on */
+  private pausing: { afterMs: number | null; since: number } = { afterMs: null, since: 0 };
+  /** When the last reminder went out */
+  private remindedAt = -Infinity;
+  private remindRetryAt = -Infinity;
+  /** Groups with pauses that you do not know about yet, and when you were last told of some */
+  private readonly withPauseNews = new Set<GroupState>();
+  private pauseNewsAt = -Infinity;
+  private pausesCheckedAt = -Infinity;
+  /** Watched monitors: when they were last heard of, whether they are silent and have signed in since, and what you were told */
+  private readonly monitors = new Map<string, { seenAt: number; silent: boolean; signedIn: boolean; told: boolean | null }>();
+  /** Time between two looks on the timer */
+  private timerMs = 0;
+  private readonly silentAfter: number;
+  private monitorsCheckedAt = -Infinity;
+  private monitorRetryAt = -Infinity;
   /** Reporter → when it last had a group in an alert or digest; the one that waits longest goes first */
   private readonly served = new Map<string, number>();
   private serving = 0;
@@ -420,8 +511,16 @@ export class EscalationLedger {
     if (!Number.isInteger(this.digestEvery) || this.digestEvery < 60_000 || this.digestEvery > 7 * 24 * 60 * 60_000) throw new TypeError('EscalationLedger: digestEveryMs must be between 1 min and 7 days');
     this.quota = { monitor: options.dailyBytes?.monitor ?? QUOTA.monitor, agent: options.dailyBytes?.agent ?? QUOTA.agent };
     for (const n of Object.values(this.quota)) if (!Number.isInteger(n) || n < 1_024) throw new TypeError('EscalationLedger: dailyBytes must be at least 1024');
+    this.pauseAfter = options.pauseAfterMs ?? null;
+    if (this.pauseAfter !== null && (!Number.isInteger(this.pauseAfter) || this.pauseAfter < 60_000 || this.pauseAfter > DAY_MS)) throw new TypeError('EscalationLedger: pauseAfterMs must be between 1 min and 24 h');
+    this.silentAfter = options.watchMonitors?.silentAfterMs ?? 5 * 60_000;
+    if (!Number.isInteger(this.silentAfter) || this.silentAfter < 60_000 || this.silentAfter > DAY_MS) throw new TypeError('EscalationLedger: silentAfterMs must be between 1 min and 24 h');
     this.secret = options.secret;
     this.now = options.now ?? Date.now;
+    for (const name of options.watchMonitors?.names ?? []) {
+      if (typeof name !== 'string' || !NAME.test(name)) throw new TypeError('EscalationLedger: watchMonitors has an invalid name');
+      this.monitors.set(name, { seenAt: this.now(), silent: false, signedIn: false, told: false });
+    }
     const file = resolve(options.file);
     mkdirSync(dirname(file), { recursive: true, mode: 0o700 });
     this.lock = new ProcessLock(file, () => this.stopWorking('another process took over the file'), (lock) => new LedgerInUseError(file, lock));
@@ -436,6 +535,11 @@ export class EscalationLedger {
       this.size = r.valid;
       if (r.head.seq === 0) this.append({ type: 'opened' });
       if (torn > 0) this.append({ type: 'recovered', droppedBytes: torn });
+      if (this.pausing.afterMs !== this.pauseAfter) {
+        const freed = this.pauseAfter === null ? [...this.paused.keys()] : [];
+        this.append({ type: 'pausing', afterMs: this.pauseAfter });
+        if (freed.length > 0) this.notices.push(`[HIGH] The escalation ledger was started without pausing. These agents are not paused any more: ${line(freed.join(', '), NAMES_CHARS)}`);
+      }
     } catch (err) {
       if (fd !== undefined) closeSync(fd);
       this.lock.release();
@@ -445,7 +549,7 @@ export class EscalationLedger {
 
   /** Record a problem. Only monitors may. Returns its group and its entry. */
   report(caller: EscalationCaller, input: EscalationReport): LedgerHead & { group: string } {
-    this.assertCaller(caller);
+    this.signIn(caller);
     if (caller.role !== 'monitor') throw new EscalationRefusedError('only a monitor can open an escalation; an agent can add evidence or raise the severity');
     const r = plain(input);
     if (typeof r.kind !== 'string' || !KIND.test(r.kind)) throw new EscalationRefusedError('kind must be 1-64 characters of a-z, 0-9, dot, underscore, or hyphen');
@@ -462,7 +566,7 @@ export class EscalationLedger {
 
   /** Add evidence to a group. */
   addEvidence(caller: EscalationCaller, input: EscalationEvidence): LedgerHead {
-    this.assertCaller(caller);
+    this.signIn(caller);
     const r = plain(input);
     const d = details(r.details, caller.role === 'agent' ? 2 * 1024 : 16 * 1024);
     const evidence: EscalationEvidence = { id: r.id, group: this.known(r.group), note: text(r.note, 2_000, 'note'), ...(d ? { details: d } : {}) };
@@ -471,14 +575,37 @@ export class EscalationLedger {
 
   /** Raise the severity of a group. The same or a lower severity is refused. */
   raise(caller: EscalationCaller, input: EscalationRaise): LedgerHead {
-    this.assertCaller(caller);
+    this.signIn(caller);
     const r = plain(input);
     const raise: EscalationRaise = { id: r.id, group: this.known(r.group), severity: severity(r.severity), reason: text(r.reason, 2_000, 'reason') };
     if (!this.seen.has(raise.id) && RANK[raise.severity] <= RANK[this.groupsById.get(raise.group)!.view.severity]) throw new EscalationRefusedError('the severity can only be raised');
     return this.once(raise.id, { type: 'raise', by: caller.name, raise }, caller, caller.role === 'monitor' && raise.severity === 'critical');
   }
 
-  /** Apply an operator-signed mute, or the revocation of one. Anything else is refused and changes nothing. */
+  /**
+   * A monitor is alive. Every report counts too, and so does every request to
+   * the server. Not written to the file.
+   */
+  signIn(caller: EscalationCaller): void {
+    this.assertCaller(caller);
+    const m = caller.role === 'monitor' ? this.monitors.get(caller.name) : undefined;
+    if (!m) return;
+    m.seenAt = this.now();
+    m.signedIn = true;
+  }
+
+  /** The agents that are paused now. Throws when the ledger cannot record, because then it cannot tell. */
+  pausedAgents(): PausedAgent[] {
+    if (this.broken) throw new LedgerTamperedError(this.broken);
+    // Not only on the timer: a message that takes long must not delay a pause.
+    this.pauseOverdue();
+    const all = new Map([...this.paused].map(([agentId, p]) => [agentId, { ...p }]));
+    // More than could be recorded at once.
+    for (const [agentId, g] of this.overdue()) if (!all.has(agentId)) all.set(agentId, { agentId, since: this.now(), seq: this.last.seq, group: g.view.id });
+    return [...all.values()];
+  }
+
+  /** Apply an operator-signed mute, confirmation, or order to resume agents, or the revocation of a directive. Anything else is refused and changes nothing. */
   applyDirective(input: unknown): Directive {
     const v = this.options.directives.verify(input);
     if (!v.ok) throw new EscalationRefusedError(`directive refused: ${v.reason}`);
@@ -486,6 +613,16 @@ export class EscalationLedger {
     if (body.kind === 'instruction') throw new EscalationRefusedError('directive refused: an instruction for agents does not change the ledger');
     if (body.kind === 'clear-taint') throw new EscalationRefusedError('directive refused: an order to clear taint belongs to the LineageTracker');
     if (body.kind === 'mute') this.known(body.group);
+    if ((body.kind === 'acknowledge' || body.kind === 'resume') && body.upTo > this.last.seq) throw new EscalationRefusedError(`directive refused: the ledger has no entry ${body.upTo} yet`);
+    if (body.kind === 'acknowledge' && body.groups !== 'all') body.groups.forEach((g) => this.known(g));
+    // Its id is known when this is a retry.
+    if (body.kind === 'resume' && !this.seen.has(id)) {
+      for (const agent of body.agents) {
+        const p = this.paused.get(agent);
+        if (!p) throw new EscalationRefusedError(`directive refused: ${line(agent, 100)} is not paused`);
+        if (p.seq > body.upTo) throw new EscalationRefusedError(`directive refused: ${line(agent, 100)} was paused by entry ${p.seq}, which is newer than the entry you signed`);
+      }
+    }
     if (this.revoked.has(id)) throw new EscalationRefusedError('directive refused: revoked');
     const signed = plain(input as SignedDirective);
     this.once(id, { type: 'directive', signed: { directive: v.directive, alg: signed.alg, keyId: signed.keyId, signature: signed.signature } });
@@ -532,7 +669,12 @@ export class EscalationLedger {
   /** Check for due messages every `everyMs` (default 10 s). */
   start(everyMs = 10_000): void {
     this.stop();
-    this.timer = setInterval(() => { void this.deliver(); }, Math.max(100, everyMs));
+    this.timerMs = Math.max(100, everyMs);
+    this.timer = setInterval(() => {
+      // Here too, because a message that is on its way can take longer than the time in which a monitor has to sign in.
+      this.checkMonitors();
+      void this.deliver();
+    }, this.timerMs);
     this.timer.unref?.();
     void this.deliver();
   }
@@ -565,6 +707,68 @@ export class EscalationLedger {
 
   private assertCaller(c: EscalationCaller): void {
     if (!c || typeof c.name !== 'string' || !NAME.test(c.name) || (c.role !== 'monitor' && c.role !== 'agent')) throw new EscalationRefusedError('unknown caller');
+  }
+
+  /** Agents that should be paused and are not yet, each with the group that leads to it. */
+  private *overdue(): Generator<[string, GroupState]> {
+    if (this.pauseAfter === null) return;
+    const now = this.now();
+    for (const g of this.unconfirmed) {
+      // You know about it when you muted it with everything critical.
+      if (g.accused.size === 0 || this.muted(g)) continue;
+      const mutedUntil = g.mute?.includeCritical ? g.mute.until : 0;
+      for (const [agentId, a] of g.accused) {
+        if (this.paused.has(agentId)) continue;
+        let start = Math.max(a.at, this.pausing.since, mutedUntil);
+        // The clock went back. You still get the whole time, counted from now; after a restart, from then.
+        if (start <= now) delete a.from;
+        else start = a.from = Math.min(a.from ?? now, now);
+        if (now - start >= this.pauseAfter) yield [agentId, g];
+      }
+    }
+  }
+
+  /** Pause the agents whose critical reports nobody confirmed in time. */
+  private pauseOverdue(): void {
+    const due: [string, GroupState][] = [];
+    for (const x of this.overdue()) if (due.push(x) >= PAUSES_AT_ONCE) break;
+    // Two groups can name the same agent.
+    for (const [agentId, g] of due) if (!this.paused.has(agentId)) this.append({ type: 'paused', agentId, group: g.view.id });
+  }
+
+  /** Look for monitors that have stopped, and for ones that are back. */
+  private checkMonitors(): void {
+    if (this.monitors.size === 0) return;
+    const now = this.now();
+    // This computer slept, or its clock moved: nobody could sign in, so the time starts again.
+    const gap = now - this.monitorsCheckedAt;
+    const asleep = gap > Math.max(this.silentAfter / 2, 3 * this.timerMs) || gap < 0;
+    this.monitorsCheckedAt = now;
+    for (const [monitor, m] of this.monitors) {
+      if (m.silent) {
+        if (!m.signedIn) continue;
+        m.silent = false;
+      } else {
+        if (asleep) m.seenAt = now;
+        if (now - m.seenAt < this.silentAfter) continue;
+        m.silent = true;
+        m.signedIn = false;
+      }
+      if (!this.broken) this.record({ type: m.silent ? 'monitor-silent' : 'monitor-back', monitor });
+    }
+  }
+
+  /** Tell you which monitors stopped or are back since you were last told. */
+  private async sendMonitorNews(): Promise<void> {
+    const news = [...this.monitors].filter(([, m]) => m.silent !== m.told).map(([name, m]) => ({ name, m, silent: m.silent }));
+    if (!this.passed(this.monitorRetryAt, 0, RETRY_MS)) return;
+    const names = (silent: boolean): string => line(news.filter((n) => n.silent === silent).map((n) => n.name).join(', '), NAMES_CHARS);
+    const text = [
+      ...(names(true) ? [`[HIGH] No sign of life from these monitors for ${duration(this.silentAfter)}: ${names(true)}. Nobody reports what they watch until they run again.`] : []),
+      ...(names(false) ? [`[INFO] These monitors are back: ${names(false)}`] : []),
+    ].join('\n');
+    if (await this.send({ type: 'alert', groups: [], text })) for (const { m, silent } of news) m.told = silent;
+    else this.monitorRetryAt = this.now() + RETRY_MS;
   }
 
   private known(group: unknown): string {
@@ -664,6 +868,7 @@ export class EscalationLedger {
           g = {
             view: { id: r.group, kind: r.report.kind, subject: r.report.subject, severity: r.report.severity, count: 0, evidence: 0, firstAt: e.at, lastAt: e.at, reporters: [], lastSummary: '' },
             lastSeq: 0, digestedSeq: 0, digestTop: null, pending: new Map(), alertedAt: -Infinity, alertedSeverity: null, mute: null, retryAt: -Infinity, alone: false,
+            open: null, accused: new Map(), remindedAt: -Infinity, toldSeq: 0, paused: new Set(), pauseNews: 0,
           };
           this.groupsById.set(r.group, g);
         }
@@ -671,6 +876,12 @@ export class EscalationLedger {
         g.view.lastSummary = r.report.summary;
         if (!g.view.reporters.includes(r.by) && g.view.reporters.length < 100) g.view.reporters.push(r.by);
         this.touch(g, e, r.report.severity, r.by, r.report.summary);
+        // Only here: a report comes from a monitor, while an agent can raise the severity and must not be able to pause another one.
+        if (r.report.severity === 'critical' && r.report.agentId !== undefined) {
+          const a = g.accused.get(r.report.agentId);
+          if (a) a.last = e.seq;
+          else g.accused.set(r.report.agentId, { at: e.at, first: e.seq, last: e.seq });
+        }
         return;
       }
       case 'evidence': {
@@ -689,24 +900,43 @@ export class EscalationLedger {
         remember(d.id);
         if (d.body.kind === 'mute') {
           const g = this.groupsById.get(d.body.group);
-          if (g && !this.revoked.has(d.id)) g.mute = { directive: d.id, until: d.expiresAt, includeCritical: d.body.includeCritical === true };
+          if (g && !this.revoked.has(d.id)) {
+            this.endMute(g, e.at);
+            g.mute = { directive: d.id, until: d.expiresAt, includeCritical: d.body.includeCritical === true };
+          }
         } else if (d.body.kind === 'revoke') {
           const { target } = d.body;
           this.revoked.add(target);
           this.options.directives.revoke(r.signed);
-          for (const g of this.groupsById.values()) if (g.mute?.directive === target) g.mute = null;
+          for (const g of this.groupsById.values()) {
+            if (g.mute?.directive !== target) continue;
+            this.endMute(g, e.at);
+            g.mute = null;
+          }
+        } else if (d.body.kind === 'acknowledge') {
+          const { groups, upTo } = d.body;
+          // `all` covers what you were told about, not what is still on its way to you.
+          const which = groups === 'all' ? [...this.unconfirmed].filter((g) => g.remindedAt !== -Infinity) : groups.map((id) => this.groupsById.get(id)!);
+          for (const g of which) {
+            if (groups !== 'all') this.settle(g, upTo);
+            // What an alert has not shown yet, you have to name yourself.
+            this.confirm(g, groups === 'all' ? Math.min(upTo, g.toldSeq) : upTo, e.at);
+          }
+        } else if (d.body.kind === 'resume') {
+          for (const agent of d.body.agents) {
+            this.endPause(agent);
+            for (const g of this.unconfirmed) this.acquit(g, agent, d.body.upTo, e.at);
+          }
         }
         return;
       }
       case 'alerted':
         for (const { id, severity: sent } of r.groups) {
           const g = this.groupsById.get(id)!;
-          for (const [by, p] of g.pending) {
-            p.items = p.items.filter((u) => u.seq > r.upTo);
-            if (p.items.length === 0 && p.latest.seq > r.upTo) p.items.push(p.latest);
-            if (p.items.length === 0) g.pending.delete(by);
-          }
+          this.settle(g, r.upTo);
+          g.toldSeq = r.upTo;
           g.alertedAt = e.at;
+          if (g.open) g.remindedAt = e.at;
           // What was sent, not what the group has become while the message was on its way.
           g.alertedSeverity = sent;
         }
@@ -722,9 +952,98 @@ export class EscalationLedger {
         this.digestAt = e.at;
         this.digestPage = r.page;
         return;
+      case 'reminded':
+        if (r.news) this.pauseNewsAt = e.at;
+        else this.remindedAt = e.at;
+        for (const id of r.groups) {
+          const g = this.groupsById.get(id)!;
+          // An agent paused while the message was on its way is still news.
+          if (g.pauseNews <= r.upTo) {
+            g.pauseNews = 0;
+            this.withPauseNews.delete(g);
+          }
+          if (g.open) g.remindedAt = e.at;
+        }
+        return;
+      case 'pausing':
+        if (r.afterMs === null) {
+          for (const agent of [...this.paused.keys()]) this.endPause(agent);
+        }
+        this.pausing = { afterMs: r.afterMs, since: this.pausing.afterMs === null ? e.at : this.pausing.since };
+        return;
+      case 'paused':
+        this.paused.set(r.agentId, { agentId: r.agentId, since: e.at, seq: e.seq, group: r.group });
+        {
+          const g = this.groupsById.get(r.group)!;
+          g.paused.add(r.agentId);
+          g.pauseNews = e.seq;
+          this.withPauseNews.add(g);
+        }
+        return;
+      case 'monitor-silent':
+      case 'monitor-back': {
+        const m = this.monitors.get(r.monitor);
+        if (!m) return;
+        m.silent = r.type === 'monitor-silent';
+        // The file is being read again: nobody knows whether you were told, so you hear how it is now.
+        if (this.size === 0) m.told = m.silent ? null : false;
+        return;
+      }
       case 'recovered':
         return;
     }
+  }
+
+  /** Everything up to this entry needs no alert any more. */
+  private settle(g: GroupState, upTo: number): void {
+    for (const [by, p] of g.pending) {
+      p.items = p.items.filter((u) => u.seq > upTo);
+      if (p.items.length === 0 && p.latest.seq > upTo) p.items.push(p.latest);
+      if (p.items.length === 0) g.pending.delete(by);
+    }
+  }
+
+  /** You have seen this group up to an entry. What came later is still open, and its time starts now. */
+  private confirm(g: GroupState, upTo: number, at: number): void {
+    if (!g.open) return;
+    for (const agent of [...g.accused.keys()]) this.acquit(g, agent, upTo, at);
+    if (g.open.first > upTo) return;
+    if (g.open.last > upTo) {
+      g.open = { ...g.open, since: at, first: upTo + 1, text: g.open.latest };
+      return;
+    }
+    g.open = null;
+    g.remindedAt = -Infinity;
+    // So that the next critical report is sent at once.
+    g.alertedSeverity = null;
+    this.unconfirmed.delete(g);
+  }
+
+  private endPause(agent: string): void {
+    const p = this.paused.get(agent);
+    if (!p) return;
+    const g = this.groupsById.get(p.group)!;
+    this.paused.delete(agent);
+    g.paused.delete(agent);
+    if (g.paused.size > 0) return;
+    // Nothing is left to tell.
+    g.pauseNews = 0;
+    this.withPauseNews.delete(g);
+  }
+
+  /** Critical reports about this agent up to an entry no longer lead to a pause. */
+  private acquit(g: GroupState, agent: string, upTo: number, at: number): void {
+    const a = g.accused.get(agent);
+    if (!a || a.first > upTo) return;
+    if (a.last > upTo) Object.assign(a, { at, first: upTo + 1 });
+    else g.accused.delete(agent);
+  }
+
+  /** The time until a pause does not run during a mute that covers critical reports. */
+  private endMute(g: GroupState, at: number): void {
+    if (!g.mute?.includeCritical) return;
+    const end = Math.min(g.mute.until, at);
+    for (const a of g.accused.values()) a.at = Math.max(a.at, end);
   }
 
   private touch(g: GroupState, e: LedgerEntry, sev: SecuritySeverity, by: string, what: string): void {
@@ -732,6 +1051,11 @@ export class EscalationLedger {
     g.view.lastAt = e.at;
     if (RANK[sev] > RANK[g.view.severity]) g.view.severity = sev;
     if (e.record.type !== 'evidence' && (!g.digestTop || RANK[sev] > RANK[g.digestTop.severity])) g.digestTop = { seq: e.seq, at: e.at, severity: sev, by, text: what };
+    if (sev === 'critical') {
+      if (g.open) g.open = { ...g.open, last: e.seq, latest: what };
+      else g.open = { since: e.at, first: e.seq, last: e.seq, text: what, latest: what };
+      this.unconfirmed.add(g);
+    }
     if (RANK[sev] < RANK.high) return;
     const u: Urgent = { seq: e.seq, at: e.at, severity: sev, by, text: what };
     const p = g.pending.get(by);
@@ -754,7 +1078,12 @@ export class EscalationLedger {
   }
 
   private view(g: GroupState): EscalationGroup {
-    return { ...g.view, reporters: [...g.view.reporters], ...(g.mute && this.muted(g) ? { mutedUntil: g.mute.until } : {}) };
+    return {
+      ...g.view, reporters: [...g.view.reporters], lastSeq: g.lastSeq,
+      ...(g.mute && this.muted(g) ? { mutedUntil: g.mute.until } : {}),
+      ...(g.open ? { unconfirmedSince: g.open.since } : {}),
+      ...(g.paused.size > 0 ? { pausedAgents: [...g.paused] } : {}),
+    };
   }
 
   private due(g: GroupState): boolean {
@@ -872,7 +1201,7 @@ export class EscalationLedger {
     let chars = 0;
     for (const turn of picked) {
       const { group } = turn;
-      const text = this.describeAlert(group, picked.length > 3).slice(0, MESSAGE_CHARS);
+      const text = this.describeAlert(group, picked.length > 3);
       if (parts.length > 0 && chars + text.length + 2 > MESSAGE_CHARS) break;
       chars += text.length + 2;
       parts.push({ group, text, turn });
@@ -892,7 +1221,64 @@ export class EscalationLedger {
       return `${said.length > 1 ? `${by}: ` : ''}${line(top.text, chars)}${more}`;
     });
     if (said.length > 5) lines.push(`… and ${said.length - 5} more reporters`);
-    return `[${v.severity.toUpperCase()}] ${describe(v)}\n${lines.join('\n')}\nGroup ${v.id}`;
+    // Whatever has to be cut off, these lines stay.
+    const end = `${g.open && g.remindedAt !== -Infinity ? `\n${this.openFor(g, v)}` : ''}\nGroup ${v.id}${g.open ? `, entry ${g.lastSeq}` : ''}`;
+    return `${`[${v.severity.toUpperCase()}] ${describe(v)}\n${lines.join('\n')}`.slice(0, MESSAGE_CHARS - end.length)}${end}`;
+  }
+
+  /** How long something critical has waited for you, and who is paused because of it. */
+  private openFor(g: GroupState, v: EscalationGroup): string {
+    const waiting = g.open ? [`Not confirmed for ${duration(this.now() - g.open.since)}.`] : [];
+    return [...waiting, ...(v.pausedAgents ? [`Paused: ${line(v.pausedAgents.join(', '), NAMES_CHARS)}.`] : [])].join(' ');
+  }
+
+  /** The newest entry that you were shown: confirming it does not cover what came later. */
+  private shownSeq(g: GroupState): number {
+    return Math.min(g.lastSeq, g.toldSeq);
+  }
+
+  /** The next reminder: new pauses first, at most once a minute, otherwise everything you have not confirmed, at most once in 15 minutes. */
+  private nextReminder(): { groups: GroupState[]; more: number; text: string; news: boolean } | null {
+    if (!this.passed(this.remindRetryAt, 0, RETRY_MS) || !this.passed(this.pausedUntil, 0, RETRY_MS)) return null;
+    const news = this.passed(this.pauseNewsAt, PAUSE_NEWS_MS) ? [...this.withPauseNews] : [];
+    let all = news;
+    if (news.length === 0) {
+      if (this.options.reminders === false || !this.passed(this.remindedAt, REMIND_MS)) return null;
+      all = [...this.unconfirmed].filter((g) => g.remindedAt !== -Infinity && !this.muted(g) && !this.due(g));
+      if (!all.some((g) => this.passed(g.remindedAt, g.remindedAt - g.open!.since < REMIND_LATER_MS ? REMIND_MS : REMIND_LATER_MS))) return null;
+    }
+    const picked = this.takeTurns('reminder', all, ALERT_GROUPS, (g) => g.view.reporters, () => 'critical', () => (a, b) => a.remindedAt - b.remindedAt);
+    const parts: { turn: Turn; text: string }[] = [];
+    // Room for the first and the last lines.
+    let used = 500;
+    for (const turn of picked) {
+      const g = turn.group;
+      const v = this.view(g);
+      const text = `- ${describe({ ...v, subject: line(v.subject, 100) })}: ${line(g.open?.text ?? v.lastSummary, picked.length > 3 ? 150 : 1_000)}\n  ${this.openFor(g, v)}\n  Group ${v.id}${this.shownSeq(g) > 0 ? `, entry ${this.shownSeq(g)}` : ''}`;
+      if (parts.length > 0 && used + text.length + 1 > MESSAGE_CHARS) break;
+      used += text.length + 1;
+      parts.push({ turn, text });
+    }
+    this.serve('reminder', parts.map((p) => p.turn));
+    const more = all.length - parts.length;
+    const lines = [
+      news.length > 0 ? '[CRITICAL] Agents are paused, because nobody confirmed these alerts in time' : `[CRITICAL] Reminder: ${all.length} critical alert${all.length === 1 ? ' is' : 's are'} not confirmed`,
+      ...parts.map((p) => p.text),
+      ...(more > 0 ? [`… and ${more} more`] : []),
+      `Confirm: network-ai escalations confirm <group> --entry <entry>${news.length > 0 ? `\nLet an agent continue: network-ai escalations resume <agent> --entry ${this.last.seq}` : ''}`,
+    ];
+    return { groups: parts.map((p) => p.turn.group), more, text: lines.join('\n'), news: news.length > 0 };
+  }
+
+  private async sendReminder({ groups: due, more, text, news }: { groups: readonly GroupState[]; more: number; text: string; news: boolean }): Promise<void> {
+    const { seq } = this.head();
+    const entries = due.map((g) => this.shownSeq(g));
+    const views = due.map((g) => this.view(g));
+    const extra = { reminder: true as const, ...(more > 0 ? { more } : {}) };
+    let sent = await this.send({ type: 'alert', groups: views, ...extra, text });
+    // One text the channel refuses must not cost the reminder.
+    if (!sent) sent = await this.send({ type: 'alert', groups: views.map(withoutText), ...extra, text: [`${text.split('\n')[0]!}. The texts could not be delivered and are left out here; read them in the ledger.`, ...views.map((v, i) => `- ${bareLine(v)}, entry ${entries[i]!}`)].join('\n').slice(0, MESSAGE_CHARS) });
+    if (!sent || !this.record({ type: 'reminded', groups: views.map((v) => v.id), upTo: seq, ...(news ? { news: true as const } : {}) })) this.remindRetryAt = this.now() + RETRY_MS;
   }
 
   private async deliverAll(): Promise<void> {
@@ -919,7 +1305,24 @@ export class EscalationLedger {
       if (await this.send({ type: 'alert', groups: [], text: this.notices[0]! })) this.notices.shift();
       else this.noticeRetryAt = this.now() + RETRY_MS;
     }
+    this.checkMonitors();
+    if (this.broken !== 'closed' && [...this.monitors.values()].some((m) => m.silent !== m.told)) await this.sendMonitorNews();
     while (!this.broken) {
+      try {
+        // This runs after every report, and going through all of them each time would be slow.
+        if (this.passed(this.pausesCheckedAt, 1_000, 0)) {
+          this.pausesCheckedAt = this.now();
+          this.pauseOverdue();
+        }
+      } catch {
+        // It could not be recorded. Whoever asks gets an error and pauses; the alerts must go out all the same.
+      }
+      // Seldom enough to go first, so that a flood of alerts cannot hold it back.
+      const reminder = this.broken ? null : this.nextReminder();
+      if (reminder) {
+        await this.sendReminder(reminder);
+        continue;
+      }
       const alert = this.nextAlert();
       if (alert) await this.sendAlert(alert.groups, alert.text);
       else if (this.digestDue()) await this.sendDigest();
@@ -932,7 +1335,7 @@ export class EscalationLedger {
     const views = due.map((g) => this.view(g));
     let sent = await this.send({ type: 'alert', groups: views, text });
     // The text itself may be why the channel refuses it, so a group that fails alone goes without any.
-    if (!sent && due.length === 1 && due[0]!.alone) sent = await this.send({ type: 'alert', groups: views.map(withoutText), text: `[${views[0]!.severity.toUpperCase()}] ${bareLine(views[0]!)}\nIts text could not be delivered and is left out here. Read it in the ledger.` });
+    if (!sent && due.length === 1 && due[0]!.alone) sent = await this.send({ type: 'alert', groups: views.map(withoutText), text: `[${views[0]!.severity.toUpperCase()}] ${bareLine(views[0]!)}, entry ${views[0]!.lastSeq}\nIts text could not be delivered and is left out here. Read it in the ledger.` });
     if (sent && this.record({ type: 'alerted', groups: views.map((v) => ({ id: v.id, severity: v.severity })), upTo: seq })) {
       this.failures = 0;
       for (const g of due) g.alone = false;
@@ -959,19 +1362,24 @@ export class EscalationLedger {
     const open = [...this.groupsById.values()].filter((g) => page === 1 || !this.onDigest.has(g.view.id));
     // Every mute first, whatever else there is; then the reporters take turns.
     const muted = open.filter((g) => this.muted(g));
-    const news = open.filter((g) => g.lastSeq > g.digestedSeq && !this.muted(g));
+    const news = open.filter((g) => (g.lastSeq > g.digestedSeq || g.open !== null) && !this.muted(g));
+    const waiting = news.filter((g) => g.open !== null).length;
+    const paused = line([...this.paused.keys()].join(', '), NAMES_CHARS);
+    const silent = line([...this.monitors].filter(([, m]) => m.silent).map(([name]) => name).join(', '), NAMES_CHARS);
     const picked = this.takeTurns('digest', news, DIGEST_GROUPS, (g) => (g.view.reporters.length > 0 ? g.view.reporters : ['']), (g) => g.view.severity, () => (a, b) => a.digestedSeq - b.digestedSeq);
     const total = muted.length + news.length;
     const chars = total > 8 ? 80 : 200;
     const shown: GroupState[] = [];
     const served: Turn[] = [];
     const lines: string[] = [];
-    let used = 200;
+    let used = 300 + silent.length + paused.length;
     for (const turn of [...muted, ...picked]) {
       const g = 'flow' in turn ? turn.group : turn;
       const v = this.view(g);
-      const said = g.digestTop && g.digestTop.text !== v.lastSummary ? `${line(g.digestTop.text, chars)} (latest: ${line(v.lastSummary, chars / 2)})` : line(v.lastSummary, chars);
-      const entry = `- [${v.severity.toUpperCase()}] ${describe({ ...v, subject: line(v.subject, total > 8 ? 80 : 256) })}: ${said}${v.mutedUntil !== undefined ? ` (muted until ${new Date(v.mutedUntil).toISOString()})` : ''}`;
+      // A harmless report must not hide the critical one that still waits for you.
+      const top = g.open && g.digestTop?.severity !== 'critical' ? g.open.text : g.digestTop?.text;
+      const said = top !== undefined && top !== v.lastSummary ? `${line(top, chars)} (latest: ${line(v.lastSummary, chars / 2)})` : line(v.lastSummary, chars);
+      const entry = `- [${v.severity.toUpperCase()}] ${describe({ ...v, subject: line(v.subject, total > 8 ? 80 : 256) })}: ${said}${v.mutedUntil !== undefined ? ` (muted until ${new Date(v.mutedUntil).toISOString()})` : ''}${g.open ? ` (not confirmed for ${duration(this.now() - g.open.since)}, group ${v.id}${this.shownSeq(g) > 0 ? `, entry ${this.shownSeq(g)}` : ''})` : ''}`;
       if (shown.length > 0 && used + entry.length + 1 > MESSAGE_CHARS) break;
       used += entry.length + 1;
       shown.push(g);
@@ -982,12 +1390,12 @@ export class EscalationLedger {
     this.serve('digest', served);
     const views = shown.map((g) => this.view(g));
     const more = total - shown.length;
-    const head = `Escalation digest${page > 1 ? `, page ${page}` : ''}: ${news.length} group(s) with news${muted.length > 0 ? `, ${muted.length} muted` : ''}`;
+    const head = `Escalation digest${page > 1 ? `, page ${page}` : ''}: ${news.filter((g) => g.lastSeq > g.digestedSeq).length} group(s) with news${waiting > 0 ? `, ${waiting} critical not confirmed` : ''}${muted.length > 0 ? `, ${muted.length} muted` : ''}${paused ? `\nPaused agents: ${paused}` : ''}${silent ? `\nMonitors without a sign of life: ${silent}` : ''}`;
     const rest = more > 0 ? [`… and ${more} more, ${page < DIGEST_PAGES ? 'on the next page' : 'in the next digest'}`] : [];
     const extra = more > 0 ? { more } : {};
     let sent = await this.send({ type: 'digest', groups: views, ...extra, text: [head, ...lines, ...rest].join('\n') });
     // One text the channel refuses must not cost the whole digest.
-    if (!sent) sent = await this.send({ type: 'digest', groups: views.map(withoutText), ...extra, text: [`${head}. The texts could not be delivered and are left out here; read them in the ledger.`, ...views.map((v) => `- [${v.severity.toUpperCase()}] ${bareLine(v)}`), ...rest].join('\n').slice(0, MESSAGE_CHARS) });
+    if (!sent) sent = await this.send({ type: 'digest', groups: views.map(withoutText), ...extra, text: [`${head}. The texts could not be delivered and are left out here; read them in the ledger.`, ...shown.map((g, i) => `- [${views[i]!.severity.toUpperCase()}] ${bareLine(views[i]!)}${g.open && this.shownSeq(g) > 0 ? `, entry ${this.shownSeq(g)}` : ''}`), ...rest].join('\n').slice(0, MESSAGE_CHARS) });
     if (!sent || !this.record({ type: 'digested', groups: views.map((v) => v.id), upTo: seq, page: more > 0 ? page : 0 })) this.digestRetryAt = this.now() + RETRY_MS;
   }
 
@@ -1021,14 +1429,14 @@ export class EscalationLedger {
 
   private copyToSiem(e: LedgerEntry): void {
     const r = e.record;
-    const group = r.type === 'report' ? r.group : r.type === 'evidence' ? r.evidence.group : r.type === 'raise' ? r.raise.group : undefined;
+    const group = r.type === 'report' || r.type === 'paused' ? r.group : r.type === 'evidence' ? r.evidence.group : r.type === 'raise' ? r.raise.group : undefined;
     this.event({
-      severity: r.type === 'report' ? r.report.severity : r.type === 'raise' ? r.raise.severity : r.type === 'recovered' ? 'medium' : 'info',
+      severity: r.type === 'report' ? r.report.severity : r.type === 'raise' ? r.raise.severity : r.type === 'paused' || r.type === 'monitor-silent' ? 'high' : r.type === 'recovered' ? 'medium' : 'info',
       type: `escalation.${r.type}`,
       message: r.type === 'report' ? line(`${r.report.kind} ${r.report.subject}: ${r.report.summary}`, 500) : `escalation ledger entry ${e.seq}: ${r.type}`,
-      ...(r.type === 'report' && r.report.agentId ? { agentId: r.report.agentId } : {}),
+      ...(r.type === 'report' && r.report.agentId ? { agentId: r.report.agentId } : r.type === 'paused' ? { agentId: r.agentId } : {}),
       ...(r.type === 'report' && r.report.runId ? { runId: r.report.runId } : {}),
-      details: { ledgerSeq: e.seq, ledgerHash: e.hash, ...(group ? { group } : {}), ...('by' in r ? { by: r.by } : {}) },
+      details: { ledgerSeq: e.seq, ledgerHash: e.hash, ...(group ? { group } : {}), ...('by' in r ? { by: r.by } : {}), ...('monitor' in r ? { monitor: r.monitor } : {}) },
     });
   }
 
