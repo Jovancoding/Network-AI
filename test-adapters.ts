@@ -2011,9 +2011,9 @@ async function testAllAdaptersInRegistry(): Promise<void> {
   // NemoClaw adapter with mock executor
   const nemoclaw = new NemoClawAdapter();
   const mockExec = async (subcommand: string, args: string[]) => {
-    if (subcommand === 'sandbox' && args[0] === 'get') return JSON.stringify({ state: 'running' });
+    if (subcommand === 'sandbox' && args[0] === 'get') return JSON.stringify({ phase: 'Ready' });
     if (subcommand === 'sandbox' && args[0] === 'create') return 'created';
-    if (subcommand === 'sandbox' && args[0] === 'connect') return JSON.stringify({ result: 'nemoclaw done' });
+    if (subcommand === 'sandbox' && args[0] === 'exec') return JSON.stringify({ result: 'nemoclaw done' });
     if (subcommand === 'policy') return 'ok';
     return '';
   };

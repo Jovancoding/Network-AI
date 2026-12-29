@@ -7,16 +7,30 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
-Critical alerts come back until somebody answers, and you can let agents pause when nobody does.
+Critical alerts come back until somebody answers, and you can let agents pause when nobody does. The Nvidia connector works with the current OpenShell again, and you can test whether your sandbox really holds.
 
 ### Before you update
 - **Critical alerts of the escalation ledger come back until you confirm them** (`network-ai escalations serve`, `EscalationLedger`): every 15 minutes in the first hour, then every hour, and in every daily digest. Critical alerts from before the update count too. Confirm them all at once with `network-ai escalations confirm --all --entry <entry>`; the reminder shows the entries. `--no-reminders` or `reminders: false` leaves only the digest. Nothing changes if you do not run the ledger.
+- **Breaking, only if you use `NemoClawAdapter`.** It speaks the commands of OpenShell 0.1.12 to 0.1.14, so an executor of your own receives other commands and arguments: `sandbox exec` instead of `sandbox connect`, the rules in a file after `--policy`, and the environment of the agent as `--env` and `--env-from`. `sandbox get -o json` must answer with `phase` (instead of `state`), `id`, and `current_policy_version`, and `policy list -o json` with the newest revision, as OpenShell does; without that the rules can't be confirmed and the agent does not run.
+- **Network rules of `NemoClawAdapter` must name the programs that may use them** (`binaries`). OpenShell lets nothing through otherwise. `mcpServerPolicy(binaries, host, port)` and `nvidiaPolicy(binaries)` take them as the first argument, and `applyPolicies(sandboxName, policies)` needs the sandbox. `tls: 'passthrough'` is now `'skip'`, and `enforcement: 'log'` is `'audit'`.
+- **The blueprint functions are gone** (`execBlueprint()`, `BlueprintAction`, `BlueprintRunResult`, `blueprintPath`, `profile`), because OpenShell has no such command.
 
 ### Added
 - **Confirm a critical alert with your operator key:** `network-ai escalations confirm`. Agents cannot do it for you, and a new report alerts you again.
 - **Pause an agent when nobody answers** (opt-in): with `escalations serve --pause-after 30` and a `PauseGuard` where the agents run, an agent that a monitor named in a critical report can start no commands, change no files, and get no permissions after 30 minutes without your confirmation. `escalations paused` shows who is paused, and `escalations resume` lets them continue. When the ledger does not answer, the agents behind the guard are paused as well.
 - **Notice monitors that stop** (opt-in): `escalations serve --watch-monitors <names>`, together with `signInEveryMs` or `signIn()` in `EscalationClient`.
 - `AuthGuardian` and `SwarmOrchestrator` take a `governor`: an agent that it halted or paused gets no permission.
+- **`network-ai perpetual doctor --test-sandbox <image>`** starts the container sandbox and really, but harmlessly, tries to get out of it: files outside, system folders, privileges, the programs of the host, the socket of a container engine, and the network. `testSandbox(runner)` does the same for your own runner. See [docs/hardened-deployment.md](docs/hardened-deployment.md#4-agent-image-and-sandbox).
+- `NemoClawAdapter`: `filesystem` for more folders in the sandbox, `timeoutMs`, and a note in error messages when your OpenShell version is not a tested one.
+- A check on GitHub runs the connector against the real OpenShell, and once a week against the newest one.
+
+### Fixed
+- `NemoClawAdapter` works with OpenShell 0.1.12 to 0.1.14. A new sandbox has its network rules from the first moment, and in an existing one the adapter confirms that they are in force before each run. The agent gets its environment, parameters with quotes arrive unchanged, and an error message no longer repeats the environment of the agent.
+- `NemoClawAdapter.mcpServerPolicy()` allows the addresses that the MCP server really answers (`/mcp` and `/sse`).
+
+### Known limits
+- OpenShell changes often. The connector is tested on Linux with Docker only, with versions 0.1.12 and 0.1.14.
+- The sandbox test covers ordinary ways out, not unknown faults in the kernel or the container runtime. It needs an image with `sh`.
 
 ## [10.0.0] - 2026-12-27
 

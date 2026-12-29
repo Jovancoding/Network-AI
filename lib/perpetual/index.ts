@@ -70,6 +70,8 @@ export { LeaseAuthority, TRIPWIRE_SOURCE } from './lease-authority';
 export type { CosignDecision } from './lease-authority';
 export { TripwireSet, tripwireDetector } from './tripwire';
 export type { DecoyCredentialFormat, DecoyFileKind, TripwireHit, TripwireManifest } from './tripwire';
+export { testSandbox } from './sandbox-selftest';
+export type { SandboxTestCheck, SandboxTestCheckId, SandboxTestOptions, SandboxTestReport } from './sandbox-selftest';
 export { runPostureChecks, postureVerdict, formatPosture, POSTURE_CHECK_IDS } from './posture';
 export { checkLegacyShieldProfile } from './profile';
 export type { ProfileCheck, ProfileCheckId, ProfileInput } from './profile';

@@ -67,6 +67,8 @@ import {
   signPolicy,
   policyHash,
   runPostureChecks,
+  testSandbox,
+  ContainerSandboxRunner,
   checkLegacyShieldProfile,
   postureVerdict,
   formatPosture,
@@ -1525,7 +1527,9 @@ perpetualCmd.command('doctor')
   .option('--profile <name>', 'also check the settings of a hardened profile: legacy-shield (needs --policy, --operator-pub, and --consensus)')
   .option('--policy <file>', 'operator-signed renewal policy (with --profile)')
   .option('--consensus <file>', 'consensus policy JSON your code loads (with --profile)')
-  .action((opts: { profile?: string; policy?: string; consensus?: string; statePcr?: number; development?: boolean; operatorSigner?: string; bpfCutoff?: boolean; role: string; operatorPub?: string; key?: string[]; agentUser?: string; host?: string; allowRemote?: boolean; tlsTerminated?: boolean; runtime?: string; seccompProfile?: string; supervisorHeartbeat?: string; nodeFlags?: string; authorityThreshold?: number }, cmd: Command) => {
+  .option('--test-sandbox <image>', 'also start this image in the sandbox (--runtime, default runsc) and really, but harmlessly, try to get out')
+  .option('--engine <program>', 'container engine for --test-sandbox (docker or podman)', 'docker')
+  .action(async (opts: { testSandbox?: string; engine: string; profile?: string; policy?: string; consensus?: string; statePcr?: number; development?: boolean; operatorSigner?: string; bpfCutoff?: boolean; role: string; operatorPub?: string; key?: string[]; agentUser?: string; host?: string; allowRemote?: boolean; tlsTerminated?: boolean; runtime?: string; seccompProfile?: string; supervisorHeartbeat?: string; nodeFlags?: string; authorityThreshold?: number }, cmd: Command) => {
     const g = cmd.optsWithGlobals<{ json: boolean }>();
     if (!['authority', 'proxy', 'sentry', 'supervisor', 'agent'].includes(opts.role)) die('--role must be authority, proxy, sentry, supervisor, or agent');
     if (opts.operatorSigner !== undefined && opts.operatorSigner !== 'file' && opts.operatorSigner !== 'external') die('--operator-signer must be file or external');
@@ -1561,7 +1565,13 @@ perpetualCmd.command('doctor')
         ...(opts.operatorSigner ? { operatorSigner: opts.operatorSigner as 'file' | 'external' } : {}),
         ...(opts.bpfCutoff ? { bpfCutoff: true as const } : {}),
       });
-      const report = { ok: posture.ok && profile.every((c) => c.ok), checks: [...posture.checks, ...profile] };
+      // The runtime itself is judged by the posture checks, so a weak one may be tried here.
+      const sandbox = opts.testSandbox !== undefined ? (await testSandbox(new ContainerSandboxRunner({
+        image: opts.testSandbox, engine: opts.engine, allowWeakIsolation: true,
+        ...(opts.runtime ? { runtime: opts.runtime } : {}),
+        ...(opts.seccompProfile ? { seccompProfile: path.resolve(opts.seccompProfile) } : {}),
+      }))).checks : [];
+      const report = { ok: posture.ok && [...profile, ...sandbox].every((c) => c.ok), checks: [...posture.checks, ...profile, ...sandbox] };
       if (g.json) print(report, true);
       else process.stdout.write(`${formatPosture(report).join('\n')}\n${report.ok ? '✓ posture ok' : '✗ posture checks failed'}\n`);
       if (!report.ok) process.exit(1);

@@ -348,7 +348,7 @@ function legacyMediator(a: LeaseAuthority): LegacyMediator {
 }
 
 /** Non-HTTP servers: checked separately. */
-const NON_HTTP = new Set(['perpetual/vsock-relay.ts']);
+const NON_HTTP = new Set(['perpetual/vsock-relay.ts', 'perpetual/sandbox-selftest.ts']);
 
 function discoverServers(): Set<string> {
   const found = new Set<string>();

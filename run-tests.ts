@@ -36,6 +36,7 @@ const SUITES = [
   'test-codex.ts',
   'test-minimax.ts',
   'test-nemoclaw.ts',
+  'test-sandbox-selftest.ts',
   'test-cli.ts',
   'test-qa.ts',
   'test-phase7.ts',
