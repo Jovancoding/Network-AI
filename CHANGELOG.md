@@ -5,9 +5,9 @@ All notable changes to Network-AI will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased]
+## [11.0.0] - 2026-12-29
 
-Critical alerts come back until somebody answers, and you can let agents pause when nobody does. The Nvidia connector works with the current OpenShell again, and you can test whether your sandbox really holds.
+Critical alerts come back until somebody answers, and you can let agents pause when nobody does. The Nvidia connector works with the current OpenShell again, and you can test whether your sandbox really holds. This is a new major version because the Nvidia connector takes other settings.
 
 ### Before you update
 - **Critical alerts of the escalation ledger come back until you confirm them** (`network-ai escalations serve`, `EscalationLedger`): every 15 minutes in the first hour, then every hour, and in every daily digest. Critical alerts from before the update count too. Confirm them all at once with `network-ai escalations confirm --all --entry <entry>`; the reminder shows the entries. `--no-reminders` or `reminders: false` leaves only the digest. Nothing changes if you do not run the ledger.
@@ -25,6 +25,7 @@ Critical alerts come back until somebody answers, and you can let agents pause w
 - A check on GitHub runs the connector against the real OpenShell, and once a week against the newest one.
 
 ### Fixed
+- **With Codex, the hook refuses a call that a person would have to confirm.** Until now it answered "ask", which Codex does not support: Codex went on with the call, unless its own approval settings stopped it. This affects `--mode enforce`, for example a change of `AGENTS.md` or an install of skills. If you need such a change, make it yourself in a terminal.
 - `NemoClawAdapter` works with OpenShell 0.1.12 to 0.1.14. A new sandbox has its network rules from the first moment, and in an existing one the adapter confirms that they are in force before each run. The agent gets its environment, parameters with quotes arrive unchanged, and an error message no longer repeats the environment of the agent.
 - `NemoClawAdapter.mcpServerPolicy()` allows the addresses that the MCP server really answers (`/mcp` and `/sse`).
 
