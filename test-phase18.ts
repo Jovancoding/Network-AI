@@ -17,7 +17,7 @@ import * as os from 'os';
 import type { AddressInfo } from 'net';
 import { ClaudeHookBridge, DEFAULT_TOOL_RESOURCE_MAP } from './lib/claude-hooks';
 import { isDestructiveCommand } from './lib/destructive-commands';
-import type { ClaudeHookInput, HookAuditEntry } from './lib/claude-hooks';
+import type { ClaudeHookBridgeOptions, ClaudeHookInput, HookAuditEntry } from './lib/claude-hooks';
 import { StdioElicitationChannel, createElicitationApprovalCallback } from './lib/mcp-elicitation';
 import type { ElicitationCreateParams, ElicitationResult } from './lib/mcp-elicitation';
 import { A2AServer } from './lib/a2a-server';
@@ -772,6 +772,23 @@ async function testGeminiHook() {
   assert(typeof other === 'object', 'a tool name like "constructor" is handled');
 }
 
+async function testCodexHook() {
+  header('ClaudeHookBridge — PreToolUse of Codex');
+  const dir = path.join(TMP, 'codex');
+  const entries: HookAuditEntry[] = [];
+  const make = (extra: ClaudeHookBridgeOptions = {}) => new ClaudeHookBridge({ mode: 'enforce', agentId: 'codex', guardianAuditLogPath: path.join(dir, 'audit.jsonl'), trustConfigPath: path.join(dir, 'trust.json'), onAudit: (e) => { entries.push(e); }, ...extra });
+  const change = (more: Partial<ClaudeHookInput> = {}): ClaudeHookInput => ({ hook_event_name: 'PreToolUse', tool_name: 'Bash', tool_input: { command: 'echo x >> AGENTS.md' }, cwd: TMP, ...more });
+  const refused = (await make().handlePreToolUse(change())).hookSpecificOutput;
+  assert(refused.permissionDecision === 'deny' && /Codex cannot ask/.test(refused.permissionDecisionReason ?? ''), 'what would ask a person is refused, because Codex goes on after "ask"', JSON.stringify(refused));
+  assert(entries.at(-1)?.decision === 'deny', 'the audit log records the refusal');
+  assert((await make({ agentId: 'claude-code' }).handlePreToolUse(change({ turn_id: 't1' }))).hookSpecificOutput.permissionDecision === 'deny', 'Codex is also recognized without its name');
+  assert((await make({ agentId: 'claude-code' }).handlePreToolUse(change())).hookSpecificOutput.permissionDecision === 'ask', 'Claude Code still asks');
+  assert((await make({ trustLevel: 0 }).handlePreToolUse(change({ tool_input: { command: 'npm test' } }))).hookSpecificOutput.permissionDecision === 'deny', 'a request that the guardian denies is refused');
+  fs.mkdirSync(dir, { recursive: true });
+  assert((await make({ auditLogPath: dir }).handlePreToolUse(change({ tool_input: { command: 'npm test' } }))).hookSpecificOutput.permissionDecision === 'deny', 'a call that cannot be recorded is refused');
+  assert((await make({ allowPatterns: ['^npm test$'] }).handlePreToolUse(change({ tool_input: { command: 'npm test' } }))).hookSpecificOutput.permissionDecision === undefined, 'an allowed call gives no decision, because Codex takes a bare "allow" for an error');
+}
+
 function testAgentSetupGuide() {
   header('docs/agent-setup.md — what it tells an agent to write works');
   const guide = fs.readFileSync(path.join(__dirname, 'docs', 'agent-setup.md'), 'utf8').replace(/\r/g, '');
@@ -809,6 +826,7 @@ async function main() {
   await testHookBridgeParsingAndDispatch();
   await testBlockDestructive();
   await testGeminiHook();
+  await testCodexHook();
   testAgentSetupGuide();
   await testElicitationChannel();
   await testElicitationApprovalCallback();

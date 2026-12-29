@@ -31,7 +31,7 @@
  *     "PreToolUse": [{
  *       "matcher": "^(Bash|PowerShell|Monitor|Write|Edit|MultiEdit|NotebookEdit|WebFetch|WebSearch|mcp__.*)$",
  *       "hooks": [{ "type": "command",
- *                   "command": "npx -y -p network-ai@10.0.0 network-ai hook pre-tool-use --mode enforce" }]
+ *                   "command": "npx -y -p network-ai@11.0.0 network-ai hook pre-tool-use --mode enforce" }]
  *     }]
  *   }
  * }
@@ -75,6 +75,8 @@ export interface ClaudeHookInput {
   command_name?: string;
   /** Tool response (PostToolUse only) */
   tool_response?: unknown;
+  /** Sent by Codex only */
+  turn_id?: string;
 }
 
 /** Permission decision for a PreToolUse hook */
@@ -150,7 +152,11 @@ export interface ClaudeHookBridgeOptions {
   allowPatterns?: Array<string | RegExp>;
   /** Override the tool → resource-type mapping (merged over the defaults) */
   toolResourceMap?: Record<string, string>;
-  /** Decision to return when the guardian denies: 'ask' escalates to the human (default), 'deny' blocks */
+  /**
+   * Decision to return when the guardian denies: 'ask' escalates to the human
+   * (default), 'deny' blocks. Codex and Gemini CLI cannot ask from a hook, so
+   * there every question becomes a refusal.
+   */
   blockedDecision?: 'deny' | 'ask';
   /** JSONL file to append hook audit entries to (observe mode has no guardian log) */
   auditLogPath?: string;
@@ -713,7 +719,8 @@ export class ClaudeHookBridge {
    *
    * Decision order: denyPatterns → protected files and skills that are not approved (ask, enforce mode) →
    * allowPatterns → observe mode (no decision) → AuthGuardian permission
-   * request (enforce mode; a grant gives no decision).
+   * request (enforce mode; a grant gives no decision). Codex continues a call
+   * when a hook answers "ask", so there a question becomes a refusal.
    */
   async handlePreToolUse(input: ClaudeHookInput): Promise<PreToolUseHookOutput> {
     const toolName = typeof input.tool_name === 'string' ? input.tool_name : 'unknown';
@@ -945,6 +952,11 @@ export class ClaudeHookBridge {
       || this.allowPatterns.some((re) => re.test(real) || re.test(real.replace(/\\/g, '/')));
   }
 
+  /** Whether Codex runs this hook: by the name given with `--agent`, or by a field that only Codex sends. */
+  private isCodex(input: ClaudeHookInput): boolean {
+    return /^codex\b/i.test(this.agentId) || typeof input.turn_id === 'string';
+  }
+
   private cwdOf(input: ClaudeHookInput): string {
     return typeof input.cwd === 'string' && input.cwd.length > 0 && !isPathTooLong(input.cwd) ? input.cwd : process.cwd();
   }
@@ -1014,6 +1026,12 @@ export class ClaudeHookBridge {
     decision: HookPermissionDecision | 'none',
     reason: string
   ): PreToolUseHookOutput {
+    const codex = this.isCodex(input);
+    const refuse = (why: string): string => `${why}. Codex cannot ask you from a hook, so the call is refused. If it is really needed, a person can do it in a terminal`;
+    if (codex && decision === 'ask') {
+      decision = 'deny';
+      reason = refuse(reason);
+    }
     const recorded = this.audit({
       timestamp: new Date().toISOString(),
       event: 'PreToolUse',
@@ -1027,10 +1045,12 @@ export class ClaudeHookBridge {
     });
     // An enforced call that cannot be recorded needs a person to see it.
     if (!recorded && this.mode === 'enforce' && (decision === 'none' || decision === 'allow')) {
-      decision = 'ask';
+      decision = codex ? 'deny' : 'ask';
       reason = 'Network-AI could not write its audit log, so a person must confirm this call';
+      if (codex) reason = refuse(reason);
     }
-    if (decision === 'none') return { hookSpecificOutput: { hookEventName: 'PreToolUse' } };
+    // Codex reports a bare "allow" as a failed hook, and goes on as without a decision.
+    if (decision === 'none' || (codex && decision === 'allow')) return { hookSpecificOutput: { hookEventName: 'PreToolUse' } };
     return {
       hookSpecificOutput: {
         hookEventName: 'PreToolUse',
