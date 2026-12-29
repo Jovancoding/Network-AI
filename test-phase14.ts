@@ -219,6 +219,11 @@ function testModelBudgetCeiling() {
   assert(near(rec.costUsd, 60), 'attempt cost $60', String(rec.costUsd));
   assert(rec.allowed === false, 'over-ceiling attempt marks allowed=false');
   assert(rec.remainingUsd === 0, 'remaining clamped to 0', String(rec.remainingUsd));
+  let refused = 0;
+  for (const usage of [{ inputTokens: -1_000_000, outputTokens: 0 }, { inputTokens: 0, outputTokens: -1 }, { inputTokens: 0, outputTokens: 0, cacheReadInputTokens: -1 }]) {
+    try { b.recordAttempt(PRIMARY, usage); } catch (e) { if (e instanceof RangeError) refused++; }
+  }
+  assert(refused === 3 && near(b.recordAttempt(PRIMARY, { inputTokens: 0, outputTokens: 0 }).costUsd, 0) && b.remainingUsd() === 0, 'a negative token count is refused and gives nothing back');
 }
 
 function testModelBudgetIterations() {

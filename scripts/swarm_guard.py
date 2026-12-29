@@ -9,8 +9,9 @@
 #           <data_dir>/agent_health.json, <data_dir>/budget_tracking.json
 #   WRITES: <data_dir>/swarm_budgets.json, <data_dir>/heartbeats.json,
 #           <data_dir>/audit_log.jsonl, <data_dir>/task_tracking.json,
-#           <data_dir>/agent_health.json, <data_dir>/budget_tracking.json
-# Imports used: argparse, errno, json, os, stat, sys, datetime, pathlib, typing
+#           <data_dir>/agent_health.json, <data_dir>/budget_tracking.json,
+#           <data_dir>/.swarm_guard.lock (one command at a time)
+# Imports used: argparse, errno, json, os, stat, sys, time, datetime, pathlib, typing, fcntl (Unix) / msvcrt (Windows) for the OS file lock only
 # Standard library only; no networking or process-spawning modules are imported.
 """
 Swarm Guard - Prevents Handoff Tax, Silent Failures, and Budget Overruns
@@ -43,9 +44,23 @@ import json
 import os
 import stat
 import sys
+import time
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Optional, Union
+
+# OS file locks: fcntl on Unix, msvcrt on Windows (both standard library)
+_fcntl: Any = None
+_msvcrt: Any = None
+try:
+    import fcntl as _fcntl_import
+    _fcntl = _fcntl_import
+except ImportError:
+    try:
+        import msvcrt as _msvcrt_import
+        _msvcrt = _msvcrt_import
+    except ImportError:
+        pass  # _lock_data fails closed if neither is available
 
 # Configuration
 _PROJECT_ROOT = Path(__file__).resolve().parent.parent
@@ -222,6 +237,32 @@ def _write_confined(path: Path, text: str, append: bool = False) -> None:
         fh.write(text)
 
 
+def _lock_data(data_dir: Path, timeout: float = 10) -> Any:
+    """Take the lock of this script for the data directory, or raise TimeoutError. The OS releases it when the returned file is closed or the
+    process ends. Without it, two commands at once could lose each other's
+    spending, or read a half-written file as an empty one."""
+    if _fcntl is None and _msvcrt is None:
+        raise RuntimeError("No OS file-locking primitive is available on this platform")
+    deadline = time.monotonic() + timeout
+    while True:
+        fh = None
+        try:
+            fh = os.fdopen(_open_confined(data_dir / ".swarm_guard.lock", os.O_RDWR | os.O_CREAT), "r+", encoding="utf-8")
+            if _fcntl is not None:
+                _fcntl.flock(fh.fileno(), _fcntl.LOCK_EX | _fcntl.LOCK_NB)
+            else:
+                _msvcrt.locking(fh.fileno(), _msvcrt.LK_NBLCK, 1)
+            return fh
+        except OSError as exc:
+            if fh is not None:
+                fh.close()
+            if isinstance(exc, PermissionError) and exc.errno is None:
+                raise  # a confinement refusal (link, hard link), not lock contention
+            if time.monotonic() > deadline:
+                raise TimeoutError("Another command is using the data directory; try again.") from None
+            time.sleep(0.05)
+
+
 DATA_DIR = _resolve_data_dir()
 BLACKBOARD_PATH = DATA_DIR / "swarm-blackboard.md"
 AUDIT_LOG = DATA_DIR / "audit_log.jsonl"
@@ -290,6 +331,11 @@ def log_audit(action: str, details: dict[str, Any]) -> None:
     _write_confined(AUDIT_LOG, json.dumps(entry) + "\n", append=True)
 
 
+def _is_token_count(value: Any) -> bool:
+    """A whole number above zero. A negative amount would give budget back."""
+    return isinstance(value, int) and not isinstance(value, bool) and value > 0
+
+
 class SwarmGuard:
     """Monitors swarm health, prevents common failure modes, and enforces budgets."""
     
@@ -312,14 +358,32 @@ class SwarmGuard:
                 self.task_tracking = json.loads(_read_confined(self.task_log_path))
             except json.JSONDecodeError:
                 pass  # corrupt file — keep default empty dict
+        if self.health_log_path.exists():
             try:
                 self.agent_health = json.loads(_read_confined(self.health_log_path))
             except json.JSONDecodeError:
                 pass  # corrupt file — keep default empty dict
+        if self.budget_log_path.exists():
+            # An empty dict here would give every task a new budget.
             try:
                 self.budget_tracking = json.loads(_read_confined(self.budget_log_path))
+                readable = isinstance(self.budget_tracking, dict)
             except json.JSONDecodeError:
-                pass  # corrupt file — keep default empty dict
+                readable = False
+            if not readable:
+                raise ValueError(
+                    f"{self.budget_log_path.name} cannot be read, so the budgets are unknown. "
+                    "A person has to restore or delete it."
+                )
+            self._undo_negative_spending()
+    
+    def _undo_negative_spending(self) -> None:
+        """Until 11.0.0, a negative amount raised a budget. Count only the real spending."""
+        for budget in self.budget_tracking.values():
+            spent = [entry.get("tokens", 0) for entry in budget.get("spending_log", [])]
+            if any(tokens < 0 for tokens in spent):
+                budget["used_tokens"] = sum(tokens for tokens in spent if tokens > 0)
+                budget["remaining_tokens"] = budget["max_tokens"] - budget["used_tokens"]
     
     def _save_state(self) -> None:
         """Persist tracking state to disk."""
@@ -679,7 +743,7 @@ class SwarmGuard:
         budget_status = self.check_budget(task_id)
         if budget_status.get("initialized"):
             usage_pct = budget_status.get("usage_percentage", 0)
-            if usage_pct >= 100:
+            if not budget_status.get("can_continue"):
                 issues.append(f"BUDGET_EXCEEDED: {usage_pct:.0f}% of budget used")
                 recommendations.append("Task must stop - budget exhausted")
             elif usage_pct >= 75:
@@ -719,6 +783,13 @@ class SwarmGuard:
         Initialize a token budget for a task.
         This MUST be called before any work begins to enable cost tracking.
         """
+        if not _is_token_count(max_tokens):
+            return {
+                "initialized": False,
+                "valid": False,
+                "error": "The budget must be a whole number of tokens above zero."
+            }
+        
         if task_id in self.budget_tracking:
             return {
                 "initialized": False,
@@ -766,7 +837,8 @@ class SwarmGuard:
         usage_pct = (budget["used_tokens"] / budget["max_tokens"]) * 100 if budget["max_tokens"] > 0 else 0
         
         # Determine status
-        if usage_pct >= BUDGET_HARD_STOP_THRESHOLD * 100:
+        if (budget.get("status") == "exhausted" or budget["max_tokens"] <= 0
+                or usage_pct >= BUDGET_HARD_STOP_THRESHOLD * 100):
             status = "EXHAUSTED"
             can_continue = False
         elif usage_pct >= BUDGET_WARNING_THRESHOLD * 100:
@@ -797,7 +869,15 @@ class SwarmGuard:
         Returns:
         - allowed: True if spend was recorded
         - blocked: True if budget exceeded (HARD STOP triggered)
+        - valid: False if tokens is not a whole number above zero (nothing is recorded)
         """
+        if not _is_token_count(tokens):
+            return {
+                "allowed": False,
+                "valid": False,
+                "error": "The tokens to spend must be a whole number above zero."
+            }
+        
         if task_id not in self.budget_tracking:
             return {
                 "allowed": False,
@@ -893,7 +973,7 @@ class SwarmGuard:
         for spend in budget["spending_log"]:
             op = spend.get("operation", "unknown")
             agent = spend.get("agent_id", "unknown")
-            tokens = spend.get("tokens", 0)
+            tokens = max(0, spend.get("tokens", 0))  # negative ones never counted as spending
             
             by_operation[op] = by_operation.get(op, 0) + tokens
             by_agent[agent] = by_agent.get(agent, 0) + tokens
@@ -904,7 +984,7 @@ class SwarmGuard:
                 "max_tokens": budget["max_tokens"],
                 "used_tokens": budget["used_tokens"],
                 "remaining_tokens": budget["remaining_tokens"],
-                "usage_percentage": (budget["used_tokens"] / budget["max_tokens"]) * 100
+                "usage_percentage": (budget["used_tokens"] / budget["max_tokens"]) * 100 if budget["max_tokens"] > 0 else 0
             },
             "by_operation": by_operation,
             "by_agent": by_agent,
@@ -1093,7 +1173,13 @@ Examples:
         DATA_DIR = _resolve_data_dir(args.env)
         AUDIT_LOG = DATA_DIR / "audit_log.jsonl"
 
-    guard = SwarmGuard()
+    try:
+        _mkdir_confined(DATA_DIR)
+        _lock = _lock_data(DATA_DIR)  # held until this process ends
+        guard = SwarmGuard()
+    except (TimeoutError, RuntimeError, ValueError) as exc:
+        print(f"Error: {exc}", file=sys.stderr)
+        sys.exit(1)
     
     if args.command == "check-handoff":
         if not args.task_id:
@@ -1163,7 +1249,7 @@ Examples:
         result = guard.check_budget(args.task_id)
     
     elif args.command == "budget-spend":
-        if not args.task_id or not args.tokens or not args.reason:
+        if not args.task_id or args.tokens is None or not args.reason:
             print("Error: --task-id, --tokens, --reason required", file=sys.stderr)
             sys.exit(1)
         result = guard.spend_budget(
@@ -1190,7 +1276,7 @@ Examples:
     # Exit code based on result
     if result.get("blocked") or result.get("verdict") == "BLOCKED":
         sys.exit(2)
-    elif not result.get("healthy", True) or not result.get("valid", True) or result.get("usable") is False:
+    elif not result.get("healthy", True) or not result.get("valid", True) or result.get("usable") is False or result.get("allowed") is False:
         sys.exit(1)
     sys.exit(0)
 

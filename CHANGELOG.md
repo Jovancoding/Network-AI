@@ -5,6 +5,17 @@ All notable changes to Network-AI will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [11.0.1] - 2026-12-29
+
+Fixes for the budget script of the ClawHub skill, and one for `ModelBudget`.
+
+### Fixed
+- **The budget script of the ClawHub skill (`scripts/swarm_guard.py`) refuses negative amounts.** `budget-spend` with a negative number of tokens gave budget back, so an agent could raise its own limit. Amounts and budgets must now be whole numbers above zero, and a budget that was raised this way is corrected.
+- After the script stopped a task for its budget, `budget-check` says `EXHAUSTED` and `supervisor-review` says `BLOCKED`. They could still say `OK` and `APPROVED`; more spending was refused all the same.
+- Commands of the script that run at the same time no longer lose spending or whole budgets: they wait for each other (new file `data/.swarm_guard.lock`). When `budget_tracking.json` cannot be read, the script stops instead of starting with new budgets.
+- `budget-spend` ends with exit code 1 when the task has no budget.
+- `ModelBudget.recordAttempt()` throws a `RangeError` for a negative token count. `FederatedBudget` already did.
+
 ## [11.0.0] - 2026-12-29
 
 Critical alerts come back until somebody answers, and you can let agents pause when nobody does. The Nvidia connector works with the current OpenShell again, and you can test whether your sandbox really holds. This is a new major version because the Nvidia connector takes other settings.
