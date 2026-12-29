@@ -818,6 +818,7 @@ const KNOWN_SINKS: Record<string, number> = {
   'lib/perpetual/hybrid-signer.ts': 1,
   'lib/perpetual/lease-guard.ts': 1,
   'lib/perpetual/microvm.ts': 1,
+  'lib/perpetual/sandbox-selftest.ts': 1,
   'lib/perpetual/pq-tls.ts': 1,
   'lib/perpetual/sandbox.ts': 1,
   'lib/perpetual/sentry.ts': 1,

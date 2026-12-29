@@ -1,0 +1,70 @@
+name: Real OpenShell
+
+# Runs the Nvidia connector (NemoClawAdapter) in real OpenShell sandboxes, and
+# the sandbox self-test in real containers. The other checks use stand-ins,
+# which can't notice when OpenShell changes. Once a week, the newest OpenShell
+# is tried as well; that run failing means the connector needs an update.
+
+"on":
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+    paths:
+      - 'adapters/nemoclaw-adapter.ts'
+      - 'lib/perpetual/sandbox*.ts'
+      - 'test-openshell.ts'
+      - '.github/scripts/openshell*'
+      - '.github/workflows/openshell.yml'
+  schedule:
+    - cron: '23 5 * * 1'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  openshell:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        # The oldest and the newest version in TESTED_OPENSHELL of the adapter
+        openshell: ${{ fromJSON(github.event_name == 'schedule' && '["latest"]' || '["0.1.12", "0.1.14"]') }}
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Setup Node.js
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce  # v6
+        with:
+          node-version: 22
+          cache: 'npm'
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Start OpenShell
+        run: .github/scripts/openshell.sh "$OPENSHELL" "$RUNNER_TEMP/openshell"
+        env:
+          OPENSHELL: ${{ matrix.openshell }}
+
+      - name: Run agents in OpenShell sandboxes
+        run: |
+          . "$RUNNER_TEMP/openshell/env"
+          npm run test:openshell
+        env:
+          NETWORK_AI_OPENSHELL_LIVE: '1'
+
+      - name: Try to get out of a container
+        run: npm run test:sandbox-selftest
+        env:
+          NETWORK_AI_SANDBOX_LIVE: '1'
+
+      - name: Show the gateway's log
+        if: failure()
+        run: tail -100 "$RUNNER_TEMP/openshell/gateway.log" || true

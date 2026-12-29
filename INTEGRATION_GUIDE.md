@@ -84,7 +84,7 @@ Network-AI ships 33 adapters. Map your existing agents to the right one:
 | A2A protocol | `A2AAdapter` | Agent-to-Agent protocol interop |
 | OpenAI Codex CLI | `CodexAdapter` | Codex CLI task execution |
 | MiniMax | `MiniMaxAdapter` | MiniMax chat completions (M2.5) |
-| NVIDIA NemoClaw | `NemoClawAdapter` | Sandboxed agent execution via OpenShell. Does not work with the current OpenShell (0.1.14); an update is planned |
+| NVIDIA NemoClaw | `NemoClawAdapter` | Sandboxed agent execution via OpenShell 0.1.12 to 0.1.14, see [below](#nvidia-openshell-sandboxes) |
 | APS delegation chains | `APSAdapter` | Delegation-chain trust mapping for AuthGuardian |
 | GitHub Copilot | `CopilotAdapter` | Code generate/review/explain/fix/test/refactor/chat |
 | Anthropic Computer Use | `AnthropicComputerUseAdapter` | Screenshot/click/type/scroll browser automation |
@@ -98,6 +98,32 @@ Network-AI ships 33 adapters. Map your existing agents to the right one:
 | Hierarchical multi-orchestrator | `OrchestratorAdapter` | Nested orchestrator coordination |
 | RLM-compatible HTTP endpoint | `RLMAdapter` | Recursive Language Model servers (arxiv 2512.24601); BYOC client |
 | **Anything else** | `CustomAdapter` | Wrap any async function or HTTP endpoint |
+
+### Nvidia OpenShell sandboxes
+
+`NemoClawAdapter` runs each agent in an OpenShell sandbox. You need a running OpenShell gateway and `openshell` on `PATH`. The tests run with OpenShell 0.1.12 and 0.1.14.
+
+```typescript
+const adapter = new NemoClawAdapter();
+await adapter.initialize({});
+adapter.registerSandboxAgent('analyst', {
+  sandboxName: 'analyst',
+  sandboxImage: 'registry.example.com/analyst:1.4',
+  command: 'python3 /app/analyze.py',
+  filesystem: { readOnly: ['/app'] },
+  policies: [NemoClawAdapter.nvidiaPolicy(['/usr/bin/python3*'])],
+  env: { NVIDIA_API_KEY: process.env.NVIDIA_API_KEY ?? '' },
+});
+```
+
+- **Network rules** are given when the sandbox is created, so there is no moment without them. A sandbox that exists already gets them before the agent runs, also when another program changed or replaced it since the last run. If the adapter can't confirm that they are in force, the agent does not run. The same goes for a gateway with a global policy, which replaces the rules of every sandbox. `policies: []` allows no network, and is the right choice for an agent that needs none. If you leave out both `policies` and `filesystem`, the adapter sets no rules: a new sandbox gets the policy from `OPENSHELL_SANDBOX_POLICY`, from its image, or OpenShell's default (no network), and an existing sandbox keeps whatever it has. With `filesystem` alone, no network is allowed.
+- **Every rule names its programs** in `binaries`, with full paths in the sandbox. OpenShell lets nothing through otherwise, so the adapter refuses such a rule. It also refuses `tls: 'skip'` together with a request protocol, because OpenShell could not see the requests.
+- **Requests outside the rules are refused.** OpenShell only logs them unless a rule says `enforcement: 'enforce'`; the adapter adds that. Write `'audit'` to only log.
+- **Folders:** the agent may read the system folders and use its working directory and `/tmp`. Add others, such as `/app`, with `filesystem`.
+- **Secrets** in `env` stay out of the list of running programs when the adapter creates the sandbox. For a sandbox that exists already, and for `execInSandbox`, OpenShell takes them only as arguments, which other users of the same computer may see. The blackboard snapshot and the handoff are always passed that way.
+- **Agents that share a sandbox** need the same `policies` and `filesystem`. They also see the `env` of the agent whose run created it, so give agents with different secrets their own sandboxes.
+- **Time limit:** after `timeoutMs` (60 seconds by default) the adapter stops waiting, but OpenShell does not end the program in the sandbox. `destroySandbox` does.
+- **Your own executor** receives the arguments of the `openshell` program, for example `sandbox`, `['exec', '--name', 'analyst', …]`. The file after `--policy` exists only until your executor returns.
 
 ### No matching framework?
 

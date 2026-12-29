@@ -104,6 +104,7 @@ For agents that work with legacy software, add `--profile legacy-shield` ([docs/
 - `FirecrackerSandboxRunner` with `vsockUdsPath` and `network: 'relay-only'` (no network interface is ever configured), under the jailer with an unprivileged uid/gid; or `KataSandboxRunner`; or `ContainerSandboxRunner` with `runsc` and `network: 'relay-only'`.
 - `nodeProfile: 'hardened'` for Node workloads: no native addons, no code generation from strings, the permission model limited to `/workspace`, no child processes or workers unless configured. The flags go in argv (not `NODE_OPTIONS`).
 - The sandbox refuses uid 0.
+- **Try to get out.** `network-ai perpetual doctor --role agent --node-flags "<flags>" --test-sandbox <image>` starts your image in the container sandbox (`--runtime`, `--engine`, and `--seccomp-profile` as in your deployment) and really, but harmlessly, tries to read and write outside the workspace, change system files, use privileges, see the host's programs, look for the socket of a container engine, and connect to the host. It exits with 1 if one attempt works, if the test cannot run, or if one of the other checks of `perpetual doctor` fails; `--node-flags` as in [section 3](#3-posture-gate). The image needs a `sh`. For another runner, call `testSandbox(runner)` in your own code. It tests a sandbox without a network, and a pass says nothing about unknown faults in the kernel or the runtime.
 
 ### 5. Doors
 

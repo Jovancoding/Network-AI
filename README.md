@@ -743,7 +743,7 @@ npm run demo -- --07
 
 [![Code Review Swarm Demo](https://img.youtube.com/vi/UyMsNhaw9lU/0.jpg)](https://youtu.be/UyMsNhaw9lU)
 
-**NemoClaw sandbox swarm** *(no API key)* — 3 agents in isolated NVIDIA NemoClaw sandboxes with deny-by-default network policies. The example simulates OpenShell. **The `NemoClawAdapter` does not work with the current OpenShell** (checked with 0.1.14, December 2026). OpenShell has changed its commands, so no sandbox starts and the agent does not run. An update of the adapter is planned.
+**NemoClaw sandbox swarm** *(no API key)* — 3 agents in isolated NVIDIA NemoClaw sandboxes with deny-by-default network policies. The example simulates OpenShell, so it needs nothing installed. The `NemoClawAdapter` itself is tested with the real OpenShell, versions 0.1.12 to 0.1.14. See [Nvidia OpenShell sandboxes](INTEGRATION_GUIDE.md#nvidia-openshell-sandboxes).
 
 ```bash
 npx ts-node examples/10-nemoclaw-sandbox-swarm.ts
@@ -775,7 +775,7 @@ npx ts-node examples/10-nemoclaw-sandbox-swarm.ts
 | `CodexAdapter` | OpenAI Codex / gpt-4o / Codex CLI | `registerCodexAgent(name, config)` |
 | `MiniMaxAdapter` | MiniMax LLM API (M2.5 / M2.5-highspeed) | `registerAgent(name, config)` |
 | `LegacyShieldAdapter` | Legacy programs and databases ([docs](docs/legacy-shield.md)) | `registerShield(name, shield, task)` |
-| `NemoClawAdapter` | NVIDIA NemoClaw (sandboxed agents via OpenShell). Does not work with the current OpenShell (0.1.14); an update is planned | `registerSandboxAgent(name, config)` |
+| `NemoClawAdapter` | NVIDIA NemoClaw (sandboxed agents via OpenShell 0.1.12 to 0.1.14) | `registerSandboxAgent(name, config)` |
 | `APSAdapter` | Agent Permission Service (delegation-chain trust) | `apsDelegationToTrust(delegation)` |
 | `CopilotAdapter` | GitHub Copilot (generate/review/explain/fix/test/refactor/chat) | `registerAgent(name, config)` |
 | `LangGraphAdapter` | LangGraph (compiled StateGraph) | `registerGraph(name, graph)` |
@@ -860,7 +860,8 @@ npm run owasp:evidence                # Regenerate docs/owasp-evidence.md
 | `test-phase5c.ts` | 73 | Named multi-blackboard, isolation, backend options |
 | `test-codex.ts` | 51 | Codex adapter: chat, completion, CLI, BYOC client, error paths |
 | `test-minimax.ts` | 50 | MiniMax adapter: lifecycle, registration, chat mode, temperature clamping |
-| `test-nemoclaw.ts` | 93 | NemoClaw adapter: sandbox lifecycle, policies, blueprint, handoff, env forwarding |
+| `test-nemoclaw.ts` | 139 | NemoClaw adapter: sandbox lifecycle, network rules at creation, refused rules, handoff, env forwarding, untested OpenShell versions. `test-openshell.ts` runs it against the real OpenShell on GitHub |
+| `test-sandbox-selftest.ts` | 33 | The sandbox self-test: every hole is found, a test that did not run proves nothing; real containers on GitHub |
 | `test-priority.ts` | 64 | Priority preemption, conflict resolution, backward compat |
 | `test-a2a.ts` | 35 | A2A protocol: register, execute, mock fetch, error paths |
 | `test-streaming.ts` | 32 | Streaming adapters, chunk shapes, fallback, collectStream |

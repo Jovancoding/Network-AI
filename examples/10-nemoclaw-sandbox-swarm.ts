@@ -13,6 +13,7 @@
  *   npx ts-node examples/10-nemoclaw-sandbox-swarm.ts
  */
 
+import { readFileSync } from 'node:fs';
 import {
   createSwarmOrchestrator,
   SharedBlackboard,
@@ -44,9 +45,9 @@ const sleep  = (ms: number) => new Promise((r) => setTimeout(r, ms));
 // For the demo, it simulates sandbox creation and agent execution.
 
 function createMockExecutor(): OpenShellExecutor {
-  const sandboxes = new Map<string, { state: string; image: string }>();
+  const sandboxes = new Map<string, { phase: string; image: string }>();
 
-  return async (subcommand: string, args: string[], options?) => {
+  return async (subcommand: string, args: string[]) => {
     await sleep(100); // Simulate I/O latency
 
     if (subcommand === 'sandbox' && args[0] === 'create') {
@@ -54,22 +55,32 @@ function createMockExecutor(): OpenShellExecutor {
       const name = nameIdx >= 0 ? args[nameIdx + 1] : 'unnamed';
       const fromIdx = args.indexOf('--from');
       const image = fromIdx >= 0 ? args[fromIdx + 1] : 'unknown';
-      sandboxes.set(name, { state: 'running', image });
+      sandboxes.set(name, { phase: 'Ready', image });
       step('openshell', `Sandbox "${name}" created from ${image}`);
+      const policyIdx = args.indexOf('--policy');
+      if (policyIdx >= 0) {
+        const { network_policies: rules } = JSON.parse(readFileSync(args[policyIdx + 1], 'utf8'));
+        policy(`In force from the start: ${Object.keys(rules).join(', ')}`);
+      }
       return `sandbox "${name}" created`;
     }
 
     if (subcommand === 'sandbox' && args[0] === 'get') {
       const name = args[1];
       const sb = sandboxes.get(name);
-      if (sb) return JSON.stringify({ state: sb.state, uptime: 60, image: sb.image });
+      if (sb) return JSON.stringify({ name, phase: sb.phase });
       throw new Error(`sandbox "${name}" not found`);
     }
 
-    if (subcommand === 'sandbox' && args[0] === 'connect') {
-      const name = args[1];
-      const cmd = args.slice(3).join(' '); // Skip --
-      const env = options?.env ?? {};
+    if (subcommand === 'sandbox' && args[0] === 'exec') {
+      const name = args[args.indexOf('--name') + 1];
+      const cmd = args.slice(args.indexOf('--') + 1).join(' ');
+      const env: Record<string, string> = {};
+      args.forEach((arg, i) => {
+        if (arg !== '--env') return;
+        const [key, ...value] = args[i + 1].split('=');
+        env[key] = value.join('=');
+      });
 
       // Simulate agent execution based on environment context
       const handoff = env['NETWORK_AI_HANDOFF'] ? JSON.parse(env['NETWORK_AI_HANDOFF']) : null;
@@ -87,7 +98,7 @@ function createMockExecutor(): OpenShellExecutor {
           findings: [
             'NemoClaw uses deny-by-default network policies',
             'OpenShell provides Landlock filesystem isolation',
-            'Blueprints automate sandbox provisioning',
+            'A sandbox has its network rules from the moment it is created',
           ],
           sourceCount: 5,
           confidence: 0.92,
@@ -123,13 +134,6 @@ function createMockExecutor(): OpenShellExecutor {
       return JSON.stringify({ output: 'task completed' });
     }
 
-    if (subcommand === 'policy') {
-      const yaml = options?.env?.['__POLICY_YAML'] ?? '';
-      const policyCount = (yaml.match(/endpoints:/g) ?? []).length;
-      policy(`Applied ${policyCount} policy group(s)`);
-      return 'policies applied';
-    }
-
     if (subcommand === 'sandbox' && args[0] === 'delete') {
       const name = args[1];
       sandboxes.delete(name);
@@ -143,24 +147,28 @@ function createMockExecutor(): OpenShellExecutor {
 
 // ─── Define network policies per agent ───────────────────────────────────────
 
+// Only these programs in the sandbox may use the network
+const PYTHON = ['/usr/bin/python3*', '/usr/local/bin/python3*'];
+
 const researcherPolicies: NetworkPolicy[] = [
   {
     name: 'web_research',
     endpoints: [
-      { host: 'api.arxiv.org', port: 443, protocol: 'rest' },
-      { host: 'api.semanticscholar.org', port: 443, protocol: 'rest' },
+      { host: 'api.arxiv.org', port: 443, protocol: 'rest', access: 'read-only' },
+      { host: 'api.semanticscholar.org', port: 443, protocol: 'rest', access: 'read-only' },
     ],
+    binaries: PYTHON,
   },
-  NemoClawAdapter.mcpServerPolicy(), // Connect to Network-AI MCP server
+  NemoClawAdapter.mcpServerPolicy(PYTHON), // Connect to Network-AI MCP server
 ];
 
 const analystPolicies: NetworkPolicy[] = [
-  NemoClawAdapter.nvidiaPolicy(),     // Access NVIDIA NIM for analysis
-  NemoClawAdapter.mcpServerPolicy(),  // Connect to Network-AI MCP server
+  NemoClawAdapter.nvidiaPolicy(PYTHON),     // Access NVIDIA NIM for analysis
+  NemoClawAdapter.mcpServerPolicy(PYTHON),  // Connect to Network-AI MCP server
 ];
 
 const reporterPolicies: NetworkPolicy[] = [
-  NemoClawAdapter.mcpServerPolicy(),  // Only needs MCP server access
+  NemoClawAdapter.mcpServerPolicy(PYTHON),  // Only needs MCP server access
 ];
 
 // ─── MAIN ─────────────────────────────────────────────────────────────────────
@@ -190,6 +198,7 @@ async function main() {
     sandboxImage: 'ghcr.io/nvidia/openshell-community/sandboxes/python:latest',
     policies: researcherPolicies,
     command: 'python3 /app/research.py',
+    filesystem: { readOnly: ['/app'] },
     env: { MAX_SOURCES: '10' },
   });
   info('Researcher: web_research + mcp_server policies');
@@ -199,6 +208,7 @@ async function main() {
     sandboxImage: 'ghcr.io/nvidia/openshell-community/sandboxes/python:latest',
     policies: analystPolicies,
     command: 'python3 /app/analyze.py',
+    filesystem: { readOnly: ['/app'] },
     env: { NVIDIA_API_KEY: 'demo-key-not-real' },
   });
   info('Analyst: nvidia + mcp_server policies');
@@ -208,6 +218,7 @@ async function main() {
     sandboxImage: 'ghcr.io/nvidia/openshell-community/sandboxes/python:latest',
     policies: reporterPolicies,
     command: 'python3 /app/report.py',
+    filesystem: { readOnly: ['/app'] },
   });
   info('Reporter: mcp_server policy only (most restricted)');
 

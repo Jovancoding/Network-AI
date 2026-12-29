@@ -2100,8 +2100,9 @@ export { NemoClawAdapter } from './adapters/nemoclaw-adapter';
 export type {
   NemoClawAgentConfig,
   OpenShellExecutor,
-  BlueprintAction,
-  BlueprintRunResult,
+  CreateSandboxOptions,
+  PolicyRule,
+  SandboxFilesystem,
   SandboxState,
   SandboxStatus,
   NetworkPolicy,
