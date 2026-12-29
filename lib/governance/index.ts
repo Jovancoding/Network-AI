@@ -9,6 +9,7 @@
 export * from './directives';
 export * from './escalation-ledger';
 export * from './escalation-server';
+export * from './pause-guard';
 export * from './spread';
 export * from './groups';
 export * from './lineage';

@@ -27,6 +27,7 @@ import {
 } from './pq-crypto';
 import { InputSanitizer } from '../security';
 import { cautionFor } from './caution';
+import type { ActionGovernor } from './defence/blast-radius';
 import { ValidationError } from './errors';
 import {
   CONFIG,
@@ -124,6 +125,7 @@ export class AuthGuardian {
   private auditLogPath: string;
   private trustConfigPath: string;
   private readonly justificationMode: JustificationMode;
+  private readonly governor: Pick<ActionGovernor, 'haltedReason'> | undefined;
   private readonly signingAlgorithm: 'hmac-sha256' | SignatureAlg;
   private readonly hmacSecret: string;
   private readonly signingKey: PrivateKeyLike | null;
@@ -146,7 +148,10 @@ export class AuthGuardian {
     hmacSecret?: string;
     /** How the justification counts. Default: `NETWORK_AI_JUSTIFICATION_MODE`, else 'warn'. */
     justificationMode?: JustificationMode;
+    /** An agent that this governor halted or paused (`BlastRadiusGovernor`, `PauseGuard`) gets no permission. Its caps are not counted here. */
+    governor?: Pick<ActionGovernor, 'haltedReason'>;
   }) {
+    this.governor = options?.governor;
     this.justificationMode = resolveJustificationMode(options?.justificationMode);
     this.auditLogPath = options?.auditLogPath ?? CONFIG.auditLogPath;
     this.trustConfigPath = resolve(options?.trustConfigPath ?? CONFIG.trustConfigPath);
@@ -266,6 +271,12 @@ export class AuthGuardian {
       return { granted: false, grantToken: null, expiresAt: null, restrictions: [], reason: `Refused until the current task ends, because ${caution}` };
     }
 
+    const halted = this.haltedReason(agentId, safeAgentId);
+    if (halted !== null) {
+      this.log('permission_denied', { agentId: safeAgentId, resourceType, reason: 'agent_halted' });
+      return { granted: false, grantToken: null, expiresAt: null, restrictions: [], reason: `Refused: ${halted}` };
+    }
+
     // Check if agent is allowed to access this resource type
     const agentConfig = this.agentTrustConfigs.get(safeAgentId);
     if (agentConfig && agentConfig.allowedResources && !agentConfig.allowedResources.includes('*')) {
@@ -318,6 +329,19 @@ export class AuthGuardian {
       restrictions: evaluation.restrictions,
       ...(evaluation.warning ? { warning: evaluation.warning } : {}),
     };
+  }
+
+  /** Why the governor lets this agent do nothing, or `null`. A governor that fails counts as a refusal. */
+  private haltedReason(...names: string[]): string | null {
+    try {
+      for (const name of names) {
+        const reason = this.governor?.haltedReason?.(name) ?? null;
+        if (reason !== null) return reason;
+      }
+      return null;
+    } catch (err) {
+      return `governor failed: ${err instanceof Error ? err.message : String(err)}`;
+    }
   }
 
   /**

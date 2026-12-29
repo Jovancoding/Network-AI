@@ -70,6 +70,7 @@
     "test:installed-skills": "ts-node test-installed-skills.ts",
     "test:approval-stop": "ts-node test-approval-stop.ts",
     "test:governance": "ts-node test-governance.ts",
+    "test:unanswered-alerts": "ts-node test-unanswered-alerts.ts",
     "test:influence": "ts-node test-influence.ts",
     "test:mcp-influence": "ts-node test-mcp-influence.ts",
     "test:legacy-shield": "ts-node test-legacy-shield.ts",

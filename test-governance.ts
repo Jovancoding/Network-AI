@@ -95,6 +95,7 @@ async function testLedger(): Promise<void> {
   await ledger.deliver();
   const digest = sent.at(-1)!;
   assert(digest.type === 'digest' && digest.groups.length === 2 && digest.text.split('\n').length === 3 && !digest.text.includes('\u202e'), 'the daily digest lists both, and a report cannot forge a line in it', digest.text);
+  ledger.applyDirective(signDirective({ issuer: 'jo', body: { kind: 'acknowledge', groups: 'all', upTo: ledger.head().seq }, ttlMs: HOUR, now: clock.at }, operator));
   clock.at += DAY;
   await ledger.deliver();
   assert(sent.at(-1)!.type === 'digest' && sent.at(-1)!.groups.length === 0, 'a quiet day still sends a digest, so silence is noticed');
