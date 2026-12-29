@@ -159,12 +159,16 @@ export class ModelBudget {
    *               attributes the spend on the optional token budget.
    * @returns      `{ costUsd, remainingUsd, allowed }`. `allowed` is `false`
    *               once the ceiling is breached, signalling callers to stop.
+   * @throws       {RangeError} for a negative token count, which would give budget back.
    */
   recordAttempt(
     model: string,
     usage: UsageLike,
     opts?: { creditRedeemed?: boolean; agentId?: string },
   ): { costUsd: number; remainingUsd: number; allowed: boolean } {
+    if ([usage.inputTokens, usage.outputTokens, usage.cacheReadInputTokens, usage.cacheCreationInputTokens].some((n) => n !== undefined && n < 0)) {
+      throw new RangeError('ModelBudget.recordAttempt: token counts must not be negative');
+    }
     const pricing = this._pricing[model] ?? this._defaultPricing;
     const costUsd = pricing ? costOfUsage(usage, pricing, opts) : 0;
 

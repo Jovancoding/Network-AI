@@ -18,7 +18,7 @@
 import * as fs from 'fs';
 import * as os from 'os';
 import * as path from 'path';
-import { spawnSync } from 'child_process';
+import { spawn, spawnSync } from 'child_process';
 import { LockedBlackboard } from './lib/locked-blackboard';
 
 let passed = 0;
@@ -438,7 +438,82 @@ function testRedirectedDataDirectory(python: string): void {
   }
 }
 
-function main(): void {
+async function testBudget(python: string): Promise<void> {
+  section('swarm_guard.py: a budget cannot be raised by spending');
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'nai-skill-'));
+  try {
+    fs.mkdirSync(path.join(root, 'scripts'));
+    fs.mkdirSync(path.join(root, 'data'));
+    fs.copyFileSync(path.join(__dirname, 'scripts', 'swarm_guard.py'), path.join(root, 'scripts', 'swarm_guard.py'));
+    const guard = (...args: string[]): { status: number | null; out: Record<string, unknown>; raw: string } => {
+      const r = spawnSync(python, [path.join(root, 'scripts', 'swarm_guard.py'), ...args, '--json'], { encoding: 'utf8', timeout: 60_000, env: { ...process.env, NETWORK_AI_ENV: '', PYTHONIOENCODING: 'utf-8' } });
+      let out: Record<string, unknown> = {};
+      try { out = JSON.parse(r.stdout) as Record<string, unknown>; } catch { /* the checks below show the raw text */ }
+      return { status: r.status, out, raw: `${r.stdout}${r.stderr}`.slice(0, 300) };
+    };
+    const spend = (tokens: string) => guard('budget-spend', '--task-id', 't', '--tokens', tokens, '--reason', 'r');
+
+    for (const budget of ['0', '-5']) {
+      const r = guard('budget-init', '--task-id', 't', '--budget', budget);
+      assert(r.status === 1 && r.out['initialized'] === false, `a budget of ${budget} is refused`, r.raw);
+    }
+    assert(guard('budget-init', '--task-id', 't', '--budget', '1000').out['initialized'] === true, 'a normal budget is accepted');
+    assert(spend('900').out['remaining_tokens'] === 100, 'normal spending is counted');
+    const negative = spend('-5000');
+    assert(negative.status === 1 && negative.out['allowed'] === false, 'a negative amount is refused', negative.raw);
+    const after = guard('budget-check', '--task-id', 't');
+    assert(after.out['used_tokens'] === 900 && after.out['remaining_tokens'] === 100 && after.out['spending_count'] === 1, 'and changes nothing', after.raw);
+    const over = spend('101');
+    assert(over.status === 2 && over.out['blocked'] === true, 'spending more than is left stops the task', over.raw);
+    const stopped = guard('budget-check', '--task-id', 't');
+    assert(stopped.out['status'] === 'EXHAUSTED' && stopped.out['can_continue'] === false, 'and budget-check says so', stopped.raw);
+
+    const file = path.join(root, 'data', 'budget_tracking.json');
+    const tasks = path.join(root, 'data', 'task_tracking.json');
+    const saved = JSON.parse(fs.readFileSync(tasks, 'utf8')) as Record<string, unknown>;
+    const now = new Date().toISOString();
+    fs.writeFileSync(tasks, JSON.stringify({ ...saved, t: { created_at: now, handoffs: [], artifacts: 1, status: 'active' } }));
+    const review = guard('supervisor-review', '--task-id', 't');
+    assert(review.status === 2 && review.out['verdict'] === 'BLOCKED', 'and the supervisor review blocks it', review.raw);
+    fs.rmSync(tasks);
+    assert(guard('budget-check', '--task-id', 't').out['status'] === 'EXHAUSTED', 'a missing task file does not reset the budgets');
+    assert(guard('budget-spend', '--task-id', 'unknown', '--tokens', '5', '--reason', 'r').status === 1, 'spending without a budget is an error for the caller too');
+
+    const budgets = JSON.parse(fs.readFileSync(file, 'utf8')) as Record<string, unknown>;
+    fs.writeFileSync(file, JSON.stringify({ ...budgets, old: { max_tokens: 1000, used_tokens: -4100, remaining_tokens: 5100, status: 'active', created_at: now, spending_log: [{ tokens: 900 }, { tokens: -5000 }] } }));
+    const old = guard('budget-check', '--task-id', 'old');
+    assert(old.out['used_tokens'] === 900 && old.out['remaining_tokens'] === 100, 'a budget that was raised with an older version is corrected', old.raw);
+
+    guard('budget-init', '--task-id', 'many', '--budget', '1000');
+    const codes = await Promise.all(Array.from({ length: 8 }, () => new Promise<number | null>((resolve) => {
+      const child = spawn(python, [path.join(root, 'scripts', 'swarm_guard.py'), 'budget-spend', '--task-id', 'many', '--tokens', '10', '--reason', 'r', '--json'], { stdio: 'ignore', env: { ...process.env, NETWORK_AI_ENV: '', PYTHONIOENCODING: 'utf-8' } });
+      child.on('error', () => resolve(null));
+      child.on('close', resolve);
+    })));
+    const many = guard('budget-check', '--task-id', 'many');
+    assert(codes.every((c) => c === 0) && many.out['used_tokens'] === 80, 'commands at the same time do not lose spending', `${codes.join()} ${many.raw}`);
+
+    const good = fs.readFileSync(file, 'utf8');
+    for (const content of ['', 'null']) {
+      fs.writeFileSync(file, content);
+      const unreadable = guard('budget-init', '--task-id', 't', '--budget', '77777');
+      assert(unreadable.status === 1 && unreadable.raw.includes('cannot be read') && fs.readFileSync(file, 'utf8') === content, `an unreadable budget file (${content || 'empty'}) stops the script instead of resetting every budget`, unreadable.raw);
+    }
+    fs.writeFileSync(file, good);
+
+    const direct = runScriptPy(python, root, 'swarm_guard.py', 'data/x', [
+      'g = m.SwarmGuard()',
+      'g.init_budget("d", 1000)',
+      'res["allowed"] = [g.spend_budget("d", v, "r").get("allowed") for v in (-1, 0, True, 1.5, float("nan"), "5", None)]',
+      'res["used"] = g.check_budget("d")["used_tokens"]',
+    ].join('\n'));
+    assert(direct.out['used'] === 0 && Array.isArray(direct.out['allowed']) && direct.out['allowed'].every((a) => a === false), 'only whole numbers above zero count as spending', direct.raw.slice(0, 300));
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+}
+
+async function main(): Promise<void> {
   process.stdout.write('ClawHub skill scripts — file-system safety\n');
   const python = findPython();
   if (!python) {
@@ -450,6 +525,7 @@ function main(): void {
     testRedirectedDataDirectory(python);
     testJustificationMode(python);
     testConfinedReadsDeletesAndLinks(python);
+    await testBudget(python);
   }
   process.stdout.write(`\n${passed} passed, ${failed} failed\n`);
   if (failed > 0) {
@@ -458,4 +534,4 @@ function main(): void {
   }
 }
 
-main();
+main().catch((err) => { console.error(err); process.exit(1); });
