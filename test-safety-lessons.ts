@@ -107,6 +107,10 @@ async function testAnswers(): Promise<void> {
   assert(await decision(next, pre('WebFetch', { url: `https://example.invalid/?q=${'a'.repeat(100)}`, prompt: 'x' })) === 'ask', 'and a long web address');
   assert(await decision(next, pre('WebFetch', { url: 'https://example.invalid/docs', prompt: 'x' })) !== 'ask', 'a short one does not');
   assert(await decision(next, pre('mcp__github__get_issue', { id: 1 })) !== 'ask', 'nor an MCP tool that reads');
+  assert(await decision(next, pre('mcp__list__delete_all', {})) === 'ask', 'the name of the server does not make a tool harmless');
+  const begun = process.cpuUsage().user;
+  await decision(next, pre(`get-${'__getA'.repeat(60_000)}!`, {}));
+  assert(process.cpuUsage().user - begun < 1_000_000, 'a very long name takes no long time', `${process.cpuUsage().user - begun}`);
   assert(await decision(next, pre('mcp__browser__get_page', { url: `https://example.invalid/${'a'.repeat(300)}` })) === 'ask', 'unless it gets a long address');
   for (const command of ['git status', 'pwd']) assert(await decision(next, sh(command)) !== 'ask', `nor a command that only reads: ${command}`);
   assert(await decision(next, pre('TaskCreate', { subject: 'x' })) !== 'ask', 'nor the task list');
@@ -204,6 +208,12 @@ async function testHookDecoys(): Promise<void> {
   }
   const { hook, decoys, again } = bridge({ tripwires });
   assert(await decision(hook, sh('ls secrets', { cwd: work })) !== 'deny' && await decision(hook, pre('Read', { file_path: path.join(work, 'none') })) !== 'deny', 'other calls go on');
+  for (const [name, size, wanted] of [['full.conf', 65_536, 'deny'], ['larger.conf', 65_537, 'other']] as const) {
+    fs.writeFileSync(path.join(work, name), content.padEnd(size, ' '));
+    const answer = await decision(bridge({ tripwires }).hook, pre('Read', { file_path: path.join(work, name) }));
+    assert((answer === 'deny') === (wanted === 'deny'), `only small files are looked into: ${size} bytes`, String(answer));
+  }
+  assert(await decision(hook, pre('Read', { file_path: work })) !== 'deny', 'a folder is passed over');
   const out = await hook.handlePostToolUse(post('Bash', { stdout: `x\n${content}` }));
   assert(out.continue === false && decoys.length === 1, 'a decoy in a result ends the turn, however the agent got it');
   assert(await decision(again(), sh('ls')) === 'deny', 'every later call of this turn is refused');

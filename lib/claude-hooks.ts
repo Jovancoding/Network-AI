@@ -755,6 +755,23 @@ function attackIn(answer: unknown): string[] {
 // CLAUDE HOOK BRIDGE
 // ============================================================================
 
+/** Decoy files are small. */
+const MAX_DECOY_FILE = 65_536;
+
+/** The text of a small file, or `null` for a larger one, a folder, or a device. Opened once, so nobody can swap the file between the check and the reading. A program that waits to write into a named pipe notices the opening. */
+function smallFile(file: string): string | null {
+  const fd = fs.openSync(file, fs.constants.O_RDONLY | (fs.constants.O_NONBLOCK ?? 0));
+  try {
+    if (!fs.fstatSync(fd).isFile()) return null;
+    const bytes = Buffer.alloc(MAX_DECOY_FILE + 1);
+    let length = 0;
+    for (let n = -1; n !== 0 && length < bytes.length; length += n) n = fs.readSync(fd, bytes, length, bytes.length - length, null);
+    return length > MAX_DECOY_FILE ? null : bytes.toString('utf8', 0, length);
+  } finally {
+    fs.closeSync(fd);
+  }
+}
+
 /**
  * Bridges coding-agent hook events (Claude Code PreToolUse / PostToolUse)
  * into Network-AI's AuthGuardian permission system and audit trail.
@@ -1273,8 +1290,8 @@ export class ClaudeHookBridge {
       const command = toolInput['command'];
       return typeof command !== 'string' || !(READ_ONLY_COMMAND_RE.test(command) || /^\s*pwd\s*$/.test(command)) || SHELL_OPERATOR_RE.test(command);
     }
-    // `mcp__github__get_issue`
-    return longAddress() || !/(?:^|__)(?:get|list|search|read|find|view|describe|show|count|status)(?:[_A-Z-]\w*)?$/.test(toolName);
+    // Only the last part counts: `mcp__github__get_issue`, and not the server's name in `mcp__list__delete_all`.
+    return longAddress() || !/^(?:get|list|search|read|find|view|describe|show|count|status)(?:[_A-Z-]\w*)?$/.test(toolName.split('__').pop() ?? '');
   }
 
   /** The person's message that the agent works on, if its program says so. */
@@ -1305,10 +1322,8 @@ export class ClaudeHookBridge {
       if (file === '' || isPathTooLong(file)) continue;
       try {
         const abs = toAbsolute(cwd, file.replace(/^~(?=[\\/]|$)/, os.homedir()));
-        const stat = fs.statSync(abs);
-        // Decoy files are small.
-        if (!stat.isFile() || stat.size > 65_536) continue;
-        const found = this.scanForDecoy(fs.readFileSync(abs, 'utf8'));
+        const text = smallFile(abs);
+        const found = text === null ? null : this.scanForDecoy(text);
         if (found !== null) return found;
       } catch {
         // It does not exist, or the agent cannot read it either.
