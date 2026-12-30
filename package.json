@@ -172,7 +172,7 @@
     "LICENSE"
   ],
   "dependencies": {
-    "@noble/post-quantum": "0.8.0",
+    "@noble/post-quantum": "0.8.1",
     "commander": "^13.1.0"
   }
 }
