@@ -35,6 +35,7 @@ Show the user this plan with the real paths filled in, and nothing before it:
 > **Turns on:**
 > - The usual commands that delete folders, force-push (also `--force-with-lease`), or throw away uncommitted work are refused. You can still run them yourself in a terminal.
 > - *(Claude Code only)* Changes to the agent's own settings, instruction files, skills, and git hooks ask you first, and so does installing a skill. To be asked also before a skill is used that is new or has changed, look at the list of `network-ai skills` in a terminal and approve what you know.
+> - *(Claude Code only)* Risky commands ask you first, for example reading keys, `curl ... | sh`, skipping the checks of git, or leaving a program running. When a file, a web page, or a tool gives the agent a text that looks like an attack, the agent and you get a warning, and for 30 minutes every command that does more than read asks you.
 > - Every checked call is written to `.network-ai/hooks_audit.jsonl` in this project. It contains the commands (the first 500 characters) and stays on your computer.
 > - Tools for sharing notes, budgets, and an audit log between agents.
 >
@@ -88,7 +89,7 @@ Then merge this into `.claude/settings.local.json` in the project:
   "hooks": {
     "PreToolUse": [
       {
-        "matcher": "^(Bash|PowerShell|Monitor|Write|Edit|MultiEdit|NotebookEdit|Skill)$",
+        "matcher": "^(Bash|PowerShell|Monitor|Read|Grep|Write|Edit|MultiEdit|NotebookEdit|Skill)$",
         "hooks": [
           {
             "type": "command",
@@ -103,6 +104,28 @@ Then merge this into `.claude/settings.local.json` in the project:
           {
             "type": "command",
             "command": "network-ai --data .network-ai hook pre-tool-use --mode enforce"
+          }
+        ]
+      }
+    ],
+    "PostToolUse": [
+      {
+        "matcher": "*",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "network-ai --data .network-ai hook post-tool-use"
+          }
+        ]
+      }
+    ],
+    "PostToolUseFailure": [
+      {
+        "matcher": "*",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "network-ai --data .network-ai hook post-tool-use"
           }
         ]
       }

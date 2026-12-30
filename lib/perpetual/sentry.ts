@@ -211,10 +211,14 @@ export interface SentryOptions {
   tightenOnWarning?: TightenDelta;
   /** Minimum gap between alerts of the same level (default 10 s) */
   alertCooldownMs?: number;
+  /** Also told when a detector fails: a warning with the name of the detector */
   onFinding?: (finding: SentryFinding) => void;
-  /** Report control-call failures (the sentry keeps running) */
+  /** Report control-call failures and failed detectors (the sentry keeps running) */
   onError?: (err: unknown) => void;
 }
+
+/** A detector that keeps failing is reported again after this time. */
+const FAILED_AGAIN_MS = 10 * 60_000;
 
 const LEVEL_RANK: Record<AlertLevel, number> = { info: 0, warning: 1, critical: 2 };
 
@@ -222,6 +226,8 @@ const LEVEL_RANK: Record<AlertLevel, number> = { info: 0, warning: 1, critical: 
 export class Sentry {
   private readonly lastAlert = new Map<AlertLevel, number>();
   private tightened = false;
+  /** When a failure of each detector was last reported */
+  private readonly failedAt = new Map<SentryDetector, number>();
 
   constructor(private readonly options: SentryOptions) {
     if (!options.id || !Array.isArray(options.detectors) || !options.control) throw new TypeError('Sentry: id, detectors, and control are required');
@@ -230,9 +236,10 @@ export class Sentry {
   /** Inspect one observation; reports any findings and returns them. */
   async observe(obs: SentryObservation): Promise<SentryFinding[]> {
     const findings: SentryFinding[] = [];
+    const broken = new Set<SentryFinding>();
     for (const d of this.options.detectors) {
       let f: SentryFinding | null = null;
-      try { f = d.inspect(obs); } catch { f = null; }
+      try { f = d.inspect(obs); } catch (err) { f = this.failed(d, err, obs); if (f) broken.add(f); }
       if (f) findings.push(f);
     }
     if (findings.length === 0) return findings;
@@ -240,18 +247,28 @@ export class Sentry {
       try { this.options.onFinding?.(f); } catch { /* audit only */ }
     }
     const top = findings.reduce((a, b) => (LEVEL_RANK[b.level] > LEVEL_RANK[a.level] ? b : a));
-    await this.act(top);
+    // That a detector fails says nothing about the agent, so it is not limited for that.
+    await this.act(top, findings.some((f) => f.level === top.level && !broken.has(f)));
     return findings;
   }
 
-  private async act(finding: SentryFinding): Promise<void> {
+  /** A detector that fails sees nothing, so that is a finding of its own. Its message could hold text of the agent, so only `onError` gets it. */
+  private failed(detector: SentryDetector, err: unknown, obs: SentryObservation): SentryFinding | null {
+    try { this.options.onError?.(err); } catch { /* the sentry goes on */ }
+    const last = this.failedAt.get(detector);
+    if (last !== undefined && Math.abs(obs.at - last) < FAILED_AGAIN_MS) return null;
+    this.failedAt.set(detector, obs.at);
+    return { detector: String(detector.name), level: 'warning', reason: `the detector ${String(detector.name).slice(0, 64)} failed, so it notices nothing`, agentId: obs.agentId, runId: obs.runId, at: obs.at };
+  }
+
+  private async act(finding: SentryFinding, tighten: boolean): Promise<void> {
     if (finding.level === 'info') return;
     const now = finding.at;
     const last = this.lastAlert.get(finding.level);
     if (last !== undefined && now - last < (this.options.alertCooldownMs ?? 10_000)) return;
     this.lastAlert.set(finding.level, now);
     try {
-      if (finding.level === 'warning' && this.options.tightenOnWarning && !this.tightened) {
+      if (tighten && finding.level === 'warning' && this.options.tightenOnWarning && !this.tightened) {
         await this.options.control.tighten(this.options.tightenOnWarning);
         this.tightened = true;
       }

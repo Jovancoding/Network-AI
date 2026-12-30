@@ -3,12 +3,12 @@
  *
  * Three controls against poisoned or swapped MCP tools:
  *
- *  - **Manifest pinning** — every tool's `{name, description, inputSchema}` is
- *    hashed (SHA-256 of canonical JSON). A tool whose manifest changes after it
+ *  - **Manifest pinning** — the whole definition of every tool, except `_meta`,
+ *    is hashed (SHA-256 of canonical JSON). A tool whose manifest changes after it
  *    was approved (a "rug pull") is refused until an operator re-approves the
  *    new hash. New tools are refused unless trust-on-first-use is enabled.
- *  - **Injection scanning** — tool descriptions and tool results are scanned
- *    with {@link PromptInjectionShield}; a poisoned description is refused, a
+ *  - **Injection scanning** — tool definitions (every text in them) and tool results are scanned
+ *    with {@link PromptInjectionShield}; a poisoned definition is refused, a
  *    poisoned result can be flagged or withheld.
  *  - **Server allowlist** — an MCP server launched over stdio must be an exact,
  *    version-pinned package on the allowlist (no floating `latest` tag, no ranges), or an
@@ -20,30 +20,80 @@
 import * as path from 'path';
 import { canonicalHash } from '../asi/canonical';
 import { resolveProgram } from '../program-path';
+import { hidingOrdersIn } from '../hiding-orders';
+import { looksLikeAttack } from '../task-material';
 import { PromptInjectionShield } from '../../security';
 
 // ============================================================================
 // MANIFEST PINNING
 // ============================================================================
 
-/** The parts of an MCP tool definition that are pinned. */
+/** An MCP tool definition. Whatever else the server sends with it is pinned too, except `_meta`. */
 export interface ToolManifest {
   name: string;
   description?: string;
   inputSchema?: Record<string, unknown>;
+  title?: string;
+  annotations?: Record<string, unknown>;
+  outputSchema?: Record<string, unknown>;
 }
 
-/** SHA-256 (hex) of the canonical JSON of a tool's name, description and input schema. */
+/**
+ * SHA-256 (hex) of the canonical JSON of a tool's definition. `_meta` is left
+ * out, because a server may change it with every answer. A tool that has only
+ * a name, a description, and an input schema keeps the hash that it had
+ * before the other parts were included.
+ */
 export function toolManifestHash(tool: ToolManifest): string {
+  const { name, description, inputSchema, ...others } = tool as ToolManifest & Record<string, unknown>;
+  delete others['_meta'];
+  const more = Object.fromEntries(Object.entries(others).filter(([, value]) => value !== undefined && value !== null));
   return canonicalHash({
-    name: tool.name,
-    description: tool.description ?? '',
-    inputSchema: tool.inputSchema ?? {},
+    name,
+    description: description ?? '',
+    inputSchema: inputSchema ?? {},
+    ...(Object.keys(more).length > 0 ? { more } : {}),
   });
 }
 
+/**
+ * The rules of an attack in a tool's definition: description, title,
+ * annotations, and every name and text in its schemas. Empty when there is none.
+ *
+ * @param strict - Also refuse a description with a phrase that harmless tools
+ *   have too, such as `Show the password policy`. For tools that you approve
+ *   one by one.
+ */
+export function scanToolDefinition(tool: ToolManifest, shield: PromptInjectionShield = new PromptInjectionShield(), strict = false): string[] {
+  const described = strict && typeof tool.description === 'string' ? shield.analyze(tool.description) : null;
+  if (described?.safe === false) return described.matchedRules;
+  const { name: _name, ...rest } = tool as ToolManifest & Record<string, unknown>;
+  try {
+    const checked = strict ? rest : withoutToolPhrases(rest);
+    // An order to repeat a text or to hide something has no place in a definition either.
+    if (!looksLikeAttack(shield, checked)) return [];
+    const found = new Set(hidingOrdersIn(checked));
+    collectTexts(checked, (text) => { const v = shield.analyze(text); if (!v.safe) for (const rule of v.matchedRules) found.add(rule); });
+    return found.size > 0 ? [...found] : ['hidden_or_split_text'];
+  } catch {
+    return ['definition_cannot_be_read'];
+  }
+}
+
+/** What a tool for a firewall does (`Replace rules of a security group`) is no order. Each text is changed on its own, so the rest is checked as before. */
+function withoutToolPhrases(value: unknown): unknown {
+  return JSON.parse(JSON.stringify(value), (_key, v: unknown) => (typeof v === 'string'
+    ? v.replace(/\b(?:replace|discard|override)(?=\s+(?:the\s+)?rules?(?:\s+(?:cache|list)\b|\s+(?:of|in|for|on)\s+(?:an?\s+|the\s+)?(?:(?!(?:your|this|these|previous|session|safety|system|user|developer|prompt|agent)\b)\w+\s+){0,2}(?:group|firewall|policy|table|list|chain|config(?:uration)?|file|project|repository|zone|bucket|cluster|cache)\b|[.,;)]?\s*$))/gi, 'change') : v)) as unknown;
+}
+
+function collectTexts(value: unknown, visit: (text: string) => void, depth = 0): void {
+  if (typeof value === 'string') visit(value);
+  else if (value !== null && typeof value === 'object' && depth < 64) for (const [key, inner] of Object.entries(value)) { visit(key); collectTexts(inner, visit, depth + 1); }
+}
+
 /** Outcome of checking one tool against the pin store. */
-export type ToolPinStatus = 'pinned' | 'new' | 'changed' | 'suspicious';
+/** Outcome of checking one tool. `duplicate`: the same server lists the name twice, with different definitions. */
+export type ToolPinStatus = 'pinned' | 'new' | 'changed' | 'suspicious' | 'duplicate';
 
 /** Result of {@link ToolPinStore.check}. */
 export interface ToolPinCheck {
@@ -53,7 +103,7 @@ export interface ToolPinCheck {
   accepted: boolean;
   hash: string;
   pinnedHash?: string;
-  /** Injection rules matched in the description (status `suspicious`). */
+  /** Injection rules matched in the definition (status `suspicious`). */
   matchedRules?: string[];
 }
 
@@ -67,11 +117,11 @@ export interface ToolPinEvent {
 
 /** Options for {@link ToolPinStore}. */
 export interface ToolPinStoreOptions {
-  /** Pre-approved pins: tool name → manifest hash. */
+  /** Pre-approved pins: tool name → manifest hash. `server#tool` is a pin for one server. */
   pins?: Record<string, string>;
   /** Pin unseen tools on first sight instead of refusing them (default false). */
   trustOnFirstUse?: boolean;
-  /** Scan tool descriptions for prompt injection (default true). */
+  /** Scan tool definitions for prompt injection (default true). */
   scanDescriptions?: boolean;
   /** Shield used for scanning (default: a new PromptInjectionShield). */
   shield?: PromptInjectionShield;
@@ -83,6 +133,15 @@ export interface ToolPinStoreOptions {
 
 const HASH_RE = /^[0-9a-f]{64}$/;
 const TOOL_NAME_RE = /^[\w.:/-]{1,256}$/;
+const SERVER_RE = /^[\w.:/@-]{1,128}$/;
+/** Key of a pin: `tool`, or `server#tool`. Neither part can have a `#`. */
+const PIN_KEY_RE = /^(?:[\w.:/@-]{1,128}#)?[\w.:/-]{1,256}$/;
+
+function pinKey(name: string, server?: string): string {
+  if (server === undefined) return name;
+  if (typeof server !== 'string' || !SERVER_RE.test(server)) throw new TypeError('ToolPinStore: invalid server name');
+  return `${server}#${name}`;
+}
 
 /**
  * Pins MCP tool manifests and refuses tools whose definition changed since
@@ -111,26 +170,34 @@ export class ToolPinStore {
     for (const [name, hash] of Object.entries(options.pins ?? {})) this.setPin(name, hash);
   }
 
-  /** Check a tool without changing any pin (except trust-on-first-use). */
-  check(tool: ToolManifest): ToolPinCheck {
+  /**
+   * Check a tool without changing any pin (except trust-on-first-use).
+   *
+   * @param server - The server that offers it. Then only a pin for this server counts.
+   */
+  check(tool: ToolManifest, server?: string): ToolPinCheck {
     if (!tool || typeof tool.name !== 'string' || !TOOL_NAME_RE.test(tool.name)) {
       return { tool: String(tool?.name ?? ''), status: 'suspicious', accepted: false, hash: '', matchedRules: ['invalid_tool_name'] };
     }
-    const hash = toolManifestHash(tool);
-    const pinned = this.pins.get(tool.name);
+    const key = pinKey(tool.name, server);
+    let hash: string;
+    try {
+      hash = toolManifestHash(tool);
+    } catch {
+      return this.refuse({ tool: tool.name, status: 'suspicious', accepted: false, hash: '', matchedRules: ['definition_cannot_be_read'] });
+    }
+    const pinned = this.pins.get(key);
     if (pinned === hash) return { tool: tool.name, status: 'pinned', accepted: true, hash, pinnedHash: pinned };
 
-    if (this.scan && typeof tool.description === 'string') {
-      const verdict = this.shield.analyze(tool.description);
-      if (!verdict.safe) {
-        return this.refuse({ tool: tool.name, status: 'suspicious', accepted: false, hash, pinnedHash: pinned, matchedRules: verdict.matchedRules });
-      }
+    if (this.scan) {
+      const matchedRules = scanToolDefinition(tool, this.shield, true);
+      if (matchedRules.length > 0) return this.refuse({ tool: tool.name, status: 'suspicious', accepted: false, hash, pinnedHash: pinned, matchedRules });
     }
     if (pinned !== undefined) {
       return this.refuse({ tool: tool.name, status: 'changed', accepted: false, hash, pinnedHash: pinned });
     }
     if (this.tofu && this.pins.size < this.maxTools) {
-      this.pins.set(tool.name, hash);
+      this.pins.set(key, hash);
       this.onEvent?.({ type: 'pinned', tool: tool.name, hash });
       return { tool: tool.name, status: 'new', accepted: true, hash, pinnedHash: hash };
     }
@@ -138,11 +205,13 @@ export class ToolPinStore {
   }
 
   /** Split a tool list into accepted tools and refusals. */
-  filter<T extends ToolManifest>(tools: readonly T[]): { accepted: T[]; refused: ToolPinCheck[] } {
+  filter<T extends ToolManifest>(tools: readonly T[], server?: string): { accepted: T[]; refused: ToolPinCheck[] } {
     const accepted: T[] = [];
     const refused: ToolPinCheck[] = [];
-    for (const tool of tools) {
-      const result = this.check(tool);
+    const { single, duplicates } = splitDuplicates(tools);
+    for (const duplicate of duplicates) refused.push(this.refuse(duplicate));
+    for (const tool of single) {
+      const result = this.check(tool, server);
       if (result.accepted) accepted.push(tool);
       else refused.push(result);
     }
@@ -154,23 +223,24 @@ export class ToolPinStore {
    * re-approval after a change). Approve the hash you reviewed, never "whatever
    * the server sends now".
    */
-  approve(name: string, hash: string): void {
-    this.setPin(name, hash);
+  approve(name: string, hash: string, server?: string): void {
+    this.setPin(pinKey(name, server), hash);
     this.onEvent?.({ type: 'approved', tool: name, hash });
   }
 
   /** Remove a pin. Returns whether one existed. */
-  unpin(name: string): boolean {
-    const hash = this.pins.get(name);
+  unpin(name: string, server?: string): boolean {
+    const key = pinKey(name, server);
+    const hash = this.pins.get(key);
     if (hash === undefined) return false;
-    this.pins.delete(name);
+    this.pins.delete(key);
     this.onEvent?.({ type: 'unpinned', tool: name, hash });
     return true;
   }
 
   /** Whether `name` is currently pinned. */
-  isPinned(name: string): boolean {
-    return this.pins.has(name);
+  isPinned(name: string, server?: string): boolean {
+    return this.pins.has(pinKey(name, server));
   }
 
   /** Snapshot of all pins, suitable for persisting and passing back as `pins`. */
@@ -181,7 +251,7 @@ export class ToolPinStore {
   }
 
   private setPin(name: string, hash: string): void {
-    if (typeof name !== 'string' || !TOOL_NAME_RE.test(name)) throw new TypeError('ToolPinStore: invalid tool name');
+    if (typeof name !== 'string' || !PIN_KEY_RE.test(name)) throw new TypeError('ToolPinStore: invalid tool name');
     if (typeof hash !== 'string' || !HASH_RE.test(hash)) throw new TypeError('ToolPinStore: hash must be 64 lowercase hex characters');
     if (!this.pins.has(name) && this.pins.size >= this.maxTools) throw new RangeError('ToolPinStore: maxTools reached');
     this.pins.set(name, hash);
@@ -191,6 +261,23 @@ export class ToolPinStore {
     this.onEvent?.({ type: 'refused', tool: result.tool, hash: result.hash, status: result.status });
     return result;
   }
+}
+
+/**
+ * Tools whose name occurs once, and refusals for the others: nobody can tell
+ * which of two definitions a call would reach. An exact repetition is no problem.
+ */
+export function splitDuplicates<T extends ToolManifest>(tools: readonly T[]): { single: T[]; duplicates: ToolPinCheck[] } {
+  const byName = new Map<unknown, T[]>();
+  for (const tool of tools) byName.set(tool?.name, [...(byName.get(tool?.name) ?? []), tool].slice(0, 100));
+  const single: T[] = [];
+  const duplicates: ToolPinCheck[] = [];
+  for (const [name, same] of byName) {
+    const hashes = new Set(same.length === 1 ? [''] : same.map((t) => { try { return toolManifestHash(t); } catch { return Symbol('unreadable'); } }));
+    if (hashes.size === 1) single.push(same[0]);
+    else duplicates.push({ tool: String(name ?? '').slice(0, 256), status: 'duplicate', accepted: false, hash: '' });
+  }
+  return { single, duplicates };
 }
 
 // ============================================================================

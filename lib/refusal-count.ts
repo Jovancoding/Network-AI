@@ -85,7 +85,7 @@ export class RefusalCount {
   private entries(sessionId: string | undefined): Entry[] {
     if (this.file === null) return this.memory.filter((e) => e.sessionId === sessionId);
     const out: Entry[] = [];
-    for (const line of this.tail().split('\n')) {
+    for (const line of tailOf(this.file).split('\n')) {
       // Cheap first: other sessions and the entries after a call are not parsed.
       if (!line.includes('"PreToolUse"') || (sessionId !== undefined && !line.includes(JSON.stringify(sessionId)))) continue;
       try {
@@ -100,23 +100,24 @@ export class RefusalCount {
     }
     return out;
   }
+}
 
-  private tail(): string {
-    let fd: number;
-    try {
-      fd = openSync(this.file as string, 'r');
-    } catch {
-      return '';
-    }
-    try {
-      const { size } = fstatSync(fd);
-      const buffer = Buffer.alloc(Math.min(size, TAIL_BYTES));
-      const read = readSync(fd, buffer, 0, buffer.length, size - buffer.length);
-      return buffer.toString('utf8', 0, read);
-    } catch {
-      return '';
-    } finally {
-      closeSync(fd);
-    }
+/** The end of a log, or `''` when it cannot be read. */
+export function tailOf(file: string): string {
+  let fd: number;
+  try {
+    fd = openSync(file, 'r');
+  } catch {
+    return '';
+  }
+  try {
+    const { size } = fstatSync(fd);
+    const buffer = Buffer.alloc(Math.min(size, TAIL_BYTES));
+    const read = readSync(fd, buffer, 0, buffer.length, size - buffer.length);
+    return buffer.toString('utf8', 0, read);
+  } catch {
+    return '';
+  } finally {
+    closeSync(fd);
   }
 }

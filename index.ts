@@ -31,6 +31,7 @@ import type { IAgentAdapter, AgentPayload, AgentContext, AdapterConfig } from '.
 import { SharedBlackboard } from './lib/shared-blackboard';
 import { AuthGuardian, type JustificationMode } from './lib/auth-guardian';
 import { checkInstruction, injectionMessage, instructionProblem } from './lib/instruction-limit';
+import type { AgentFamily } from './lib/defence/agent-family';
 import type { ActionGovernor } from './lib/defence/blast-radius';
 import { checkMaterial, contextCheckOf, cautionReason, contextWarning, type ContextCheck, type MaterialResult } from './lib/task-material';
 import { cautionToPass, cautionSettingOf, noticedEntry, noticedResult, passCaution, runTask, suspiciousEntries, unwatched, type CautionSetting, type OnNoticed } from './lib/caution';
@@ -173,6 +174,11 @@ export class SwarmOrchestrator implements OpenClawSkill {
        * adapter registry asks it before each execution; give it to your own registry, and to `AgentRuntime`, yourself.
        */
       governor?: ActionGovernor;
+      /**
+       * List of running agents, for `QuarantineManager`, which then stops an agent together with everything it started.
+       * Used by the default adapter registry; give it to your own registry yourself.
+       */
+      family?: AgentFamily;
       /** Refuse to hand over work without a `requestId` from {@link SwarmOrchestrator.registerOriginalRequest} (default false) */
       requireOriginalRequest?: boolean;
       /**
@@ -215,7 +221,7 @@ export class SwarmOrchestrator implements OpenClawSkill {
       justificationMode: options?.justificationMode,
       ...(options?.governor ? { governor: options.governor } : {}),
     });
-    this.adapters = adapterRegistry ?? new AdapterRegistry(options?.governor ? { governor: options.governor } : undefined);
+    this.adapters = adapterRegistry ?? new AdapterRegistry({ ...(options?.governor ? { governor: options.governor } : {}), ...(options?.family ? { family: options.family } : {}) });
     this.taskDecomposer = new TaskDecomposer(this.blackboard, this.authGuardian, this.adapters, {
       systemToken: this.systemToken,
       injectionShield: this.injectionShield,
@@ -1406,6 +1412,8 @@ export { ContextComposer, estimateTokens, createSemanticMemoryRanker } from './l
 export type { ContextSource, RankedContextItem, ComposedContext, ComposeOptions, ContextComposerOptions, ScoreWeights, SemanticRanker, SemanticSearchLike, ExclusionReason, ExcludedItem } from './lib/context-composer';
 export { ContextMcpTools, CONTEXT_TOOL_DEFINITIONS } from './lib/mcp-tools-context';
 export type { ContextMcpToolsOptions } from './lib/mcp-tools-context';
+export { PersonMcpTools, PERSON_TOOL_DEFINITIONS } from './lib/mcp-tools-person';
+export type { PersonMcpToolsOptions } from './lib/mcp-tools-person';
 // ASI Strict Mode — opt-in controls for highly capable agents (ASI_STRICT_MODE=audit|enforce)
 export * from './lib/asi';
 // Perpetual Runtime — long-running agents under operator-signed, renewable leases (opt-in)
@@ -1941,6 +1949,8 @@ export function createSwarmOrchestrator(config?: Partial<typeof CONFIG> & {
   justificationMode?: JustificationMode;
   /** See the option of the same name of {@link SwarmOrchestrator} */
   governor?: ActionGovernor;
+  /** See the option of the same name of {@link SwarmOrchestrator} */
+  family?: AgentFamily;
   requireOriginalRequest?: boolean;
   /** See the option of the same name of {@link SwarmOrchestrator} */
   contextCheck?: ContextCheck;
@@ -1953,10 +1963,10 @@ export function createSwarmOrchestrator(config?: Partial<typeof CONFIG> & {
     throw new ValidationError('config must be a plain object');
   }
   if (config) {
-    const { adapters: adapterList, adapterRegistry, trustLevels, resourceProfiles, validationConfig, qualityThreshold, aiReviewCallback, justificationMode, governor, requireOriginalRequest, contextCheck, caution, checkedTexts, ...rest } = config;
+    const { adapters: adapterList, adapterRegistry, trustLevels, resourceProfiles, validationConfig, qualityThreshold, aiReviewCallback, justificationMode, governor, family, requireOriginalRequest, contextCheck, caution, checkedTexts, ...rest } = config;
     Object.assign(CONFIG, rest);
 
-    const registry = adapterRegistry ?? new AdapterRegistry(governor ? { governor } : undefined);
+    const registry = adapterRegistry ?? new AdapterRegistry({ ...(governor ? { governor } : {}), ...(family ? { family } : {}) });
     const orchestrator = new SwarmOrchestrator(undefined, registry, {
       trustLevels,
       resourceProfiles,

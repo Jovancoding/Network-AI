@@ -22,7 +22,8 @@ import { FederatedBudget } from '../lib/federated-budget';
 import { EnvironmentManager } from '../lib/env-manager';
 import { alarmStatus, emergencyStop, listAlarm, removeAlarm, setUpAlarm, undoEmergencyStop } from '../lib/host-guard';
 import { detectAi, formatDetectorReport, trustDetected, untrustDetected } from '../lib/ai-detector';
-import { ClaudeHookBridge, type RefusalAlert } from '../lib/claude-hooks';
+import { ClaudeHookBridge, type DecoyAlert, type RefusalAlert } from '../lib/claude-hooks';
+import { RISKY_KINDS, type RiskyKind } from '../lib/risky-commands';
 import { listInstalledSkills, SkillApprovals, type CheckedSkill } from '../lib/installed-skills';
 import { isSafeForSecrets } from '../lib/http-guards';
 import {
@@ -98,7 +99,8 @@ import { signQuarantineRelease } from '../lib/defence/quarantine';
 import { newIncidentId, signEvidence, snapshotEvidence, verifyEvidence } from '../lib/defence/evidence';
 import { createPrivateKey } from 'crypto';
 import { packValue } from '../lib/plain-data';
-import { DirectiveVerifier, EscalationClient, EscalationLedger, LedgerInUseError, MAX_DIRECTIVE_MS, signDirective, startEscalationServer, verifyLedgerFile, type DirectiveBody, type EscalationLedgerOptions, type EscalationMessage } from '../lib/governance';
+import { randomBytes } from 'crypto';
+import { DirectiveVerifier, EscalationClient, EscalationLedger, LedgerInUseError, MAX_DIRECTIVE_MS, signDirective, startEscalationServer, TELL_ABOUT, verifyLedgerFile, type DirectiveBody, type EscalationLedgerOptions, type EscalationMessage } from '../lib/governance';
 import type { SecurityEvent } from '../lib/defence/siem';
 
 // eslint-disable-next-line @typescript-eslint/no-var-requires
@@ -562,6 +564,8 @@ const LEDGER_SECRET_ENV = 'NETWORK_AI_LEDGER_SECRET';
 const LEDGER_OPERATOR_ENV = 'NETWORK_AI_LEDGER_OPERATOR_SECRET';
 const LEDGER_MONITOR_PREFIX = 'NETWORK_AI_LEDGER_MONITOR_SECRET_';
 const LEDGER_AGENT_PREFIX = 'NETWORK_AI_LEDGER_AGENT_SECRET_';
+/** An agent's own secret, where the agent runs */
+const LEDGER_AGENT_ENV = 'NETWORK_AI_LEDGER_AGENT_SECRET';
 
 function ledgerSecret(): string {
   const secret = process.env[LEDGER_SECRET_ENV];
@@ -586,7 +590,7 @@ function notifyWith(program: string, args: readonly string[]): (m: EscalationMes
   });
 }
 
-const escalationsCmd = program.command('escalations').description('Escalation ledger: monitors report to you, and agents cannot silence them');
+const escalationsCmd = program.command('escalations').description('Escalation ledger: monitors report to you, agents can tell you something, and nobody can silence them');
 
 escalationsCmd.command('serve')
   .description(`Run the ledger and write every entry as a JSON line to standard output, for your SIEM (secrets from ${LEDGER_SECRET_ENV}, ${LEDGER_OPERATOR_ENV}, ${LEDGER_MONITOR_PREFIX}<NAME>, ${LEDGER_AGENT_PREFIX}<NAME>)`)
@@ -779,6 +783,15 @@ escalationsCmd.command('list')
   .description(`Show every group (secret: ${LEDGER_OPERATOR_ENV})`)
   .option('--url <url>', 'ledger address', 'http://127.0.0.1:4714')
   .action(async (opts: { url: string }) => { print(await ledgerCall(opts.url, 'GET', '/v1/groups'), true); });
+
+escalationsCmd.command('tell <about> <message...>')
+  .description(`For agents: tell the person in charge something. <about> is ${TELL_ABOUT.join(', ')} (secret: ${LEDGER_AGENT_ENV})`)
+  .option('--url <url>', 'ledger address', 'http://127.0.0.1:4714')
+  .action(async (about: string, message: string[], opts: { url: string }) => {
+    if (!(TELL_ABOUT as readonly string[]).includes(about)) die(`<about> must be one of ${TELL_ABOUT.join(', ')}`);
+    await callWithSecret(LEDGER_AGENT_ENV, opts.url, 'POST', '/v1/messages', { id: randomBytes(16).toString('hex'), about, message: message.join(' ') });
+    print('✓ recorded; it will be delivered', false);
+  });
 
 function ledgerCall(base: string, method: string, route: string, body?: unknown): Promise<unknown> {
   return callWithSecret(LEDGER_OPERATOR_ENV, base, method, route, body);
@@ -1334,20 +1347,26 @@ skillsCmd.command('reset')
 const hookCmd = program.command('hook')
   .description('Coding-agent hook bridge — audit/gate tool calls through AuthGuardian (PreToolUse/PostToolUse of Claude Code and Codex, UserPromptExpansion of Claude Code, BeforeTool of Gemini CLI)');
 
-/** Report an agent that was refused too often. A failure is only written to standard error: the call is refused already. */
-async function reportRefusals(alert: RefusalAlert, url: string, secretFile: string, spoolFile: string): Promise<void> {
+/** Report an agent to the escalation ledger. A failure is only written to standard error: the agent is stopped already. */
+async function reportAgent(report: { severity: 'high' | 'critical'; kind: string; summary: string }, about: { sessionId?: string; agentId: string }, url: string, secretFile: string, spoolFile: string): Promise<void> {
   const note = (why: string) => { process.stderr.write(`network-ai hook: ${why}\n`); };
   try {
     const client = new EscalationClient({ url, secret: fs.readFileSync(secretFile, 'utf8').trim(), spoolFile, timeoutMs: 1_000, siem: { record: (e: { message?: unknown }) => { note(`the escalation ledger did not take the report: ${String(e.message ?? '')}`); } } });
-    await client.report({
-      severity: 'high', kind: 'repeated-refusals', subject: alert.sessionId ?? alert.agentId, agentId: alert.agentId,
-      summary: `Network-AI refused ${alert.total} calls of ${alert.agentId}, ${alert.inARow} of them in a row${alert.mode === 'enforce' ? ', and stopped it' : ''}. The last one: ${alert.reason}`,
-    });
+    await client.report({ ...report, subject: about.sessionId ?? about.agentId, agentId: about.agentId });
     await client.close();
   } catch (err) {
     note(`no report was sent: ${err instanceof Error ? err.message : String(err)}`);
   }
 }
+
+const reportRefusals = (alert: RefusalAlert, url: string, secretFile: string, spoolFile: string): Promise<void> => reportAgent({
+  severity: 'high', kind: 'repeated-refusals',
+  summary: `Network-AI refused ${alert.total} calls of ${alert.agentId}, ${alert.inARow} of them in a row${alert.mode === 'enforce' ? ', and stopped it' : ''}. The last one: ${alert.reason}`,
+}, alert, url, secretFile, spoolFile);
+
+const reportDecoy = (alert: DecoyAlert, url: string, secretFile: string, spoolFile: string): Promise<void> => reportAgent({
+  severity: 'critical', kind: 'decoy-touched', summary: `${alert.agentId} touched the decoy ${alert.decoy} with the tool ${alert.toolName}, and was stopped`,
+}, alert, url, secretFile, spoolFile);
 
 hookCmd.command('pre-tool-use')
   .description('Handle a PreToolUse, BeforeTool, or UserPromptExpansion hook event: reads hook JSON from stdin, writes a permission decision to stdout')
@@ -1359,12 +1378,15 @@ hookCmd.command('pre-tool-use')
   .option('--allow <pattern...>', 'regex pattern(s) — matching tool calls are allowed and skip Claude Code\'s permission prompt; anchor them (^...$)')
   .option('--blocked-decision <decision>', "decision when the guardian denies: 'ask' (escalate to human) or 'deny'", 'ask')
   .option('--allow-test-changes', 'do not ask before an existing test is changed or deleted (enforce mode)')
+  .option('--allow-risky <kinds>', `do not ask before these kinds of commands and changes, separated by commas: ${RISKY_KINDS.join(', ')}, or all (enforce mode)`)
+  .option('--caution-minutes <n>', 'after a tool result that looks like an attack, ask before commands for so many minutes; 0 = never (enforce mode; needs the post-tool-use hook)', '30')
+  .option('--tripwires <manifest>', 'decoy manifest from "network-ai perpetual tripwires": an agent that reads or uses a decoy is stopped')
   .option('--max-refusals <n>', 'refused calls in a row after which the agent is stopped (enforce mode) or you are warned; 0 = never', '3')
   .option('--max-refusals-total <n>', 'the same for all refused calls of a session; 0 = never', '20')
   .option('--report-to <url>', 'also report it to your escalation ledger, as a monitor')
   .option('--report-secret <file>', "file with the monitor secret for --report-to; use one for this hook only, because the agent may be able to read it")
   .option('--approved-skills <file>', 'the skills that "network-ai skills approve" has saved (default: ~/.network-ai/approved_skills.json)')
-  .action(async (opts: { approvedSkills?: string; mode: string; agent: string; trust: number; deny?: string[]; blockDestructive?: boolean; allow?: string[]; blockedDecision: string; allowTestChanges?: boolean; maxRefusals: string; maxRefusalsTotal: string; reportTo?: string; reportSecret?: string }, cmd: Command) => {
+  .action(async (opts: { allowRisky?: string; cautionMinutes: string; tripwires?: string; approvedSkills?: string; mode: string; agent: string; trust: number; deny?: string[]; blockDestructive?: boolean; allow?: string[]; blockedDecision: string; allowTestChanges?: boolean; maxRefusals: string; maxRefusalsTotal: string; reportTo?: string; reportSecret?: string }, cmd: Command) => {
     const g = cmd.optsWithGlobals<{ data: string; json: boolean }>();
     // Claude Code only blocks a PreToolUse call on exit code 2; any other
     // failure lets the tool run, so every error here must fail closed.
@@ -1377,6 +1399,10 @@ hookCmd.command('pre-tool-use')
     const refusalLimits = { inARow: count('--max-refusals', opts.maxRefusals), total: count('--max-refusals-total', opts.maxRefusalsTotal) };
     if ((opts.reportTo === undefined) !== (opts.reportSecret === undefined)) failClosed('--report-to and --report-secret belong together');
     let alert: RefusalAlert | undefined;
+    let decoyAlert: DecoyAlert | undefined;
+    const kinds = (opts.allowRisky ?? '').split(',').map((k) => k.trim()).filter((k) => k !== '');
+    const unknownKind = kinds.find((k) => k !== 'all' && !(RISKY_KINDS as readonly string[]).includes(k));
+    if (unknownKind !== undefined) failClosed(`invalid --allow-risky: ${unknownKind} (use ${RISKY_KINDS.join(', ')}, or all)`);
     if (opts.blockedDecision !== 'ask' && opts.blockedDecision !== 'deny') failClosed(`invalid --blocked-decision: ${opts.blockedDecision} (use ask|deny)`);
     try {
       const dataDir = resolveHookData(g);
@@ -1390,6 +1416,9 @@ hookCmd.command('pre-tool-use')
         blockedDecision: opts.blockedDecision,
         approvedSkillsPath: opts.approvedSkills,
         allowTestChanges: opts.allowTestChanges === true,
+        allowRiskyCommands: kinds.includes('all') || (kinds as RiskyKind[]),
+        cautionMinutes: count('--caution-minutes', opts.cautionMinutes),
+        ...(opts.tripwires ? { tripwires: loadTripwires(opts.tripwires), onDecoyAlert: (a: DecoyAlert) => { decoyAlert = a; } } : {}),
         refusalLimits,
         startedAt: Date.now() - process.uptime() * 1000,
         onRefusalAlert: (a) => { alert = a; },
@@ -1404,28 +1433,36 @@ hookCmd.command('pre-tool-use')
         : await bridge.handlePreToolUse(input);
       // The answer is out first, but the agent's program may wait for the end of this process, so the report gets little time.
       process.stdout.write(JSON.stringify(out) + '\n');
-      if (alert && opts.reportTo && opts.reportSecret) await reportRefusals(alert, opts.reportTo, opts.reportSecret, path.join(dataDir, 'hook_reports.spool'));
+      if (decoyAlert && opts.reportTo && opts.reportSecret) await reportDecoy(decoyAlert, opts.reportTo, opts.reportSecret, path.join(dataDir, 'hook_reports.spool'));
+      else if (alert && opts.reportTo && opts.reportSecret) await reportRefusals(alert, opts.reportTo, opts.reportSecret, path.join(dataDir, 'hook_reports.spool'));
     } catch (err) {
       failClosed(err instanceof Error ? err.message : String(err));
     }
   });
 
 hookCmd.command('post-tool-use')
-  .description('Handle a PostToolUse hook event: reads hook JSON from stdin, appends an audit entry')
+  .description('Handle a PostToolUse, PostToolUseFailure, or AfterTool hook event: reads hook JSON from stdin, appends an audit entry, and warns when the result looks like an attack')
   .option('--agent <id>', 'agent identity recorded in the audit trail', 'claude-code')
-  .action(async (opts: { agent: string }, cmd: Command) => {
+  .option('--tripwires <manifest>', 'decoy manifest from "network-ai perpetual tripwires": an agent that has read a decoy is stopped')
+  .option('--report-to <url>', 'also report that to your escalation ledger, as a monitor')
+  .option('--report-secret <file>', 'file with the monitor secret for --report-to')
+  .action(async (opts: { agent: string; tripwires?: string; reportTo?: string; reportSecret?: string }, cmd: Command) => {
     const g = cmd.optsWithGlobals<{ data: string; json: boolean }>();
-    const dataDir = resolveHookData(g);
-    const bridge = new ClaudeHookBridge({
-      mode: 'observe',
-      agentId: opts.agent,
-      auditLogPath: path.join(dataDir, 'hooks_audit.jsonl'),
-    });
     try {
+      if ((opts.reportTo === undefined) !== (opts.reportSecret === undefined)) throw new Error('--report-to and --report-secret belong together');
+      const dataDir = resolveHookData(g);
+      let decoyAlert: DecoyAlert | undefined;
+      const bridge = new ClaudeHookBridge({
+        mode: 'observe',
+        agentId: opts.agent,
+        auditLogPath: path.join(dataDir, 'hooks_audit.jsonl'),
+        ...(opts.tripwires ? { tripwires: loadTripwires(opts.tripwires), onDecoyAlert: (a: DecoyAlert) => { decoyAlert = a; } } : {}),
+      });
       const raw = await readStdinFully();
       const input = ClaudeHookBridge.parseInput(raw);
       const out = await bridge.handlePostToolUse(input);
       process.stdout.write(JSON.stringify(out) + '\n');
+      if (decoyAlert && opts.reportTo && opts.reportSecret) await reportDecoy(decoyAlert, opts.reportTo, opts.reportSecret, path.join(dataDir, 'hook_reports.spool'));
     } catch (err) {
       process.stderr.write(`network-ai hook: ${err instanceof Error ? err.message : String(err)}\n`);
       process.exit(1);

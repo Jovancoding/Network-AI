@@ -20,7 +20,7 @@ import { dirname, resolve } from 'path';
 import { isLoopbackHost } from '../http-guards';
 import type { SecurityEvent } from '../defence/siem';
 import { bearerToken, createHardenedServer, matchesSecret, parseJsonObject, parseRequestTarget, readRequestBody, RequestBodyTooLargeError, secretDigest } from '../server-guards';
-import { EscalationQuotaError, EscalationRefusedError, UnknownGroupError, type EscalationCaller, type EscalationEvidence, type EscalationLedger, type EscalationRaise, type EscalationReport } from './escalation-ledger';
+import { EscalationQuotaError, EscalationRefusedError, UnknownGroupError, type EscalationCaller, type EscalationEvidence, type EscalationLedger, type EscalationRaise, type EscalationReport, type EscalationTell } from './escalation-ledger';
 
 const NAME = /^[A-Za-z0-9_.:@-]{1,128}$/;
 const MAX_BODY = 64 * 1024;
@@ -119,6 +119,7 @@ export function escalationHandler(ledger: EscalationLedger, options: EscalationS
       if (target.path === '/v1/directives') return caller.role === 'operator' ? send(res, 200, { directive: ledger.applyDirective(body) }) : send(res, 403, { error: 'forbidden' });
       if (caller.role === 'operator') return send(res, 403, { error: 'forbidden' });
       if (target.path === '/v1/reports') return send(res, 200, ledger.report(caller, body as unknown as EscalationReport));
+      if (target.path === '/v1/messages') return send(res, 200, ledger.tell(caller, body as unknown as EscalationTell));
       if (target.path === '/v1/evidence') return send(res, 200, ledger.addEvidence(caller, body as unknown as EscalationEvidence));
       if (target.path === '/v1/raise') return send(res, 200, ledger.raise(caller, body as unknown as EscalationRaise));
       return send(res, 404, { error: 'not found' });
@@ -149,7 +150,9 @@ function send(res: ServerResponse, status: number, body: unknown): void {
 
 // ── Client ───────────────────────────────────────────────────────────────────
 
-type Route = 'reports' | 'evidence' | 'raise';
+type Route = 'reports' | 'messages' | 'evidence' | 'raise';
+/** Routes that open a group; the others refer to one */
+const opens = (route: Route): boolean => route === 'reports' || route === 'messages';
 const UNKNOWN_GROUP = 'unknown escalation group';
 interface Queued { route: Route; body: Record<string, unknown> & { id: string } }
 
@@ -237,6 +240,11 @@ export class EscalationClient {
     return this.deliver('reports', { ...report, summary: shorten(report.summary, 2_000), subject: shorten(report.subject, 256) });
   }
 
+  /** Tell a person something, as an agent. A message that is too long is shortened. */
+  tell(message: Omit<EscalationTell, 'id'> & { id?: string }): Promise<EscalationReceipt> {
+    return this.deliver('messages', { ...message, message: shorten(message.message, 1_900) });
+  }
+
   /** Add evidence to a group. */
   addEvidence(evidence: Omit<EscalationEvidence, 'id'> & { id?: string }): Promise<EscalationReceipt> {
     return this.deliver('evidence', { ...evidence, note: shorten(evidence.note, 2_000) });
@@ -291,7 +299,7 @@ export class EscalationClient {
       kept = err ?? new Error('unknown');
     }
     // Evidence about a report that is itself still waiting has to come after it.
-    const after = route !== 'reports' && this.waiting.size > 0;
+    const after = !opens(route) && this.waiting.size > 0;
     this.waiting.set(id, q);
     if (after) {
       await this.flush();
@@ -313,7 +321,7 @@ export class EscalationClient {
 
   private async flushAll(): Promise<number> {
     // Reports before what refers to them, and critical ones first.
-    const place = (q: Queued): number => (q.body['severity'] === 'critical' ? 0 : 2) + (q.route === 'reports' ? 0 : 1);
+    const place = (q: Queued): number => (q.body['severity'] === 'critical' ? 0 : 2) + (opens(q.route) ? 0 : 1);
     let failed = 0;
     let silent = 0;
     for (const q of [...this.waiting.values()].sort((a, b) => place(a) - place(b))) {
@@ -342,7 +350,7 @@ export class EscalationClient {
         if (again.kind !== 'refused') r = again;
       }
       // Its report may be one of those that still wait.
-      if (r.kind === 'refused' && r.reason === UNKNOWN_GROUP && [...this.waiting.values()].some((x) => x.route === 'reports')) r = { kind: 'later', reason: r.reason };
+      if (r.kind === 'refused' && r.reason === UNKNOWN_GROUP && [...this.waiting.values()].some((x) => opens(x.route))) r = { kind: 'later', reason: r.reason };
       if (r.kind === 'recorded') {
         this.settle(id);
         if (this.waiting.size === 0) this.troubled = false;
@@ -409,7 +417,7 @@ export class EscalationClient {
       try {
         const q = JSON.parse(l) as Partial<Queued> & { done?: string };
         if (typeof q.done === 'string') this.waiting.delete(q.done);
-        else if ((q.route === 'reports' || q.route === 'evidence' || q.route === 'raise') && typeof q.body?.id === 'string') this.waiting.set(q.body.id, q as Queued);
+        else if ((q.route === 'reports' || q.route === 'messages' || q.route === 'evidence' || q.route === 'raise') && typeof q.body?.id === 'string') this.waiting.set(q.body.id, q as Queued);
       } catch {
         // The last line of a crash; its report was never confirmed as kept.
       }
@@ -436,7 +444,7 @@ export class EscalationClient {
     try {
       this.options.siem.record({
         time: Date.now(), source: 'escalation-client', type, severity: 'critical', message, outcome: 'failure',
-        ...(q ? { details: { id: q.body.id, route: q.route, ...(kind ? { kind, subject, severity, summary: String(summary).slice(0, 500) } : {}) } } : {}),
+        ...(q ? { details: { id: q.body.id, route: q.route, ...(kind ? { kind, subject, severity, summary: String(summary).slice(0, 500) } : {}), ...(q.route === 'messages' ? { about: q.body['about'], message: String(q.body['message']).slice(0, 500) } : {}) } } : {}),
       });
     } catch {
       // Nobody else is left to tell; the report itself is still handled by the caller.

@@ -271,7 +271,7 @@ const client = new SwarmTransportClient({ url: 'https://bob:4000', channel, serv
 
 ### 🚨 Active defence (opt-in)
 
-Assume an agent will be compromised, then limit what it can do and how fast you notice. One `BlastRadiusGovernor` sits at every choke point (egress proxy, `AgentRuntime`, `LockedBlackboard`, `AgentChannel`, `AdapterRegistry`) and caps each agent's actions per minute, distinct secrets, resources and destinations, and bytes sent out. `DetectionEngine` watches for exfiltration, unusual destinations, credentials outside the plan, injected messages, and probing; in `enforce` mode it refuses the action and calls `QuarantineManager`, which revokes the agent's lease and directory card, blocks its egress, ends the programs it runs through `AgentRuntime` (`runtime` option), and can freeze its process. Release needs an operator signature. Agents hold short-lived capability handles instead of credentials (`CapabilityStore`), MCP tools are pinned by hash and their results scanned (`ToolPinStore`, `scanToolResult`), MCP servers launch only from an allowlist (`McpServerAllowList`), and security events stream to your SIEM as OCSF, CEF, syslog, or OTLP (`SiemSink`).
+Assume an agent will be compromised, then limit what it can do and how fast you notice. One `BlastRadiusGovernor` sits at every choke point (egress proxy, `AgentRuntime`, `LockedBlackboard`, `AgentChannel`, `AdapterRegistry`) and caps each agent's actions per minute, distinct secrets, resources and destinations, and bytes sent out. `DetectionEngine` watches for exfiltration, unusual destinations, credentials outside the plan, injected messages, and probing; in `enforce` mode it refuses the action and calls `QuarantineManager`, which revokes the agent's lease and directory card, blocks its egress, ends the programs it runs through `AgentRuntime` (`runtime` option), and can freeze its process. With an `AgentFamily` (`family` option), it does the same to every agent that this one started, and `quarantine.drill()` is a practice run. Release needs an operator signature. Agents hold short-lived capability handles instead of credentials (`CapabilityStore`), MCP tools are pinned by hash and their results scanned (`ToolPinStore`, `scanToolResult`), MCP servers launch only from an allowlist (`McpServerAllowList`), and security events stream to your SIEM as OCSF, CEF, syslog, or OTLP (`SiemSink`).
 
 ```bash
 network-ai incident contain <runId>                          # revoke the run's lease at the authority
@@ -521,6 +521,7 @@ npx -y -p network-ai@11.0.1 network-ai-server --port 3001 --agents-file agents.j
 - Names have up to 64 letters, digits, `_`, or `-`.
 - `tools` limits what an agent can list and call. Without it the agent can use every tool, including `config_set`, `budget_reset`, and `agent_stop`, so set it for agents that should only work.
 - `--agents-file` replaces the shared secret; the server does not start with both. Keep the file where agents cannot write.
+- With `--tell-ledger <url>`, agents get the tool `tell_person`: they can say that something is wrong, that a task cannot be finished, or that they need a decision. [How to use it](docs/governance.md#when-an-agent-wants-to-tell-you-something). An agent with a `tools` list needs `tell_person` in it.
 - With `--influence <file>` (from 9.0) the server also records which agent read what. You can then quarantine an agent, and work based on what it wrote is refused: [how to use it](docs/governance.md#on-network-ai-server).
 - Over stdio, use `--stdio --agent researcher --agent-tools blackboard_read,blackboard_write`. This helps only if the agent cannot change the command that starts the server.
 - In TypeScript, pass `agents` instead of `secret` to `McpSseServer` or `McpStreamableServer`. Resources and prompts that you register there are open to every agent.
@@ -559,7 +560,7 @@ Validate locally with `claude plugin validate ./plugins/network-ai` and `claude 
 {
   "hooks": {
     "PreToolUse": [{
-      "matcher": "^(Bash|PowerShell|Monitor|Write|Edit|MultiEdit|NotebookEdit|Skill|WebFetch|WebSearch|mcp__.*)$",
+      "matcher": "^(Bash|PowerShell|Monitor|Read|Grep|Write|Edit|MultiEdit|NotebookEdit|Skill|WebFetch|WebSearch|mcp__.*)$",
       "hooks": [{ "type": "command",
                   "command": "npx -y -p network-ai@11.0.1 network-ai hook pre-tool-use --mode enforce" }]
     }],
@@ -567,6 +568,12 @@ Validate locally with `claude plugin validate ./plugins/network-ai` and `claude 
     "UserPromptExpansion": [{
       "hooks": [{ "type": "command",
                   "command": "npx -y -p network-ai@11.0.1 network-ai hook pre-tool-use --mode enforce" }]
+    }],
+    // What the tools give the agent; the same for "PostToolUseFailure"
+    "PostToolUse": [{
+      "matcher": "*",
+      "hooks": [{ "type": "command",
+                  "command": "npx -y -p network-ai@11.0.1 network-ai hook post-tool-use" }]
     }]
   }
 }
@@ -593,6 +600,9 @@ network-ai skills reset            # forget every approval
 
 - **Agents without a hook.** In both modes it refuses a command that starts Claude Code, Codex, or Gemini CLI in a way that skips the hooks, such as `claude --bare`, `CLAUDE_CODE_SIMPLE=1`, another `CLAUDE_CONFIG_DIR`, or `codex features disable hooks`. A plain `claude -p "..."` is fine. It cannot see a start that is hidden in a script, and it does not check whether you set up the hook in the other program or folder: put the hook in your user settings to cover every project.
 - **Changed tests.** In enforce mode it asks before an existing test, or the settings of a test program, is changed, moved, or deleted, because an agent can also make a test pass by weakening it. New tests are free. It reads the text of commands, so it does not see every way: a script, `git apply`, or `rm -rf src` with tests inside is not noticed. Codex and Gemini CLI cannot ask, so there the call is refused. `--allow-test-changes` switches this off.
+- **Results that look like an attack.** A web page, a file, or the answer of a tool can hold orders for your agent. The `post-tool-use` hook looks for them, tells the agent not to follow them, and tells you. In enforce mode, commands, MCP tools that do more than read, and long web addresses then ask you for 30 minutes (`--caution-minutes`, `0` switches it off). An `--allow` pattern still decides. It knows common wordings in English and a few in Serbian, Spanish, Portuguese, Italian, French, and German; an attack in other words gets through. With Codex and Gemini CLI, the question becomes a refusal, which also counts for the limit below. The warning was tried with Claude Code; for the other two it follows their documentation.
+- **Risky commands.** In enforce mode it asks before a command or change that can hide traces (`git reflog expire`, `history -c`), skips checks (`git commit --no-verify`, or a new `core.hooksPath`), stops a security program, keeps something running after the agent has stopped (`nohup`, `crontab`, `.bashrc`), runs text straight from the internet or from another AI model (`curl ... | sh`), reads keys or passwords (`.env`, `~/.ssh`), opens a way in from the internet (`ngrok`, `ssh -R`), or changes your build server (`.github/workflows`). An `--allow` pattern does not skip this. `--allow-risky keeps-running,change-ci` allows kinds, and `--allow-risky all` switches it off. Reading keys with `Read` or `Grep` is only seen when both are in the matcher, as above.
+- **Decoys.** `network-ai perpetual tripwires` writes files with made-up keys. With `--tripwires <manifest>` on both hooks, an agent that reads or uses one is stopped at once, in both modes, and every later call of that turn is refused (with Gemini CLI: for 10 minutes). Keep the manifest where the agent does not find it. A search of the agent through all files can touch a decoy as well.
 - **Repeated refusals.** After 3 refusals in a row, or 20 in a session, the agent is stopped in enforce mode, and you are warned in observe mode. See [docs/governance.md](docs/governance.md#when-the-hook-refuses-an-agent-again-and-again).
 
 ---

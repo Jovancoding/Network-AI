@@ -94,7 +94,7 @@ function asJson(value: unknown): string {
 }
 
 /** `plain` without long encoded data, which would use up what is checked. */
-function withoutEncoded(plain: unknown): unknown {
+export function withoutEncoded(plain: unknown): unknown {
   if (typeof plain === 'string') return ENCODED.test(plain) ? '' : plain;
   if (Array.isArray(plain)) return plain.length > 1_000 && plain.every((v) => typeof v === 'number') ? [] : plain.map(withoutEncoded);
   if (plain === null || typeof plain !== 'object') return plain;

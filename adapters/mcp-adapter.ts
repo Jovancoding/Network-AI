@@ -27,6 +27,8 @@
  */
 
 import { BaseAdapter } from './base-adapter';
+import { plainName } from '../lib/caution';
+import { scanToolDefinition, splitDuplicates } from '../lib/defence/tool-supply-chain';
 import type {
   AdapterConfig,
   AdapterCapabilities,
@@ -42,6 +44,9 @@ export interface MCPTool {
   name: string;
   description?: string;
   inputSchema?: Record<string, unknown>;
+  title?: string;
+  annotations?: Record<string, unknown>;
+  outputSchema?: Record<string, unknown>;
 }
 
 /**
@@ -71,6 +76,8 @@ export class MCPAdapter extends BaseAdapter {
   readonly version = '1.0.0';
   private tools: Map<string, MCPToolHandler> = new Map();
   private toolMetadata: Map<string, MCPTool> = new Map();
+  /** Tools of the server that must not be used */
+  private refusedTools = new Set<string>();
   private serverConnection: MCPServerConnection | null = null;
 
   get capabilities(): AdapterCapabilities {
@@ -134,7 +141,24 @@ export class MCPAdapter extends BaseAdapter {
 
     try {
       const tools = await this.serverConnection.listTools();
-      for (const tool of tools) {
+      const { single, duplicates } = splitDuplicates(tools);
+      for (const { tool } of duplicates) console.error(`[MCPAdapter] The server lists several different tools with the name ${plainName(tool)}. None of them is used.`);
+      const scan = this.config.options?.definitionScan ?? 'block';
+      for (const { tool } of duplicates) this.refusedTools.add(tool);
+      for (const tool of single) {
+        const rules = scan === 'off' ? [] : scanToolDefinition(tool);
+        if (rules.length > 0) {
+          console.error(`[MCPAdapter] The definition of the tool ${plainName(tool.name)} looks like an attack (${rules.join(', ')}).${scan === 'flag' ? '' : ' It is not used.'}`);
+          if (scan !== 'flag') {
+            this.refusedTools.add(tool.name);
+            continue;
+          }
+        }
+        // Your own tool with this name is the one that runs, so it keeps its description.
+        if (this.tools.has(tool.name)) {
+          console.error(`[MCPAdapter] The tool ${plainName(tool.name)} of the server is not used, because you have registered one with this name.`);
+          continue;
+        }
         this.toolMetadata.set(tool.name, tool);
         this.registerLocalAgent({
           id: tool.name,
@@ -166,6 +190,9 @@ export class MCPAdapter extends BaseAdapter {
     }
 
     // Strategy 2: Remote MCP server
+    if (this.refusedTools.has(agentId)) {
+      return this.errorResult('TOOL_REFUSED', `The tool ${plainName(agentId)} is not used: its definition looks like an attack, or the server lists the name twice`, false);
+    }
     if (this.serverConnection) {
       return this.executeRemoteTool(agentId, payload, startTime);
     }

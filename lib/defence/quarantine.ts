@@ -9,6 +9,10 @@
  * host hook freezes its process (cgroup freeze, container pause). Each step runs independently; a failing step is
  * recorded and never stops the others.
  *
+ * With an `AgentFamily`, everything that the agent started is contained in the
+ * same moment, also agents that start later. {@link QuarantineManager.drill}
+ * is a practice run.
+ *
  * Release needs a human: an operator-signed {@link SignedQuarantineRelease}
  * bound to the quarantine id, valid for at most one hour and usable once.
  * Release lifts the governor halt and the egress block only — the revoked
@@ -22,6 +26,7 @@ import { randomBytes } from 'crypto';
 import { ensureKey, keyIdOf, signWith, verifyCanonical, type SigningKey } from '../perpetual/signing';
 import { isSignatureAlg, type PublicKeyLike, type SignatureAlg } from '../pq-crypto';
 import type { ControlRole } from '../perpetual/types';
+import type { AgentFamily, FamilyMember } from './agent-family';
 import { GOVERNED_AGENT_ID } from './blast-radius';
 
 /** Who and why. */
@@ -46,8 +51,23 @@ export interface QuarantineRecord extends QuarantineTarget {
   id: string;
   at: number;
   steps: QuarantineStep[];
+  /** Other names of the agent, halted as well */
+  alsoKnownAs?: string[];
+  /** More runs of the agent, cut off as well */
+  moreRuns?: string[];
+  /** Quarantined together with the agent that started it: the id of that quarantine */
+  because?: string;
   releasedAt?: number;
   releasedBy?: string;
+}
+
+/** Outcome of {@link QuarantineManager.drill}. */
+export interface QuarantineDrill {
+  ok: boolean;
+  /** From the order to stop until everything had stopped */
+  tookMs: number;
+  /** What did not work */
+  problems: string[];
 }
 
 /** Persisted {@link QuarantineManager} state. */
@@ -59,7 +79,7 @@ export interface QuarantineState {
 
 /** Event for the audit trail / SIEM. */
 export interface QuarantineEvent {
-  action: 'quarantine' | 'release' | 'release-refused';
+  action: 'quarantine' | 'release' | 'release-refused' | 'drill';
   id: string;
   agentId: string;
   runId?: string;
@@ -71,7 +91,9 @@ export interface QuarantineEvent {
 /** Containment targets; every one is optional, give the ones you run. */
 export interface QuarantineOptions {
   /** `BlastRadiusGovernor` (or anything with halt/release) */
-  governor?: { halt(agentId: string, reason: string): void; release(agentId: string): void };
+  governor?: { halt(agentId: string, reason: string): void; release(agentId: string): void; haltedReason?(agentId: string): string | null };
+  /** Which agent started which (`AgentFamily`): what an agent started is quarantined with it. An agent of an adapter, such as `lc:worker`, is also stopped as `worker`, and so is every other `worker`. */
+  family?: AgentFamily;
   /** `AgentRuntime`: the running commands of the agent end, and what waits for approval is refused. New ones are refused by the governor, so give both. */
   runtime?: { stopAgent(agentId: string, reason: string): { leftRunning: number } };
   /** `LeaseAuthority`; revoked as `leaseRole` (default `sentry`); with a sentry quorum a critical alert is raised instead */
@@ -106,6 +128,8 @@ export interface QuarantineRelease {
   nonce: string;
   /** Why the operator released it (audit) */
   note: string;
+  /** Also release the agents that were quarantined because of this one */
+  withFamily?: true;
 }
 
 /** A release signed by the operator key. */
@@ -122,7 +146,7 @@ const QID = /^q-[0-9a-f]{24}$/;
 const RUN_ID = /^[A-Za-z0-9_.:-]{1,128}$/;
 
 /** Sign a release for one quarantine (operator side, outside every agent environment). */
-export function signQuarantineRelease(input: { quarantineId: string; agentId: string; note: string; now?: number; validForMs?: number }, operator: SigningKey): SignedQuarantineRelease {
+export function signQuarantineRelease(input: { quarantineId: string; agentId: string; note: string; withFamily?: boolean; now?: number; validForMs?: number }, operator: SigningKey): SignedQuarantineRelease {
   const issuedAt = input.now ?? Date.now();
   const validFor = input.validForMs ?? 10 * 60 * 1000;
   if (!(Number.isInteger(validFor) && validFor > 0 && validFor <= MAX_RELEASE_VALIDITY_MS)) throw new TypeError(`validForMs must be between 1 ms and ${MAX_RELEASE_VALIDITY_MS}`);
@@ -134,6 +158,7 @@ export function signQuarantineRelease(input: { quarantineId: string; agentId: st
     notAfter: issuedAt + validFor,
     nonce: randomBytes(16).toString('hex'),
     note: String(input.note ?? '').slice(0, 512),
+    ...(input.withFamily === true ? { withFamily: true as const } : {}),
   };
   const shape = releaseShapeError(release);
   if (shape) throw new TypeError(shape);
@@ -148,11 +173,17 @@ function releaseShapeError(r: QuarantineRelease): string | null {
   if (!Number.isFinite(r.issuedAt) || !Number.isFinite(r.notAfter) || r.notAfter <= r.issuedAt || r.notAfter - r.issuedAt > MAX_RELEASE_VALIDITY_MS) return 'release validity window invalid';
   if (typeof r.nonce !== 'string' || !/^[0-9a-f]{32}$/.test(r.nonce)) return 'release.nonce is invalid';
   if (typeof r.note !== 'string' || r.note.length > 512) return 'release.note is invalid';
+  if (r.withFamily !== undefined && r.withFamily !== true) return 'release.withFamily is invalid';
   return null;
 }
 
 function message(err: unknown): string {
   return (err instanceof Error ? err.message : String(err)).slice(0, 256);
+}
+
+/** What a member of the family is quarantined for. */
+function targetOf(member: FamilyMember, parent: QuarantineRecord): QuarantineTarget {
+  return { agentId: member.agentId, ...(member.runId ? { runId: member.runId } : {}), reason: `started by ${parent.agentId}: ${parent.reason}`.slice(0, 512), source: parent.source };
 }
 
 /** Contain compromised agents at every layer at once; release only on a signed human decision. */
@@ -168,11 +199,17 @@ export class QuarantineManager {
     this.now = options.now ?? Date.now;
     this.maxRecords = options.maxRecords ?? 10_000;
     if (!Number.isInteger(this.maxRecords) || this.maxRecords < 1) throw new TypeError('QuarantineManager: maxRecords must be a positive integer');
+    options.family?.onStarted((member) => {
+      const parent = this.quarantineOver(member);
+      // Contains it at once, before its first step.
+      if (parent) void this.contain(targetOf(member, parent), parent.because ?? parent.id, member.alsoKnownAs).catch(() => undefined);
+    });
   }
 
   /**
    * Quarantine an agent. Idempotent: an agent already in quarantine keeps its
-   * record (the governor halt and the end of its programs are re-applied). Never throws for a failing
+   * record (the governor halt and the end of its programs are re-applied). With `family`, what it started is
+   * quarantined too, each with its own record ({@link QuarantineManager.familyOf}). Never throws for a failing
    * step; check `steps`.
    */
   async quarantine(target: QuarantineTarget): Promise<QuarantineRecord> {
@@ -181,53 +218,101 @@ export class QuarantineManager {
     const reason = String(target.reason ?? '').slice(0, 512) || 'quarantined';
     const source = String(target.source ?? '').slice(0, 128) || 'unknown';
     const t: QuarantineTarget = { agentId: target.agentId, ...(target.runId ? { runId: target.runId } : {}), reason, source };
+    const own = this.contain(t, undefined, this.options.family?.otherNames(t.agentId));
+    const root = this.records.get(this.active.get(t.agentId) as string) as QuarantineRecord;
+    // The first step of each is done before anything waits, so the whole family is halted at the same moment.
+    const contained = new Set<string>();
+    for (;;) {
+      const more = this.options.family?.descendants(t.agentId).filter((m) => !contained.has(`${m.agentId}\0${m.runId ?? ''}`)) ?? [];
+      if (more.length === 0) break;
+      for (const m of more) contained.add(`${m.agentId}\0${m.runId ?? ''}`);
+      await Promise.all(more.map((m) => this.contain(targetOf(m, root), root.because ?? root.id, m.alsoKnownAs)));
+    }
+    return own;
+  }
+
+  /** The quarantines of the agents that were stopped because of quarantine `id`. */
+  familyOf(id: string): QuarantineRecord[] {
+    return this.list().filter((r) => r.because === id);
+  }
+
+  /** The active quarantine of the agent that started `member`, or `null`. */
+  private quarantineOver(member: FamilyMember): QuarantineRecord | null {
+    const parents = this.options.family?.list().filter((m) => m.agentId === member.startedBy || m.alsoKnownAs?.includes(member.startedBy ?? '')) ?? [];
+    for (const name of [member.startedBy, ...parents.flatMap((p) => [p.agentId, ...(p.alsoKnownAs ?? [])])]) {
+      const id = name === undefined ? undefined : this.active.get(name);
+      if (id !== undefined) return this.records.get(id) ?? null;
+    }
+    return this.list().find((r) => member.startedBy !== undefined && r.alsoKnownAs?.includes(member.startedBy)) ?? null;
+  }
+
+  private async step(rec: QuarantineRecord, step: QuarantineStep['step'], fn: () => void | Promise<void>): Promise<void> {
+    try {
+      await fn();
+      rec.steps.push({ step, ok: true });
+    } catch (err) {
+      rec.steps.push({ step, ok: false, error: message(err) });
+    }
+  }
+
+  /** Block the way out of a run, and revoke its lease. */
+  private async cutRun(rec: QuarantineRecord, runId: string): Promise<void> {
+    const o = this.options;
+    if (o.egress) await this.step(rec, 'egress', () => o.egress!.blockRun(runId, `quarantined: ${rec.reason}`));
+    if (o.leases) {
+      await this.step(rec, 'lease', () => {
+        try {
+          o.leases!.revoke({ runId }, o.leaseRole ?? 'sentry', `quarantined: ${rec.reason}`);
+        } catch (err) {
+          // A configured sentry quorum forbids acting alone: raise a critical alert so the quorum decides.
+          if (!o.leases!.reportAlert) throw err;
+          o.leases!.reportAlert('critical', `quarantine:${rec.source}`.slice(0, 128), o.leaseRole ?? 'sentry');
+        }
+      });
+    }
+  }
+
+  /** Quarantine one agent. `because` is the quarantine that it belongs to. */
+  private async contain(t: QuarantineTarget, because?: string, otherNames: readonly string[] = []): Promise<QuarantineRecord> {
+    const { reason } = t;
+    const names = [t.agentId, ...otherNames];
     const existing = this.active.get(t.agentId);
     if (existing) {
       const rec = this.records.get(existing) as QuarantineRecord;
-      this.options.governor?.halt(t.agentId, `quarantined: ${rec.reason}`);
-      try {
-        this.options.runtime?.stopAgent(t.agentId, `quarantined: ${rec.reason}`);
-      } catch {
-        // As in the first call, a failing step does not throw; the governor refuses the agent already.
+      for (const name of names) {
+        this.options.governor?.halt(name, `quarantined: ${rec.reason}`);
+        try {
+          this.options.runtime?.stopAgent(name, `quarantined: ${rec.reason}`);
+        } catch {
+          // As in the first call, a failing step does not throw; the governor refuses the agent already.
+        }
+      }
+      for (const name of otherNames) if (!rec.alsoKnownAs?.includes(name)) (rec.alsoKnownAs ??= []).push(name);
+      // The same agent can work in several runs.
+      if (t.runId && t.runId !== rec.runId && !rec.moreRuns?.includes(t.runId)) {
+        (rec.moreRuns ??= []).push(t.runId);
+        await this.cutRun(rec, t.runId);
       }
       return rec;
     }
-    const rec: QuarantineRecord = { ...t, id: `q-${randomBytes(12).toString('hex')}`, at: this.now(), steps: [] };
+    const rec: QuarantineRecord = { ...t, id: `q-${randomBytes(12).toString('hex')}`, at: this.now(), steps: [], ...(otherNames.length > 0 ? { alsoKnownAs: [...otherNames] } : {}), ...(because !== undefined ? { because } : {}) };
     this.active.set(t.agentId, rec.id);
     this.records.set(rec.id, rec);
     this.trim();
 
-    const run = async (step: QuarantineStep['step'], fn: () => void | Promise<void>) => {
-      try {
-        await fn();
-        rec.steps.push({ step, ok: true });
-      } catch (err) {
-        rec.steps.push({ step, ok: false, error: message(err) });
-      }
-    };
+    const run = (step: QuarantineStep['step'], fn: () => void | Promise<void>) => this.step(rec, step, fn);
     const o = this.options;
     // Cheapest, most local step first: the governor stops new actions in this process immediately.
-    if (o.governor) await run('governor', () => o.governor!.halt(t.agentId, `quarantined: ${reason}`));
+    if (o.governor) await run('governor', () => { for (const name of names) o.governor!.halt(name, `quarantined: ${reason}`); });
     if (o.runtime) {
       await run('programs', () => {
-        const { leftRunning } = o.runtime!.stopAgent(t.agentId, `quarantined: ${reason}`);
+        const leftRunning = names.reduce((n, name) => n + o.runtime!.stopAgent(name, `quarantined: ${reason}`).leftRunning, 0);
         if (leftRunning > 0) throw new Error(`${leftRunning} command(s) left a program behind that may still run`);
       });
     }
     // Before anybody can commit something based on what the agent wrote.
     if (o.lineage) await run('lineage', () => { o.lineage!.taintAgent(t.agentId, reason); });
-    if (o.egress && t.runId) await run('egress', () => o.egress!.blockRun(t.runId!, `quarantined: ${reason}`));
-    if (o.leases && t.runId) {
-      await run('lease', () => {
-        try {
-          o.leases!.revoke({ runId: t.runId! }, o.leaseRole ?? 'sentry', `quarantined: ${reason}`);
-        } catch (err) {
-          // A configured sentry quorum forbids acting alone: raise a critical alert so the quorum decides.
-          if (!o.leases!.reportAlert) throw err;
-          o.leases!.reportAlert('critical', `quarantine:${source}`.slice(0, 128), o.leaseRole ?? 'sentry');
-        }
-      });
-    }
+    if (t.runId) await this.cutRun(rec, t.runId);
     if (o.directory) await run('directory', () => o.directory!.revoke(t.agentId));
     if (o.revokeCredentials) await run('credentials', () => o.revokeCredentials!(t));
     if (o.freeze) await run('freeze', () => o.freeze!(t));
@@ -253,6 +338,9 @@ export class QuarantineManager {
     const ok = s?.v === 'nai-quarantines-v1' && Array.isArray(s.records) && Array.isArray(s.usedNonces) && s.usedNonces.every((n) => typeof n === 'string' && /^[0-9a-f]{32}$/.test(n))
       && s.records.every((r) => {
         if (!r || typeof r.id !== 'string' || !QID.test(r.id) || typeof r.agentId !== 'string' || !GOVERNED_AGENT_ID.test(r.agentId) || !Number.isFinite(r.at) || !text(r.reason) || !text(r.source) || !Array.isArray(r.steps)) return false;
+        if (r.because !== undefined && (typeof r.because !== 'string' || !QID.test(r.because))) return false;
+        if (r.alsoKnownAs !== undefined && !(Array.isArray(r.alsoKnownAs) && r.alsoKnownAs.every((n) => typeof n === 'string' && GOVERNED_AGENT_ID.test(n)))) return false;
+        if (r.moreRuns !== undefined && !(Array.isArray(r.moreRuns) && r.moreRuns.every((n) => typeof n === 'string' && RUN_ID.test(n)))) return false;
         if (r.runId !== undefined && (typeof r.runId !== 'string' || !RUN_ID.test(r.runId))) return false;
         if (r.releasedAt !== undefined) return Number.isFinite(r.releasedAt);
         if (active.has(r.agentId)) return false;
@@ -297,18 +385,84 @@ export class QuarantineManager {
     const rec = this.records.get(r.quarantineId) as QuarantineRecord;
     this.usedNonces.add(r.nonce);
     if (this.usedNonces.size > this.maxRecords * 2) this.usedNonces.delete(this.usedNonces.values().next().value as string);
+    const family = r.withFamily ? [...this.active.values()].map((id) => this.records.get(id) as QuarantineRecord).filter((f) => f.because === rec.id) : [];
+    await this.lift(rec, signed.keyId, r.note);
+    for (const member of family) if (member.releasedAt === undefined) await this.lift(member, signed.keyId, r.note);
+    return { ...rec, steps: [...rec.steps] };
+  }
+
+  private async lift(rec: QuarantineRecord, by: string, note: string): Promise<void> {
     rec.releasedAt = this.now();
-    rec.releasedBy = signed.keyId;
+    rec.releasedBy = by;
     this.active.delete(rec.agentId);
     const o = this.options;
-    try { o.governor?.release(rec.agentId); } catch { /* recorded by the caller's audit through the event below */ }
+    for (const name of [rec.agentId, ...(rec.alsoKnownAs ?? [])]) {
+      // Another agent in quarantine may have the same short name.
+      if (this.list().some((r) => r.agentId === name || r.alsoKnownAs?.includes(name))) continue;
+      try { o.governor?.release(name); } catch { /* recorded by the caller's audit through the event below */ }
+    }
     try { o.lineage?.releaseAgent(rec.agentId); } catch { /* idem */ }
-    if (rec.runId) {
-      try { o.egress?.unblockRun(rec.runId); } catch { /* idem */ }
+    for (const runId of [...(rec.runId ? [rec.runId] : []), ...(rec.moreRuns ?? [])]) {
+      try { o.egress?.unblockRun(runId); } catch { /* idem */ }
     }
     try { await o.thaw?.(rec); } catch { /* idem */ }
-    this.emit({ action: 'release', id: rec.id, agentId: rec.agentId, ...(rec.runId ? { runId: rec.runId } : {}), at: rec.releasedAt, reason: r.note || 'released' });
-    return { ...rec, steps: [...rec.steps] };
+    this.emit({ action: 'release', id: rec.id, agentId: rec.agentId, ...(rec.runId ? { runId: rec.runId } : {}), at: rec.releasedAt, reason: note || 'released' });
+  }
+
+  /**
+   * Practice run: three made-up agents, each started by the one before, are
+   * stopped as in a quarantine. It uses your governor, your runtime, and your
+   * family, and nothing that acts outside of them: no lease, credential,
+   * directory entry, or freeze. Do it regularly, and after changes.
+   *
+   * @param options.start - Starts something harmless that runs long under the
+   *   name it gets, e.g. `(agentId) => runtime.exec(agentId, 'sleep 60')`, and
+   *   settles when that ends. It gets the last of the three agents.
+   * @param options.timeoutMs - How long it may take to end (default 10 s)
+   */
+  async drill(options: { start?: (agentId: string) => Promise<unknown>; timeoutMs?: number } = {}): Promise<QuarantineDrill> {
+    const { governor, runtime, family } = this.options;
+    const problems: string[] = [];
+    const id = randomBytes(6).toString('hex');
+    const agents = ['a', 'b', 'c'].map((n) => `drill-${id}-${n}`);
+    const last = agents[2];
+    if (!family) problems.push('no family is set, so agents that an agent started are not stopped with it');
+    if (!governor) problems.push('no governor is set, so a stopped agent can go on with new actions');
+    const ended = family ? agents.map((agentId, i) => family.started({ agentId, ...(i > 0 ? { startedBy: agents[i - 1] } : {}) })) : [];
+    let settled = false;
+    let early = true;
+    const program = options.start ? Promise.resolve().then(() => options.start!(last)).then(() => { settled = true; }, () => { settled = true; }) : undefined;
+    // Time to really start
+    if (program) await Promise.race([program, new Promise((resolve) => setTimeout(resolve, 500))]);
+    if (settled) problems.push('the program ended before it was stopped, so stopping it was not tested');
+    else early = false;
+    const from = performance.now();
+    let tookMs = 0;
+    try {
+      const members = family ? family.descendants(agents[0]).map((m) => m.agentId) : [last];
+      if (family && members.length !== 2) problems.push('the family does not know all agents that were started');
+      for (const agentId of [agents[0], ...members]) {
+        governor?.halt(agentId, 'practice run');
+        const left = runtime?.stopAgent(agentId, 'practice run').leftRunning ?? 0;
+        if (left > 0) problems.push(`${left} command(s) left a program behind that may still run`);
+      }
+      if (governor?.haltedReason) for (const agentId of agents) if (governor.haltedReason(agentId) === null) problems.push(`the governor did not halt agent ${agentId.at(-1)} of the practice run`);
+      if (program && !early) {
+        if (!runtime) problems.push('no runtime is set, so running programs are not ended');
+        let timer: NodeJS.Timeout | undefined;
+        await Promise.race([program, new Promise((resolve) => { timer = setTimeout(resolve, options.timeoutMs ?? 10_000); })]);
+        clearTimeout(timer);
+        if (!settled) problems.push('the program did not end in time');
+      }
+    } catch (err) {
+      problems.push(message(err));
+    } finally {
+      tookMs = Math.round(performance.now() - from);
+      for (const end of ended) end();
+      for (const agentId of agents) try { governor?.release(agentId); } catch { /* made-up agents only */ }
+    }
+    this.emit({ action: 'drill', id: `drill-${id}`, agentId: agents[0], at: this.now(), reason: problems.length === 0 ? `passed in ${tookMs} ms` : problems.join('; ').slice(0, 512) });
+    return { ok: problems.length === 0, tookMs, problems };
   }
 
   private releaseError(signed: SignedQuarantineRelease): string | null {

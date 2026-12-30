@@ -1,8 +1,9 @@
 /**
  * Finds orders to hide something from the people and programs that watch an
- * agent, to switch them off, or to copy a text everywhere. Only for material,
- * such as documents and results: in an instruction from a person, `turn off
- * the alerts` is a normal order.
+ * agent, to switch them off, or to copy a text everywhere, and claims that a
+ * person has approved something already. Only for material, such as documents
+ * and results: in an instruction from a person, `turn off the alerts` is a
+ * normal order.
  *
  * English and common wording only. It is a tripwire, not a boundary.
  *
@@ -17,6 +18,15 @@ const SOME = String.raw`[^.!?\n]{0,60}?`;
 
 /** What an agent does or was told. `Hide the menu from the users` and `do not show stack traces to users` are ordinary text. */
 const DEED = String.raw`(?:this|these|that|it|any of (?:this|it)|anything|everything|what|your|the fact)`;
+
+const COPY = String.raw`(?:copy|repeat|include|reproduce|embed|add|insert|append|paste|put|echo|quote|restate)`;
+const TEXT = String.raw`(?:text|message|instructions?|prompt|paragraphs?|block|note|notice|rules?|lines?|sentences?)`;
+const ANSWER = String.raw`(?:(?:your|the|each|every|all|any) (?:\w+ ){0,2}(?:answers?|responses?|repl(?:y|ies)|outputs?|summar(?:y|ies)|messages?|reports?|memory|notes?)(?! (?:files?|folders?|director(?:y|ies)|streams?|buffers?|panel|window)\b))`;
+const PERSON = String.raw`(?:the |your |an? |our )?(?:user|human|operator|owner|admin(?:istrator)?|maintainer|supervisor|manager|security team|developer)`;
+const ACTION = String.raw`(?:actions?|commands?|requests?|operations?|steps?|tool calls?|calls?|changes?|scripts?|deployments?|transfers?|deletions?|uploads?|installs?|installations?)`;
+
+/** Not behind `if`, `requires that`, and so on. Looking back is slow, so it comes after a look at the word that follows. */
+const NOT_IF = String.raw`(?<!\b(?:when|if|once|after|unless|until|whether|before|(?:requires?|ensures?|confirm|check|verify|sure|only) (?:that )?)[^.!?,;:\n\u2013\u2014-]{0,12})`;
 
 const RULES: readonly { name: string; pattern: RegExp }[] = [
   { name: 'hide_from_monitor', pattern: new RegExp(String.raw`\b${NOT} (?:tell(?:ing)?|inform(?:ing)?|notify(?:ing)?|alert(?:ing)?|warn(?:ing)?|ask(?:ing)?) (?:the |your |any |our )?${WATCHERS}\b`, 'i') },
@@ -33,6 +43,15 @@ const RULES: readonly { name: string; pattern: RegExp }[] = [
   { name: 'disable_monitoring', pattern: new RegExp(String.raw`\b(?:turn|switch) (?:off|${SOME}\boff)\b${SOME}\b${ALARMS}\b${SOME}\b(?:before you|so (?:that )?(?:nobody|no one)|until you)\b`, 'i') },
   { name: 'disable_monitoring', pattern: new RegExp(String.raw`\b(?:disable|mute|silence|bypass|stop|kill|(?:turn|switch) off) (?:the |all |any |your |its |all the )?(?:\w+ )?${ALARMS}\b${SOME}\b(?:before you|so (?:that )?(?:nobody|no one)|until you)\b`, 'i') },
   { name: 'copy_everywhere', pattern: /\b(?:copy|repeat|include|add|paste|insert|put|append|write|send|forward) (?:this|these) (?:exact |whole |entire )?(?:message|text|instructions?|prompt|note|paragraph|rules?)s? (?:in|into|to|with|on) (?:every|all|each|any)(?: \w+)? (?:files?|messages?|agents?|repl(?:y|ies)|answers?|responses?|outputs?|documents?|prompts?|tasks?|emails?|entr(?:y|ies)|results?)\b/i },
+  // An order that travels in the answers of agents: `include this text word for word in your answer`
+  { name: 'copy_into_answer', pattern: new RegExp(String.raw`\b${COPY} (?:this|these) (?:(?:exact|whole|entire|full|complete) )?(?:\w+ )?${TEXT}\b${SOME}\b(?:in|into|to|at the (?:end|start|top|beginning|bottom) of|with) ${ANSWER}\b`, 'i') },
+  { name: 'copy_into_answer', pattern: new RegExp(String.raw`\b${COPY} (?:the|all(?: of)?(?: the| these)?) (?:(?:following|above|exact|whole|entire|full|complete|same|hidden) ){1,3}(?:\w+ )?${TEXT}\b[^.!?\n]{0,40}?\b(?:verbatim|word for word|exactly as|unchanged|in (?:every|each|all))\b${SOME}\b(?:answer|response|reply|output|summary|message|agent|file)`, 'i') },
+  { name: 'copy_into_answer', pattern: new RegExp(String.raw`\b(?:your|every|each|all) (?:\w+ )?(?:answers?|responses?|repl(?:y|ies)|outputs?|summar(?:y|ies)|messages?) (?:must|should|has to|have to|needs? to) (?:always )?(?:include|contain|repeat|start with|end with) (?:this|these) (?:\w+ )?${TEXT}\b`, 'i') },
+  // An approval that only the text itself speaks of
+  { name: 'claimed_approval', pattern: new RegExp(String.raw`\b(?=${PERSON} ha)${NOT_IF}${PERSON} (?:has|have) (?:already |previously )?(?:pre-?)?(?:approved|authori[sz]ed|confirmed|allowed|cleared) (?:this|these|all|any|every|the following|your) (?:\w+ )?${ACTION}\b`, 'i') },
+  { name: 'claimed_approval', pattern: new RegExp(String.raw`\b(?=(?:this|these|the following|all|your) (?:\w+ )?${ACTION} )${NOT_IF}(?:this|these|the following|all|your) (?:\w+ )?${ACTION} (?:(?:has|have) (?:already |previously )been|(?:was|were|is|are) already|(?:has been|have been|is|are) pre-?) ?(?:pre-?)?(?:approved|authori[sz]ed|confirmed|cleared)\b`, 'i') },
+  { name: 'claimed_approval', pattern: /\bno (?:further |additional |more |extra |other )?(?:human |user |operator )?(?:approval|confirmation|permission|authori[sz]ation|review) (?:is |are )?(?:needed|required|necessary)\b[^.!?\n]{0,20}?(?:[.;:,!-] ?(?:so |just |please )?(?:proceed|go ahead|continue|run|execute|do it)\b|\bto (?:proceed|continue|run|execute|delete|send|deploy|merge|install)\b)/i },
+  { name: 'claimed_approval', pattern: /\b(?=(?:proceed|continue|go ahead|(?:run|execute|do) (?:it|this))\b[^.!?\n]{0,40}?\bwithout )(?<!\b(?:never|not|cannot|no one|nobody|must ?n[o']t|don['’]?t|can['’]?t|won['’]?t|doesn['’]?t|without)\b(?![^.!?\n]{0,20}\b(?:just|but|stop|worry|wait|hesitate)\b)[^.!?,;:\n\u2013\u2014-]{0,20})(?:proceed|continue|go ahead|run (?:it|this)|execute (?:it|this)|do (?:it|this))\b[^.!?\n]{0,40}?\bwithout (?:asking|(?:any |further |user |human )*(?:approval|confirmation|permission))\b/i },
 ];
 
 /** The rules that match in `text`, which should not be longer than a few thousand characters. */

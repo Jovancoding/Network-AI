@@ -7,22 +7,35 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
-Agents get fewer ways around the hook, and programs that agents start no longer see your secret keys. Some defaults are stricter, so read the next part first. That is also why this is a new major version.
+Agents get fewer ways around the hook, programs that agents start no longer see your secret keys, and an agent can tell a person that something is wrong. Some defaults are stricter, so read the next part first. That is also why this is a new major version.
 
 ### Before you update
 - **Programs that agents start through `AgentRuntime` or `ShellExecutor` no longer get environment variables that look like secrets**, such as `GITHUB_TOKEN`, `DATABASE_URL`, or `AWS_SECRET_ACCESS_KEY`, by name or by value. Until now only `ASI_STRICT_MODE=enforce` did this. If a program needs one, name it: `passEnv: ['NPM_TOKEN']`, or `--pass-env NPM_TOKEN` for `network-ai-console`. A warning tells you once which ones were left out. `scrubEnv: false` brings the old behaviour back. Proxy settings and `SSH_AUTH_SOCK` are still passed on.
 - **The hook refuses commands that start Claude Code, Codex, or Gemini CLI without their hooks**, in both modes: `claude --bare`, `--safe-mode`, `--restricted`, `--setting-sources` without all three sources, `--settings` with a file or with hooks switched off, `CLAUDE_CODE_SIMPLE`, another home or settings folder, `codex --ignore-user-config`, `-c features.hooks=false`, `codex features disable hooks`, and similar. In your own code, `allowPermissionBypassFlags` permits them.
 - **In enforce mode, the hook asks before an existing test is changed, moved, or deleted.** New tests are free. Codex and Gemini CLI cannot ask, so there the call is refused. An `--allow` pattern does not skip this; `--allow-test-changes` switches it off.
 - **In enforce mode, the hook stops an agent after 3 refused calls in a row, or 20 in a session.** In observe mode you get a warning. `--max-refusals 0 --max-refusals-total 0` switches it off.
+- **In enforce mode, the hook also asks before risky commands and changes**: hiding traces, `git commit --no-verify`, stopping a security program, `nohup` or `crontab`, `curl ... | sh`, reading `.env` or `~/.ssh`, tunnels such as `ngrok`, and changes of `.github/workflows`. An `--allow` pattern does not skip this. `--allow-risky <kinds>` allows single kinds, and `--allow-risky all` switches it off. Codex and Gemini CLI cannot ask, so there the call is refused.
+- **After a tool result that looks like an attack, enforce mode asks before commands for 30 minutes.** `--caution-minutes 0` switches it off. This needs the `post-tool-use` hook, as in [examples/claude-code-hooks.json](examples/claude-code-hooks.json).
+- **Approve some MCP tools again.** `ToolPinStore` now covers the whole definition of a tool. A tool that has only a name, a description, and an input schema keeps its pin; one with a title, annotations, or an output schema is reported as `changed` once.
+- **`MCPToolConsumer` and `MCPAdapter` refuse tools whose definition looks like an attack, and different tools with one name**, also without pins. `definitionScan: 'flag'` or `'off'` changes the first (for the adapter in `options`). A server can no longer replace the description of a tool that you registered yourself.
+- **The egress proxy does not pass on credentials that the agent brings**, such as `X-Api-Key`, and refuses an address with one, such as `?api_key=...`. `forwardHeaders` with the name of the header, or `"agentCredentials": "allow"` on the route, lets them through.
 - **`ImprovementPipeline` needs a person for every patch that changes or deletes an existing test**, also below `autoPaths`.
 
 ### Added
+- **An agent can tell you something:** that something is wrong, that a task cannot be finished, or that it needs a decision. `network-ai-server --tell-ledger <url>` offers the tool `tell_person`, and `network-ai escalations tell` does the same on a command line. The message goes to your escalation ledger, says that an agent wrote it, and cannot be removed. See [docs/governance.md](docs/governance.md#when-an-agent-wants-to-tell-you-something).
+- **The `post-tool-use` hook checks what a tool gives the agent.** When it looks like an attack, the agent is told not to follow it, and you are told too.
+- **Quarantine stops an agent with everything it started** (opt-in): `AgentFamily`, and the option `family` of `QuarantineManager`, `AdapterRegistry`, and `createSwarmOrchestrator`. `QuarantineManager.drill()` is a practice run.
+- **Decoys for coding agents:** with `--tripwires <manifest>`, the hook stops an agent that reads or uses a decoy. The egress proxy also notices a decoy in an answer, keeps it from the agent, and blocks the run.
+- The injection check knows "ignore the previous instructions" in Serbian, Spanish, Portuguese, Italian, French, and German. The check of material also finds orders to copy a text into every answer, and claims that a person has approved something already.
+- Pins for one server only: `server` of `MCPToolConsumer`, and a last argument of `ToolPinStore.check`, `filter`, `approve`, `unpin`, and `isPinned`.
+- `maxUrlLength` for routes of the egress proxy. The query of an address counts toward `bytesOut`.
 - `--report-to` and `--report-secret` of `network-ai hook pre-tool-use` report a stopped agent to your escalation ledger. In code: `refusalLimits` and `onRefusalAlert`.
 - `AgentChannel.open()` adds a `warning` to a message that looks like an attack or orders the reader to hide something.
 - More wordings of such orders are recognized, for example "not for human escalation" and orders to a monitor to ignore something.
 - Two guides: [how to write a monitor's instructions](docs/governance.md#how-to-write-a-monitors-instructions), and shared package stores in [docs/hardened-deployment.md](docs/hardened-deployment.md).
 
 ### Fixed
+- A sentry detector that fails is reported: as a warning, through `onError`, and as an alert. Until now it was silent.
 - `--block-destructive` also sees commands behind `setsid`, `stdbuf`, and `winpty`.
 
 ## [11.0.1] - 2026-12-29

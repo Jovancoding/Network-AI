@@ -5,8 +5,8 @@
  * a file that belong to the operator, out of the agents' reach:
  *
  * - **Append-only.** Every entry is chained to the one before it with a keyed
- *   hash. Nothing lowers, edits, or deletes an entry; an agent can only add
- *   evidence or raise the severity.
+ *   hash. Nothing lowers, edits, or deletes an entry; an agent can only tell you
+ *   something, add evidence, or raise the severity.
  * - **Grouped.** Repeats of the same problem (same kind and subject) form one
  *   group with a count.
  * - **Delivered.** Critical groups are sent at once (repeats at most once a
@@ -80,7 +80,7 @@ const NAMES_CHARS = 300;
 /** Who is calling, as authenticated by the server or your code. */
 export interface EscalationCaller {
   name: string;
-  /** A monitor may open and extend escalations; an agent may only add evidence and raise the severity */
+  /** A monitor may open and extend escalations; an agent may tell you something, add evidence, and raise the severity */
   role: 'monitor' | 'agent';
 }
 
@@ -98,6 +98,22 @@ export interface EscalationReport {
   runId?: string;
   /** More facts, as plain JSON (at most 16 KiB) */
   details?: Record<string, unknown>;
+}
+
+/** What an agent can tell a person about. */
+export const TELL_ABOUT = Object.freeze(['problem', 'cannot-finish', 'question'] as const);
+export type TellAbout = (typeof TELL_ABOUT)[number];
+
+/** Something an agent wants a person to know. */
+export interface EscalationTell {
+  /** Chosen by the sender, so that a retry is recorded once (32 hex characters) */
+  id: string;
+  /** `problem`: something is wrong. `cannot-finish`: the task cannot be done as asked. `question`: a decision is needed. */
+  about: TellAbout;
+  /** At most 1,900 characters */
+  message: string;
+  /** The agent, when a server passes the message on for it. The ledger cannot check this name. */
+  from?: string;
 }
 
 /** More evidence for an existing group. */
@@ -550,7 +566,7 @@ export class EscalationLedger {
   /** Record a problem. Only monitors may. Returns its group and its entry. */
   report(caller: EscalationCaller, input: EscalationReport): LedgerHead & { group: string } {
     this.signIn(caller);
-    if (caller.role !== 'monitor') throw new EscalationRefusedError('only a monitor can open an escalation; an agent can add evidence or raise the severity');
+    if (caller.role !== 'monitor') throw new EscalationRefusedError('only a monitor can report; an agent can tell a person something, add evidence, or raise the severity');
     const r = plain(input);
     if (typeof r.kind !== 'string' || !KIND.test(r.kind)) throw new EscalationRefusedError('kind must be 1-64 characters of a-z, 0-9, dot, underscore, or hyphen');
     const d = details(r.details);
@@ -562,6 +578,22 @@ export class EscalationLedger {
     };
     const group = escalationGroupId(report.kind, report.subject);
     return { group, ...this.once(report.id, { type: 'report', by: caller.name, group, report }, caller, report.severity === 'critical') };
+  }
+
+  /**
+   * Something an agent tells you: `agent-problem`, `agent-cannot-finish`, or
+   * `agent-question`. It is sent like a high alert, at once but at most once per
+   * agent, kind, and 15 minutes; every message is recorded. The text says that
+   * an agent wrote it, and it never pauses an agent.
+   */
+  tell(caller: EscalationCaller, input: EscalationTell): LedgerHead & { group: string } {
+    this.signIn(caller);
+    const t = plain(input);
+    if (!TELL_ABOUT.includes(t.about)) throw new EscalationRefusedError(`about must be one of ${TELL_ABOUT.join(', ')}`);
+    const subject = t.from === undefined || t.from === caller.name ? caller.name : `${text(t.from, 100, 'from')} (through ${caller.name})`;
+    const report: EscalationReport = { id: t.id, severity: 'high', kind: `agent-${t.about}`, subject, summary: `Written by an agent, so check it: ${text(t.message, 1_900, 'message')}` };
+    const group = escalationGroupId(report.kind, report.subject);
+    return { group, ...this.once(report.id, { type: 'report', by: caller.name, group, report }, caller) };
   }
 
   /** Add evidence to a group. */
@@ -803,6 +835,7 @@ export class EscalationLedger {
       share.told = true;
       this.event({ severity: 'high', type: 'escalation.quota', message: `${caller.role} ${caller.name} used up its daily share of the escalation ledger` });
       if (caller.role === 'monitor') this.notice(`[HIGH] The monitor ${caller.name} used up its daily share of the escalation ledger. Until tomorrow only its critical reports are recorded; the others wait at the monitor.`);
+      else this.notice(`[HIGH] The agent ${caller.name} used up its daily share of the escalation ledger. What it wants to tell you waits until tomorrow. If several agents write under this name, one of them may be sending a flood.`);
     }
     throw new EscalationQuotaError();
   }
