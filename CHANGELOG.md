@@ -5,7 +5,7 @@ All notable changes to Network-AI will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased]
+## [12.0.0] - 2026-12-30
 
 Agents get fewer ways around the hook, programs that agents start no longer see your secret keys, and an agent can tell a person that something is wrong. Some defaults are stricter, so read the next part first. That is also why this is a new major version.
 
