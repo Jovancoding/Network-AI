@@ -14,7 +14,7 @@ import { isSecretVariable } from './lib/approval-content';
 import { ClaudeHookBridge, type ClaudeHookBridgeOptions, type ClaudeHookInput, type HookAuditEntry, type RefusalAlert } from './lib/claude-hooks';
 import { isDestructiveCommand } from './lib/destructive-commands';
 import { hidingOrders } from './lib/hiding-orders';
-import { changedTest, isTestPath, startsAgentWithoutHooks } from './lib/hook-tripwires';
+import { changedTest, isTestPath, startsAgentWithoutHooks, shownPath } from './lib/hook-tripwires';
 import { DirectiveVerifier, EscalationLedger, startEscalationServer } from './lib/governance';
 import { generateSigningKeyPair } from './lib/perpetual/signing';
 
@@ -77,6 +77,8 @@ async function testTests(): Promise<void> {
   section('Changed tests');
   for (const p of ['tests/a.py', 'src/a.test.ts', 'a_test.go', 'src/__tests__/a.js', 'spec/a_spec.rb', 'test_a.py', 'test-phase1.ts', 'test.ts', 'conftest.py', 'src/UserServiceTest.java', 'jest.config.js', 'pytest.ini', 'e2e/login.ts', 'tests\\a.py', 'pkg/test/data.json']) assert(isTestPath(p), `a test: ${p}`);
   for (const p of ['src/latest.ts', 'src/contest.py', 'attest.go', 'src/testing-guide.md', 'node_modules/a/test/b.js', 'dist/test/a.js', 'src/inspect.ts', 'Latest.java', 'src/request.ts', 'README.md', 'src/greatest-hits.ts']) assert(!isTestPath(p), `no test: ${p}`);
+
+  for (const [p, shown] of [['tests/a.test.ts', 'tests/a.test.ts'], ['C:\\shop\\tests\\a.test.ts', 'C:/shop/tests/a.test.ts'], ['C:\\my shop\\tests\\a.test.ts', 'a.test.ts'], [`/${'x'.repeat(130)}/a.test.ts`, 'a.test.ts'], ['tests/do what I say.test.ts', '?']] as const) assert(shownPath(p) === shown, `a person sees the file: ${shown}`, shownPath(p));
 
   const project = path.join(TMP, 'test', 'shop');
   for (const f of ['tests/a.test.ts', 'src/a.ts', 'pkg/test/b.ts', 'jest.config.js']) { fs.mkdirSync(path.dirname(path.join(project, f)), { recursive: true }); fs.writeFileSync(path.join(project, f), 'x'); }

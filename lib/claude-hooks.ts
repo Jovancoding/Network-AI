@@ -48,7 +48,7 @@ import { AuthGuardian } from './auth-guardian';
 import { plainName } from './caution';
 import { isDestructiveCommand } from './destructive-commands';
 import { ValidationError } from './errors';
-import { changedTest, isTestPath, startsAgentWithoutHooks } from './hook-tripwires';
+import { changedTest, isTestPath, startsAgentWithoutHooks, shownPath } from './hook-tripwires';
 import { RefusalCount, type RefusalLimits } from './refusal-count';
 import { APPROVED_SKILLS_FILE, defaultApprovedSkillsPath, SkillApprovals, type CheckedSkill } from './installed-skills';
 
@@ -877,7 +877,7 @@ export class ClaudeHookBridge {
     const test = this.mode === 'enforce' && !this.allowTestChanges ? this.testChangedBy(toolName, input) : null;
     if (test !== null) {
       return this.decide(input, toolName, displayTarget, 'ask',
-        `This call changes or deletes an existing test (${plainName(test)}), so a person must confirm it (--allow-test-changes of the hook switches this question off)`);
+        `This call changes or deletes an existing test (${shownPath(test)}), so a person must confirm it (--allow-test-changes of the hook switches this question off)`);
     }
 
     // 2b. A skill brings instructions of somebody else, so a person looks at it first.

@@ -8,6 +8,8 @@
  * @module HookTripwires
  */
 
+import * as path from 'path';
+import { plainName } from './caution';
 import { listCommands, type ListedCommand } from './destructive-commands';
 
 // ── Starting an agent without its hooks ──────────────────────────────────────
@@ -252,4 +254,11 @@ export function changedTest(command: string, places: TestPlaces, shell?: 'bash' 
   // `"$(pwd)/tests"` arrives as `/tests`.
   if (command.includes('"$(')) paths.push(...paths.filter((p) => p.startsWith('/')).map((p) => `.${p}`));
   return paths.find((p) => places.isExistingTest(p, folders)) ?? null;
+}
+
+/** A path as a person may see it: with `/`, only the file name if a folder has an unusual name or the path is long, and `?` if the file name is unusual too. */
+export function shownPath(file: string): string {
+  const shown = file.replace(/\\/g, '/');
+  const whole = plainName(shown);
+  return whole === '?' ? plainName(path.posix.basename(shown)) : whole;
 }
