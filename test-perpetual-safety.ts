@@ -425,6 +425,14 @@ async function testPipeline(): Promise<void> {
   const other = await p1.evaluate(proposal([{ path: 'src/app.ts', content: 'x' }]));
   assert(!other.approved && other.tier === 'human', 'paths outside autoPaths need a human');
 
+  fs.mkdirSync(path.join(root, 'agents', 'tests'), { recursive: true });
+  fs.writeFileSync(path.join(root, 'agents', 'tests', 'a.test.ts'), 'check(1);\n');
+  const weaker = await p1.evaluate(proposal([{ path: 'agents/tests/a.test.ts', content: '\n' }]));
+  const gone = await p1.evaluate(proposal([{ path: 'agents/tests/a.test.ts', content: null }]));
+  assert([weaker, gone].every((d) => !d.approved && d.tier === 'human' && d.evidence.static.some((f) => f.rule === 'test-change')), 'a patch that changes or deletes an existing test needs a human');
+  const added = await p1.evaluate(proposal([{ path: 'agents/tests/b.test.ts', content: 'check(2);\n' }]));
+  assert(added.approved && added.tier === 'auto', 'a new test does not', added.reason);
+
   const failing = await p1.evaluate(proposal([{ path: 'agents/task.ts', content: '// FAILTEST\n' }]));
   assert(!failing.approved && /tests failed/.test(failing.reason ?? ''), 'failing sandbox tests reject the patch');
   const rejected = await pipeline({ consensus: consensus('reject') }).evaluate(proposal([{ path: 'agents/task.ts', content: 'export const v = 3;\n' }]));

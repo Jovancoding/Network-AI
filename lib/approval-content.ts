@@ -35,6 +35,28 @@ export const APPROVAL_PREVIEW_CHARS = 20_000;
 /** Names of environment variables that hold secrets. */
 export const SECRET_ENV = /(?:^ASI_)|(?:SECRET|TOKEN|PASSW(?:OR)?D|API_?KEY|PRIVATE_?KEY|CREDENTIAL)|(?:_AUTH$)/i;
 
+/** Names that mean a secret in most programs, beyond {@link SECRET_ENV}. */
+const MORE_SECRET_NAMES = /(?:^|_)(?:PASS|PASSPHRASE|PWD|KEY|DSN|COOKIE)$|ACCESS_?KEY|CONNECTION_?STRING|WEBHOOK|(?:DATABASE|DB|REDIS|MONGO(?:DB)?|POSTGRES(?:QL)?|PG|MYSQL|MARIADB|AMQP|RABBITMQ|CLICKHOUSE)_(?:URL|URI)$/i;
+/** Names that only look like one: folders, programs that ask for a password, and settings of models. */
+const NO_SECRET_NAMES = /^(?:OLD)?PWD$|_ASKPASS$|^TOKENIZERS_PARALLELISM$/i;
+/** `https://user:password@host` */
+const URL_WITH_PASSWORD = /^[a-z][a-z0-9+.-]{0,30}:\/\/[^\s/@:]{0,256}:[^\s/@]{1,1024}@/i;
+
+/**
+ * Whether an environment variable looks like a secret, by its name or its
+ * value. Proxy settings with a password do not count, because without them
+ * programs have no network.
+ */
+export function isSecretVariable(name: string, value: string | undefined): boolean {
+  if (NO_SECRET_NAMES.test(name)) return false;
+  // `MAX_OUTPUT_TOKENS=8000`
+  if (/_TOKENS$/i.test(name) && /^\d{0,12}$/.test(value ?? '')) return false;
+  if (SECRET_ENV.test(name) || MORE_SECRET_NAMES.test(name)) return true;
+  if (value === undefined || /(?:^|_)PROXY$/i.test(name)) return false;
+  const start = value.slice(0, 16_384);
+  return URL_WITH_PASSWORD.test(start) || start.search(KEY_START) !== -1 || TOKEN_FORMATS.some((format) => start.search(format) !== -1);
+}
+
 /** How far past the preview a secret is searched that starts inside it. */
 const LOOKAHEAD = 16_384;
 /** Shorter values (`true`, `1234`) are too common to be hidden everywhere. */

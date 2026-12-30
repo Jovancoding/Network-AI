@@ -106,6 +106,14 @@ For agents that work with legacy software, add `--profile legacy-shield` ([docs/
 - The sandbox refuses uid 0.
 - **Try to get out.** `network-ai perpetual doctor --role agent --node-flags "<flags>" --test-sandbox <image>` starts your image in the container sandbox (`--runtime`, `--engine`, and `--seccomp-profile` as in your deployment) and really, but harmlessly, tries to read and write outside the workspace, change system files, use privileges, see the host's programs, look for the socket of a container engine, and connect to the host. It exits with 1 if one attempt works, if the test cannot run, or if one of the other checks of `perpetual doctor` fails; `--node-flags` as in [section 3](#3-posture-gate). The image needs a `sh`. For another runner, call `testSandbox(runner)` in your own code. It tests a sandbox without a network, and a pass says nothing about unknown faults in the kernel or the runtime.
 
+**Shared package stores and caches.** Agents in separate sandboxes can still meet through a place that several of them can write to: an npm, pip, or Docker cache, a build cache, a private registry, or a folder that is mounted twice. One agent can leave a changed package or a message there, and the next one runs or reads it.
+
+- Give each agent a cache of its own, for example `npm_config_cache`, `PIP_CACHE_DIR`, and `CARGO_HOME` inside its workspace, and delete it with the sandbox.
+- Mount a shared store read-only. Only a trusted build step, without an agent, writes to it.
+- Install from a lock file with checksums (`npm ci`, `pip install --require-hashes`), so that a changed package is refused.
+- An agent that may publish to a registry must not publish to one that other agents install from.
+- Continuous integration counts too: a cache that a job of an agent can fill must not be restored in a job with secrets.
+
 ### 5. Doors
 
 - `VsockRelay` on the host: listens on `<vsock uds>_5000`, serves only the run ids of that VM, accepts only `lease-issue`, `lease-challenge`, `lease-renew`, `lease-status`, and `egress` frames (strict schema, ≤ 16 KiB by default, rate- and concurrency-limited). It forwards egress only to a loopback proxy and never exposes an authority admin route.

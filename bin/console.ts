@@ -9,6 +9,7 @@
  * Options:
  *   --base-path <dir>    Base directory for agent sandbox (default: cwd)
  *   --auto-approve       Auto-approve all operations (DANGEROUS)
+ *   --pass-env <names>   Comma-separated environment variables that look like secrets and that commands need (e.g. "NPM_TOKEN")
  *   --allow <patterns>   Comma-separated command whitelist (e.g. "npm test,npm run *,git status")
  *   --budget <tokens>    Budget ceiling in tokens (default: 100000)
  *   --pipe               Pipe mode: read JSON commands from stdin, write JSON to stdout
@@ -39,6 +40,7 @@ function parseArgs(argv: string[]): {
   budgetCeiling: number;
   pipe: boolean;
   board: string;
+  passEnv?: string[];
 } {
   let basePath = process.cwd();
   let autoApprove = false;
@@ -46,6 +48,7 @@ function parseArgs(argv: string[]): {
   let budgetCeiling = 100_000;
   let pipe = false;
   let board = 'main';
+  let passEnv: string[] | undefined;
 
   for (let i = 0; i < argv.length; i++) {
     const arg = argv[i];
@@ -55,6 +58,8 @@ function parseArgs(argv: string[]): {
       autoApprove = true;
     } else if (arg === '--allow' && argv[i + 1]) {
       allowedCommands = argv[++i].split(',').map(s => s.trim());
+    } else if (arg === '--pass-env' && argv[i + 1]) {
+      passEnv = argv[++i].split(',').map(s => s.trim()).filter(s => s !== '');
     } else if (arg === '--budget' && argv[i + 1]) {
       budgetCeiling = parseInt(argv[++i], 10) || 100_000;
     } else if (arg === '--pipe') {
@@ -64,7 +69,7 @@ function parseArgs(argv: string[]): {
     }
   }
 
-  return { basePath, autoApprove, allowedCommands, budgetCeiling, pipe, board };
+  return { basePath, autoApprove, allowedCommands, budgetCeiling, pipe, board, passEnv };
 }
 
 // ── Version ───────────────────────────────────────────────────────────────────
@@ -120,6 +125,7 @@ async function main(): Promise<void> {
       allowedPaths: ['.'],
       autoApproveReads: true,
     },
+    passEnv: args.passEnv,
     autoApproveAll: args.autoApprove,
     onApproval: args.autoApprove
       ? undefined

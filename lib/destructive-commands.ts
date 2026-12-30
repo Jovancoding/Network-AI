@@ -18,6 +18,8 @@ interface SimpleCommand {
   piped: boolean;
   /** Text of a here-document given to it */
   input: string;
+  /** Files that `>` and `>>` write to */
+  targets: string[];
 }
 
 /** Commands inside commands (`bash -c "…"`, `$(…)`) are followed this deep. */
@@ -38,6 +40,7 @@ export interface DestructiveCommandOptions {
 class CommandReader {
   readonly commands: SimpleCommand[] = [];
   private i = 0;
+  private noBrackets = false;
 
   constructor(private readonly text: string, private readonly powershell: boolean) {
     this.read(0);
@@ -47,14 +50,22 @@ class CommandReader {
   private read(nesting: number): void {
     const { text } = this;
     const docs: Array<{ end: string; target: SimpleCommand }> = [];
-    let current: SimpleCommand = { words: [], piped: false, input: '' };
+    let current: SimpleCommand = { words: [], piped: false, input: '', targets: [] };
     let word = '';
     let inWord = false;
     let isTarget = false;
+    let writes = false;
+    let isInput = false;
     let brackets = 0;
     const endWord = () => {
       if (inWord) {
-        if (isTarget) isTarget = false;
+        if (isTarget) {
+          isTarget = false;
+          if (writes) current.targets.push(word);
+          // `bash <<< "…"`
+          if (isInput) current.input += word;
+          isInput = false;
+        }
         else current.words.push(word);
       }
       word = '';
@@ -63,8 +74,8 @@ class CommandReader {
     const endCommand = (piped: boolean) => {
       endWord();
       isTarget = false;
-      if (current.words.length > 0) this.commands.push(current);
-      current = { words: [], piped, input: '' };
+      if (current.words.length > 0 || current.targets.length > 0) this.commands.push(current);
+      current = { words: [], piped, input: '', targets: [] };
     };
     const add = (part: string) => {
       word += part;
@@ -94,7 +105,9 @@ class CommandReader {
       } else if (c === '"') {
         add(this.readDoubleQuotes(nesting));
       } else if (c === '$' && next === '(' && text[this.i + 2] === '(') {
-        const stop = text.indexOf('))', this.i);
+        // Searched only once when there is none, so that the time stays linear.
+        const stop = this.noBrackets ? -1 : text.indexOf('))', this.i);
+        if (stop < 0) this.noBrackets = true;
         add('$');
         if (stop > 0) this.i = stop + 1;
       } else if (c === '$' && next === '(' && nesting < MAX_DEPTH) {
@@ -102,9 +115,9 @@ class CommandReader {
         this.read(nesting + 1);
         add('$');
       } else if ((c === '$' || c === '@') && next === '{') {
-        const stop = text.indexOf('}', this.i);
         // A hash table of PowerShell may be long; a variable or stash name is not.
-        if (stop > 0 && stop - this.i < 200) this.i = stop;
+        const stop = text.slice(this.i, this.i + 200).indexOf('}');
+        if (stop > 0) this.i += stop;
         add(c);
       } else if (c === '{' && next === '}') {
         add('{}');
@@ -114,10 +127,13 @@ class CommandReader {
         endWord();
         while ('>&|'.includes(text[this.i + 1] ?? ' ')) this.i++;
         isTarget = true;
+        writes = c === '>';
       } else if (c === '<' && next === '<' && text[this.i + 2] === '<') {
         endWord();
         this.i += 2;
         isTarget = true;
+        writes = false;
+        isInput = true;
       } else if (c === '<' && next === '<') {
         endWord();
         let at = this.i + (text[this.i + 2] === '-' ? 3 : 2);
@@ -200,8 +216,9 @@ class CommandReader {
 
 /** Words that start another command, with their options that take a value. */
 const WRAPPERS: Record<string, readonly string[]> = {
-  sudo: ['--user', '--group', '-u', '-g', '-h', '-p', '-C', '-D', '-R', '-T'], doas: ['-u', '-C'], env: ['-u', '-C', '-S'], xargs: ['-n', '-I', '-P', '-L', '-d', '-s', '-a', '-E'],
-  npx: ['-p', '--package'], bunx: [], pnpx: [], nohup: [], time: [], nice: ['-n'], command: [], exec: ['-a'], builtin: [], timeout: ['-s', '-k'],
+  sudo: ['--user', '--group', '--chdir', '-u', '-g', '-h', '-p', '-C', '-D', '-R', '-T'], doas: ['-u', '-C'], env: ['-u', '-C', '--unset', '--chdir'], xargs: ['--max-args', '--max-procs', '--max-lines', '--delimiter', '--arg-file', '-n', '-I', '-P', '-L', '-d', '-s', '-a', '-E'],
+  npx: ['-p', '--package'], bunx: [], pnpx: [], nohup: [], time: [], nice: ['-n'], command: [], exec: ['-a'], builtin: [], timeout: ['-s', '-k', '--signal', '--kill-after'], setsid: [], stdbuf: ['-i', '-o', '-e'], winpty: [],
+  caffeinate: ['-t', '-w'], unbuffer: [], ionice: ['-c', '-n'], 'xvfb-run': ['-n', '-s', '-e'],
   do: [], then: [], else: [], if: [], while: [], until: [], wsl: ['-d', '-u'], '!': [], '&': [],
 };
 
@@ -332,7 +349,7 @@ function isDestructive(command: SimpleCommand, previous: SimpleCommand | undefin
       return args.some((a) => !a.startsWith('-')) || dashes >= 0;
     case 'find': {
       const exec = all.findIndex((a) => /^-(?:exec|ok)(?:dir)?$/.test(a));
-      if (exec >= 0 && isDestructive({ words: all.slice(exec + 1), piped: false, input: '' }, undefined, depth + 1, options)) return true;
+      if (exec >= 0 && isDestructive({ words: all.slice(exec + 1), piped: false, input: '', targets: [] }, undefined, depth + 1, options)) return true;
       const filtered = lower.some((a, i) => /^-(?:empty|[acm]time|[acm]min|newer\w{0,2}|size)$/.test(a) || (/^-i?(?:name|path|regex|wholename)$/.test(a) && !/^\*?$/.test(lower[i + 1] ?? '')));
       return lower.includes('-delete') && !filtered;
     }
@@ -363,4 +380,56 @@ function findDestructive(text: string, depth: number, options: DestructiveComman
  */
 export function isDestructiveCommand(command: string, options: DestructiveCommandOptions = {}): boolean {
   return typeof command === 'string' && findDestructive(command, 0, options);
+}
+
+/** One command of a command line, for other checks. */
+export interface ListedCommand {
+  /** All words, without quotes */
+  words: string[];
+  /** The words from the program on, without assignments and wrappers such as `sudo` */
+  program: string[];
+  /** Files that `>` and `>>` write to */
+  targets: string[];
+  /** Commands inside commands went too deep to be followed */
+  tooDeep?: true;
+}
+
+/** Every command in a command line, also those inside `$(…)`, `bash -c "…"`, `eval`, `find -exec`, and scripts given as here-documents. */
+export function listCommands(text: string, options: Pick<DestructiveCommandOptions, 'shell'> = {}, depth = 0): ListedCommand[] {
+  if (depth > MAX_DEPTH) return [{ words: [], program: [], targets: [], tooDeep: true }];
+  const { commands } = new CommandReader(text, options.shell === 'powershell');
+  return commands.flatMap((c, i): ListedCommand[] => {
+    const program = unwrap(c.words);
+    const name = programName(program[0] ?? '');
+    const args = program.slice(1);
+    const lower = args.map((a) => a.toLowerCase());
+    const inner = (script: string, shell = options.shell): ListedCommand[] => (script === '' ? [] : listCommands(script, { shell }, depth + 1));
+    const listed: ListedCommand[] = [{ words: c.words, program, targets: c.targets }];
+    if (['bash', 'sh', 'zsh', 'dash', 'ksh'].includes(name)) {
+      const at = args.findIndex((a) => /^-[a-z]*c$/i.test(a));
+      const piped = c.piped ? commands[i - 1] : undefined;
+      // `echo "…" | sh`
+      const echoed = piped && ['echo', 'printf'].includes(programName(piped.words[0] ?? '')) ? piped.words.slice(1).join(' ').replace(/\\n/g, '\n') : piped?.input ?? '';
+      const script = at >= 0 ? args.slice(at + 1).find((a) => a !== '--') ?? '' : '';
+      listed.push(...inner(script), ...inner(c.input), ...inner(echoed));
+    } else if (name === 'powershell' || name === 'pwsh') {
+      const at = lower.findIndex((a) => /^-c(?:o(?:m(?:m(?:a(?:nd?)?)?)?)?)?$/.test(a));
+      listed.push(...inner(at >= 0 ? args.slice(at + 1).join(' ') : args.find((a) => /\s/.test(a)) ?? '', 'powershell'));
+    } else if (name === 'cmd') {
+      const at = lower.findIndex((a) => /^\/{1,2}[ck]$/.test(a));
+      listed.push(...inner(at >= 0 ? args.slice(at + 1).join(' ') : ''));
+    } else if (['eval', 'iex', 'invoke-expression'].includes(name)) listed.push(...inner(args.join(' ')));
+    else if (['tmux', 'screen', 'ssh', 'script', 'su', 'watch', 'npx', 'npm', 'env'].includes(programName(c.words.find((w) => !/^\w+=/.test(w)) ?? '')) && c.words.some((a) => /\s/.test(a) && /^\S+\s/.test(a))) {
+      const outer = programName(c.words.find((w) => !/^\w+=/.test(w)) ?? '');
+      // `npx -c "…"` and `env -S "…"`: only these options take a command, everything else is an argument.
+      const at = c.words.findIndex((w) => (outer === 'env' ? /^(?:-S|--split-string)$/ : /^(?:-c|--call)$/).test(w));
+      const texts = ['npx', 'npm', 'env'].includes(outer) ? (at >= 0 ? c.words.slice(at + 1, at + 2) : []) : args.filter((a) => /\s/.test(a));
+      listed.push(...texts.flatMap((a) => inner(a)));
+    }
+    else if (name === 'find') {
+      const at = args.findIndex((a) => /^-(?:exec|ok)(?:dir)?$/.test(a));
+      if (at >= 0) listed.push({ words: args.slice(at + 1), program: unwrap(args.slice(at + 1)), targets: [] });
+    }
+    return listed;
+  });
 }

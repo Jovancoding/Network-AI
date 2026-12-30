@@ -22,7 +22,7 @@ import { FederatedBudget } from '../lib/federated-budget';
 import { EnvironmentManager } from '../lib/env-manager';
 import { alarmStatus, emergencyStop, listAlarm, removeAlarm, setUpAlarm, undoEmergencyStop } from '../lib/host-guard';
 import { detectAi, formatDetectorReport, trustDetected, untrustDetected } from '../lib/ai-detector';
-import { ClaudeHookBridge } from '../lib/claude-hooks';
+import { ClaudeHookBridge, type RefusalAlert } from '../lib/claude-hooks';
 import { listInstalledSkills, SkillApprovals, type CheckedSkill } from '../lib/installed-skills';
 import { isSafeForSecrets } from '../lib/http-guards';
 import {
@@ -98,7 +98,7 @@ import { signQuarantineRelease } from '../lib/defence/quarantine';
 import { newIncidentId, signEvidence, snapshotEvidence, verifyEvidence } from '../lib/defence/evidence';
 import { createPrivateKey } from 'crypto';
 import { packValue } from '../lib/plain-data';
-import { DirectiveVerifier, EscalationLedger, LedgerInUseError, MAX_DIRECTIVE_MS, signDirective, startEscalationServer, verifyLedgerFile, type DirectiveBody, type EscalationLedgerOptions, type EscalationMessage } from '../lib/governance';
+import { DirectiveVerifier, EscalationClient, EscalationLedger, LedgerInUseError, MAX_DIRECTIVE_MS, signDirective, startEscalationServer, verifyLedgerFile, type DirectiveBody, type EscalationLedgerOptions, type EscalationMessage } from '../lib/governance';
 import type { SecurityEvent } from '../lib/defence/siem';
 
 // eslint-disable-next-line @typescript-eslint/no-var-requires
@@ -1334,6 +1334,21 @@ skillsCmd.command('reset')
 const hookCmd = program.command('hook')
   .description('Coding-agent hook bridge — audit/gate tool calls through AuthGuardian (PreToolUse/PostToolUse of Claude Code and Codex, UserPromptExpansion of Claude Code, BeforeTool of Gemini CLI)');
 
+/** Report an agent that was refused too often. A failure is only written to standard error: the call is refused already. */
+async function reportRefusals(alert: RefusalAlert, url: string, secretFile: string, spoolFile: string): Promise<void> {
+  const note = (why: string) => { process.stderr.write(`network-ai hook: ${why}\n`); };
+  try {
+    const client = new EscalationClient({ url, secret: fs.readFileSync(secretFile, 'utf8').trim(), spoolFile, timeoutMs: 1_000, siem: { record: (e: { message?: unknown }) => { note(`the escalation ledger did not take the report: ${String(e.message ?? '')}`); } } });
+    await client.report({
+      severity: 'high', kind: 'repeated-refusals', subject: alert.sessionId ?? alert.agentId, agentId: alert.agentId,
+      summary: `Network-AI refused ${alert.total} calls of ${alert.agentId}, ${alert.inARow} of them in a row${alert.mode === 'enforce' ? ', and stopped it' : ''}. The last one: ${alert.reason}`,
+    });
+    await client.close();
+  } catch (err) {
+    note(`no report was sent: ${err instanceof Error ? err.message : String(err)}`);
+  }
+}
+
 hookCmd.command('pre-tool-use')
   .description('Handle a PreToolUse, BeforeTool, or UserPromptExpansion hook event: reads hook JSON from stdin, writes a permission decision to stdout')
   .option('--mode <mode>', "'observe' (audit only) or 'enforce' (AuthGuardian-gated); neither skips Claude Code\'s own permission prompt", process.env['NETWORK_AI_HOOKS_MODE'] ?? 'observe')
@@ -1343,8 +1358,13 @@ hookCmd.command('pre-tool-use')
   .option('--block-destructive', 'deny shell commands that delete folders, force-push, or throw away uncommitted work (a tripwire, not a sandbox)')
   .option('--allow <pattern...>', 'regex pattern(s) — matching tool calls are allowed and skip Claude Code\'s permission prompt; anchor them (^...$)')
   .option('--blocked-decision <decision>', "decision when the guardian denies: 'ask' (escalate to human) or 'deny'", 'ask')
+  .option('--allow-test-changes', 'do not ask before an existing test is changed or deleted (enforce mode)')
+  .option('--max-refusals <n>', 'refused calls in a row after which the agent is stopped (enforce mode) or you are warned; 0 = never', '3')
+  .option('--max-refusals-total <n>', 'the same for all refused calls of a session; 0 = never', '20')
+  .option('--report-to <url>', 'also report it to your escalation ledger, as a monitor')
+  .option('--report-secret <file>', "file with the monitor secret for --report-to; use one for this hook only, because the agent may be able to read it")
   .option('--approved-skills <file>', 'the skills that "network-ai skills approve" has saved (default: ~/.network-ai/approved_skills.json)')
-  .action(async (opts: { approvedSkills?: string; mode: string; agent: string; trust: number; deny?: string[]; blockDestructive?: boolean; allow?: string[]; blockedDecision: string }, cmd: Command) => {
+  .action(async (opts: { approvedSkills?: string; mode: string; agent: string; trust: number; deny?: string[]; blockDestructive?: boolean; allow?: string[]; blockedDecision: string; allowTestChanges?: boolean; maxRefusals: string; maxRefusalsTotal: string; reportTo?: string; reportSecret?: string }, cmd: Command) => {
     const g = cmd.optsWithGlobals<{ data: string; json: boolean }>();
     // Claude Code only blocks a PreToolUse call on exit code 2; any other
     // failure lets the tool run, so every error here must fail closed.
@@ -1353,6 +1373,10 @@ hookCmd.command('pre-tool-use')
       process.exit(2);
     }
     if (opts.mode !== 'observe' && opts.mode !== 'enforce') failClosed(`invalid --mode: ${opts.mode} (use observe|enforce)`);
+    const count = (name: string, text: string): number => (/^\d{1,6}$/.test(text) ? Number(text) : failClosed(`invalid ${name}: ${text} (use a whole number from 0)`));
+    const refusalLimits = { inARow: count('--max-refusals', opts.maxRefusals), total: count('--max-refusals-total', opts.maxRefusalsTotal) };
+    if ((opts.reportTo === undefined) !== (opts.reportSecret === undefined)) failClosed('--report-to and --report-secret belong together');
+    let alert: RefusalAlert | undefined;
     if (opts.blockedDecision !== 'ask' && opts.blockedDecision !== 'deny') failClosed(`invalid --blocked-decision: ${opts.blockedDecision} (use ask|deny)`);
     try {
       const dataDir = resolveHookData(g);
@@ -1365,6 +1389,10 @@ hookCmd.command('pre-tool-use')
         allowPatterns: opts.allow,
         blockedDecision: opts.blockedDecision,
         approvedSkillsPath: opts.approvedSkills,
+        allowTestChanges: opts.allowTestChanges === true,
+        refusalLimits,
+        startedAt: Date.now() - process.uptime() * 1000,
+        onRefusalAlert: (a) => { alert = a; },
         auditLogPath: path.join(dataDir, 'hooks_audit.jsonl'),
         guardianAuditLogPath: path.join(dataDir, 'audit_log.jsonl'),
         trustConfigPath: path.join(dataDir, 'trust_levels.json'),
@@ -1374,7 +1402,9 @@ hookCmd.command('pre-tool-use')
       const out = input.hook_event_name === 'BeforeTool' ? await bridge.handleBeforeTool(input)
         : input.hook_event_name === 'UserPromptExpansion' ? await bridge.handleUserPromptExpansion(input)
         : await bridge.handlePreToolUse(input);
+      // The answer is out first, but the agent's program may wait for the end of this process, so the report gets little time.
       process.stdout.write(JSON.stringify(out) + '\n');
+      if (alert && opts.reportTo && opts.reportSecret) await reportRefusals(alert, opts.reportTo, opts.reportSecret, path.join(dataDir, 'hook_reports.spool'));
     } catch (err) {
       failClosed(err instanceof Error ? err.message : String(err));
     }
