@@ -143,7 +143,7 @@ The setting is read once and frozen; at runtime it can only be **tightened** (`t
 | **Cognitive caps** (`EffortPolicy`, `ThinkingBlockManager`) | Per-tier effort ceiling, thinking-token budget, output cap, and sub-agent depth limit. |
 | **Canaries & export** (`CanaryRegistry`, `HashChainSink`) | Decoy values that flag exfiltration when they appear in output; strict-mode events hash-chained to an append-only store outside the agents' process. |
 
-In `enforce` mode `AgentRuntime` also forces `sourceProtection` and withholds secret-like environment variables from child processes.
+In `enforce` mode `AgentRuntime` also forces `sourceProtection`. In every mode it withholds environment variables that look like secrets from the programs it starts; name the ones they need in `passEnv: ['NPM_TOKEN']`.
 
 ```typescript
 import { createAsiConfig, ProofGate, CapabilityIssuer, SignedAttestationVerifier, AgentRuntime } from 'network-ai';
@@ -588,6 +588,12 @@ network-ai skills reset            # forget every approval
 - Not in the list: skills that a program has built in, that your organization installs, that you name only on the command line (`--plugin-dir`, `--add-dir`), or that lie beyond the first 5,000 folders of the project. The hook does not ask before their use. For a skill of an installed plugin whose files it cannot find, it asks every time, but does not stop one that you start yourself.
 - A skill with Python scripts can change itself: Python writes `__pycache__` into its folder. Set `PYTHONDONTWRITEBYTECODE=1`, or approve the skill once more after its first use.
 - Codex and Gemini CLI: the list and the question before an install work, with `--mode enforce`. Both refuse the call instead of asking, because their hooks cannot ask you. The check before a skill is used works only in Claude Code.
+
+**What else the hook looks at**
+
+- **Agents without a hook.** In both modes it refuses a command that starts Claude Code, Codex, or Gemini CLI in a way that skips the hooks, such as `claude --bare`, `CLAUDE_CODE_SIMPLE=1`, another `CLAUDE_CONFIG_DIR`, or `codex features disable hooks`. A plain `claude -p "..."` is fine. It cannot see a start that is hidden in a script, and it does not check whether you set up the hook in the other program or folder: put the hook in your user settings to cover every project.
+- **Changed tests.** In enforce mode it asks before an existing test, or the settings of a test program, is changed, moved, or deleted, because an agent can also make a test pass by weakening it. New tests are free. It reads the text of commands, so it does not see every way: a script, `git apply`, or `rm -rf src` with tests inside is not noticed. Codex and Gemini CLI cannot ask, so there the call is refused. `--allow-test-changes` switches this off.
+- **Repeated refusals.** After 3 refusals in a row, or 20 in a session, the agent is stopped in enforce mode, and you are warned in observe mode. See [docs/governance.md](docs/governance.md#when-the-hook-refuses-an-agent-again-and-again).
 
 ---
 

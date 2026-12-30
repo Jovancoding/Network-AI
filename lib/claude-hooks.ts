@@ -48,6 +48,8 @@ import { AuthGuardian } from './auth-guardian';
 import { plainName } from './caution';
 import { isDestructiveCommand } from './destructive-commands';
 import { ValidationError } from './errors';
+import { changedTest, isTestPath, startsAgentWithoutHooks } from './hook-tripwires';
+import { RefusalCount, type RefusalLimits } from './refusal-count';
 import { APPROVED_SKILLS_FILE, defaultApprovedSkillsPath, SkillApprovals, type CheckedSkill } from './installed-skills';
 
 // ============================================================================
@@ -92,6 +94,11 @@ export interface PreToolUseHookOutput {
     permissionDecision?: HookPermissionDecision;
     permissionDecisionReason?: string;
   };
+  /** `false` ends the turn of the agent: too many refusals */
+  continue?: false;
+  stopReason?: string;
+  /** Shown to the person, not to the agent */
+  systemMessage?: string;
 }
 
 /**
@@ -102,6 +109,10 @@ export interface PreToolUseHookOutput {
 export interface BeforeToolHookOutput {
   decision?: 'deny';
   reason?: string;
+  /** `false` ends the turn of the agent: too many refusals */
+  continue?: false;
+  stopReason?: string;
+  systemMessage?: string;
 }
 
 /** JSON for the `UserPromptExpansion` hook. An empty object lets the skill start. */
@@ -122,6 +133,24 @@ export interface HookAuditEntry {
   sessionId?: string;
   agentId: string;
   mode: 'observe' | 'enforce';
+  /** Codex only: the turn that the call belongs to */
+  turnId?: string;
+  /** This refusal belongs to a call that the agent made together with the one before */
+  together?: true;
+  /** This refusal reached the limit of `refusalLimits` */
+  stopped?: true;
+}
+
+/** An agent reached the limit of refused calls. */
+export interface RefusalAlert {
+  sessionId?: string;
+  agentId: string;
+  mode: 'observe' | 'enforce';
+  /** Refusals in a row, and since the last stop */
+  inARow: number;
+  total: number;
+  /** Why the last call was refused */
+  reason: string;
 }
 
 /** Options for the ClaudeHookBridge */
@@ -203,8 +232,27 @@ export interface ClaudeHookBridgeOptions {
    * Allow tool calls that launch a coding agent with its permission system
    * disabled (`--dangerously-skip-permissions`, `--yolo`, ...). Refused by
    * default in both modes: a governed agent must not start an ungoverned one.
+   * The same goes for options and variables that skip the hooks of the agent
+   * (`--bare`, `CLAUDE_CODE_SIMPLE=1`, `-c features.hooks=false`, ...).
    */
   allowPermissionBypassFlags?: boolean;
+  /**
+   * In enforce mode, a call that changes, moves, or deletes an existing test
+   * asks a person: an agent can also make a test pass by weakening it. New
+   * tests are free. `true` switches the question off. Default: `false`.
+   */
+  allowTestChanges?: boolean;
+  /**
+   * When an agent is refused this often, it is probably looking for a way
+   * around: in enforce mode its turn ends, in observe mode the person gets a
+   * warning. Default: 3 refusals in a row (calls at the same moment count
+   * once), or 20 in a session. `false` switches it off.
+   */
+  refusalLimits?: Partial<RefusalLimits> | false;
+  /** When this call began (default: when it is handled). A command-line hook passes the start of its process. */
+  startedAt?: number;
+  /** Called when the limit is reached, e.g. to report it to your escalation ledger. */
+  onRefusalAlert?: (alert: RefusalAlert) => void;
 }
 
 /**
@@ -362,6 +410,16 @@ function shellsOf(toolName: string, input: ClaudeHookInput): Array<'bash' | 'pow
   return process.platform === 'win32' && (input.hook_event_name === 'BeforeTool' || 'turn_id' in input) ? ['bash', 'powershell'] : ['bash'];
 }
 
+/** The project: where the agent was started, or else the folder with `.git`. */
+function projectRoot(cwd: string): string {
+  const started = process.env['CLAUDE_PROJECT_DIR'] ?? process.env['GEMINI_PROJECT_DIR'];
+  if (started && !path.relative(started, cwd).startsWith('..') && !path.isAbsolute(path.relative(started, cwd))) return path.resolve(started);
+  for (let at = path.resolve(cwd); ; at = path.dirname(at)) {
+    if (fs.existsSync(path.join(at, '.git'))) return at;
+    if (at === path.dirname(at)) return path.resolve(cwd);
+  }
+}
+
 /** Whether a path is too long or deep to resolve safely in a hook. */
 function isPathTooLong(p: string): boolean {
   return p.length > MAX_PATH_LENGTH || p.split(/[\\/]/).length > MAX_PATH_SEGMENTS;
@@ -388,7 +446,7 @@ const NON_MUTATING_TOOLS: ReadonlySet<string> = new Set([
 ]);
 
 /** File names of the bridge's own audit and trust files, wherever they are kept. */
-const PROTECTED_FILE_NAMES: readonly string[] = ['hooks_audit.jsonl', 'audit_log.jsonl', 'trust_levels.json', APPROVED_SKILLS_FILE];
+const PROTECTED_FILE_NAMES: readonly string[] = ['hooks_audit.jsonl', 'audit_log.jsonl', 'trust_levels.json', 'hook_reports.spool', APPROVED_SKILLS_FILE];
 
 /** Coding-agent settings, hooks, plugins and instructions, git hooks, and an installed copy of Network-AI, as normalized paths. */
 const PROTECTED_PATH_RES: readonly RegExp[] = [
@@ -528,6 +586,14 @@ function collectInputStrings(value: unknown, out: string[], depth = 0): boolean 
 
 const MAX_INPUT_DEPTH = 32;
 
+/** The strings in fields that hold a command, at any depth. `false` when it is nested too deep. */
+function collectCommandStrings(value: unknown, out: string[], depth = 0): boolean {
+  if (value === null || typeof value !== 'object') return true;
+  if (depth >= MAX_INPUT_DEPTH) return false;
+  return Object.entries(value as Record<string, unknown>).every(([key, inner]) => (
+    /^(?:commands?|cmd|script|args|argv|arguments|program|executable)$/i.test(key) ? collectInputStrings(inner, out, depth + 1) : collectCommandStrings(inner, out, depth + 1)));
+}
+
 /**
  * Shorten a target string for audit-log / decision-reason DISPLAY only.
  * Never use this output for security matching — see {@link extractFullTarget}.
@@ -643,6 +709,10 @@ export class ClaudeHookBridge {
   private readonly maxInputLength: number;
   private readonly allowBypassFlags: boolean;
   private readonly blockDestructive: boolean;
+  private readonly allowTestChanges: boolean;
+  private readonly refusals: RefusalCount | null;
+  private readonly startedAt: number | undefined;
+  private readonly onRefusalAlert: ((alert: RefusalAlert) => void) | null;
   private readonly approvedSkillsPath: string;
   /** Normalized paths of this bridge's own files and the agent's relocated config directory */
   private readonly protectedPaths: readonly string[];
@@ -659,6 +729,10 @@ export class ClaudeHookBridge {
     this.blockedDecision = options.blockedDecision ?? 'ask';
     this.auditLogPath = options.auditLogPath ? path.resolve(options.auditLogPath) : null;
     this.onAudit = options.onAudit ?? null;
+    this.allowTestChanges = options.allowTestChanges === true;
+    this.refusals = options.refusalLimits === false ? null : new RefusalCount(this.auditLogPath, options.refusalLimits);
+    this.startedAt = options.startedAt;
+    this.onRefusalAlert = options.onRefusalAlert ?? null;
     this.maxTargetLength = options.maxTargetLength ?? 65_536;
     this.maxInputLength = options.maxInputLength ?? 1_048_576;
 
@@ -737,6 +811,11 @@ export class ClaudeHookBridge {
         `Target exceeds maxTargetLength (${fullTarget.length} > ${this.maxTargetLength} chars) — denied for safe evaluation`);
     }
 
+    // 0a. Too many refusals in this turn of Codex, which a hook cannot end.
+    if (this.mode === 'enforce' && this.isCodex(input) && this.refusals?.isStopped(input.session_id, input.turn_id)) {
+      return this.decide(input, toolName, displayTarget, 'deny', 'Network-AI refused too many calls, so it refuses every call until a person writes again. Stop, and tell the person what you could not do', true);
+    }
+
     // 0b. Refuse launching a coding agent with its permission system disabled.
     if (!this.allowBypassFlags) {
       const strings: string[] = [];
@@ -747,6 +826,15 @@ export class ClaudeHookBridge {
         return this.decide(input, toolName, displayTarget, 'deny', complete
           ? 'Refused: tool call launches a coding agent with its permission system disabled, or with arguments built by shell expansion'
           : 'Tool input too deeply nested to check for permission-bypass flags — denied for safe evaluation');
+      }
+    }
+
+    // 0c. Refuse launching a coding agent that skips its hooks.
+    if (!this.allowBypassFlags && !FILE_EDIT_TOOLS.has(toolName) && !NON_MUTATING_TOOLS.has(toolName) && toolName !== 'apply_patch') {
+      const option = this.launchWithoutHooks(toolName, input);
+      if (option !== null) {
+        return this.decide(input, toolName, displayTarget, 'deny',
+          `Refused: this starts a coding agent without its hooks (${option}), so nothing would check what it does. Start it without this, or let a person start it`);
       }
     }
 
@@ -783,6 +871,13 @@ export class ClaudeHookBridge {
     if (touchesOwnControls && this.mode === 'enforce') {
       return this.decide(input, toolName, displayTarget, 'ask',
         'This call may change the settings, hooks, skills, or logs that control this agent, so a person must confirm it');
+    }
+
+    // 2a. An agent can also make a test pass by changing the test.
+    const test = this.mode === 'enforce' && !this.allowTestChanges ? this.testChangedBy(toolName, input) : null;
+    if (test !== null) {
+      return this.decide(input, toolName, displayTarget, 'ask',
+        `This call changes or deletes an existing test (${plainName(test)}), so a person must confirm it (--allow-test-changes of the hook switches this question off)`);
     }
 
     // 2b. A skill brings instructions of somebody else, so a person looks at it first.
@@ -895,8 +990,8 @@ export class ClaudeHookBridge {
   async handleBeforeTool(input: ClaudeHookInput): Promise<BeforeToolHookOutput> {
     const name = typeof input.tool_name === 'string' ? input.tool_name : 'unknown';
     const out = await this.handlePreToolUse({ ...input, tool_name: Object.hasOwn(GEMINI_TOOL_NAMES, name) ? GEMINI_TOOL_NAMES[name] : name });
-    const { permissionDecision: decision, permissionDecisionReason: reason } = out.hookSpecificOutput;
-    return decision === 'deny' || decision === 'ask' ? { decision: 'deny', reason: reason ?? 'Blocked by Network-AI' } : {};
+    const { hookSpecificOutput: { permissionDecision: decision, permissionDecisionReason: reason }, ...stop } = out;
+    return decision === 'deny' || decision === 'ask' ? { decision: 'deny', reason: reason ?? 'Blocked by Network-AI', ...stop } : {};
   }
 
   /**
@@ -950,6 +1045,49 @@ export class ClaudeHookBridge {
     const real = resolveExisting(abs);
     return normalizePathText(real) === normalizePathText(abs)
       || this.allowPatterns.some((re) => re.test(real) || re.test(real.replace(/\\/g, '/')));
+  }
+
+  /** The option or variable with which a call starts a coding agent without its hooks. */
+  private launchWithoutHooks(toolName: string, input: ClaudeHookInput): string | null {
+    const toolInput = input.tool_input ?? {};
+    const command = toolInput['command'];
+    if (SHELL_TOOLS.has(toolName) && typeof command === 'string') {
+      return shellsOf(toolName, input).map((shell) => startsAgentWithoutHooks(command, { shell })).find((o) => o !== null) ?? null;
+    }
+    // Of other tools, only fields that hold a command: an issue or a document may mention one.
+    const strings: string[] = [];
+    if (!collectCommandStrings(toolInput, strings) || strings.reduce((n, s) => n + s.length, 0) > this.maxTargetLength) return 'too long or nested to be checked';
+    // Joined as well: the program and its options may be separate fields.
+    return [...strings, strings.join(' ')].map((s) => startsAgentWithoutHooks(s)).find((o) => o !== null) ?? null;
+  }
+
+  /** The existing test that a call changes, moves, or deletes. */
+  private testChangedBy(toolName: string, input: ClaudeHookInput): string | null {
+    if (NON_MUTATING_TOOLS.has(toolName)) return null;
+    const cwd = this.cwdOf(input);
+    const toolInput = input.tool_input ?? {};
+    const root = projectRoot(cwd);
+    // Gemini CLI has a field for the folder.
+    const own = ['dir_path', 'directory'].map((key) => toolInput[key]).filter((v): v is string => typeof v === 'string' && v !== '');
+    const everywhere = (p: string, folders: readonly string[]): string[] => (isPathTooLong(p) ? [] : [cwd, ...[...own, ...folders].slice(0, 20).map((f) => toAbsolute(cwd, f))].map((from) => toAbsolute(from, p)));
+    const isExisting = (p: string, folders: readonly string[] = []): boolean => everywhere(p, folders).some((abs) => {
+      // `tests/*.ts`: the shell looks for the files later.
+      if (!/[*?[]/.test(p) && !fs.existsSync(abs)) return false;
+      // Relative to the project: neither a scratch file elsewhere nor a project in a folder named `test` counts.
+      return [[root, abs], [resolveExisting(root), resolveExisting(abs)]].some(([from, to]) => {
+        const rel = path.relative(from, to);
+        return !rel.startsWith('..') && !path.isAbsolute(rel) && isTestPath(rel);
+      });
+    });
+    const isFolder = (p: string, folders: readonly string[]): boolean => everywhere(p, folders).some((abs) => fs.statSync(abs, { throwIfNoEntry: false })?.isDirectory() === true);
+    const command = toolInput['command'] ?? (toolName === 'apply_patch' ? toolInput['input'] : undefined);
+    if ((SHELL_TOOLS.has(toolName) || toolName === 'apply_patch') && typeof command === 'string') {
+      return shellsOf(toolName, input).map((shell) => changedTest(command, { isExistingTest: isExisting, isFolder }, shell)).find((t) => t !== null) ?? null;
+    }
+    // Other programs with a file tool say in its name what it does.
+    if (!FILE_EDIT_TOOLS.has(toolName) && !/write|edit|delete|remove|move|rename|replace|update|patch|create/i.test(toolName)) return null;
+    return [...PATH_FIELDS, 'relative_path', 'source', 'destination', 'paths'].flatMap((key) => toolInput[key])
+      .find((p): p is string => typeof p === 'string' && p !== '' && isExisting(p)) ?? null;
   }
 
   /** Whether Codex runs this hook: by the name given with `--agent`, or by a field that only Codex sends. */
@@ -1024,7 +1162,8 @@ export class ClaudeHookBridge {
     toolName: string,
     target: string,
     decision: HookPermissionDecision | 'none',
-    reason: string
+    reason: string,
+    stoppedBefore = false
   ): PreToolUseHookOutput {
     const codex = this.isCodex(input);
     const refuse = (why: string): string => `${why}. Codex cannot ask you from a hook, so the call is refused. If it is really needed, a person can do it in a terminal`;
@@ -1032,17 +1171,24 @@ export class ClaudeHookBridge {
       decision = 'deny';
       reason = refuse(reason);
     }
+    const cannotAsk = input.hook_event_name === 'BeforeTool';
+    const refused = decision === 'deny' || (cannotAsk && decision === 'ask');
+    const count = refused && !stoppedBefore ? this.refusals?.next(input.session_id, this.startedAt) : undefined;
     const recorded = this.audit({
       timestamp: new Date().toISOString(),
       event: 'PreToolUse',
       toolName,
       target,
-      decision,
+      decision: refused ? 'deny' : decision,
       reason,
       sessionId: input.session_id,
       agentId: this.agentId,
       mode: this.mode,
+      ...(typeof input.turn_id === 'string' ? { turnId: input.turn_id } : {}),
+      ...(count?.together ? { together: true as const } : {}),
+      ...(count?.stop || stoppedBefore ? { stopped: true as const } : {}),
     });
+    this.refusals?.record(input.session_id, refused ? 'deny' : decision, count?.stop === true || stoppedBefore, input.turn_id, count?.together);
     // An enforced call that cannot be recorded needs a person to see it.
     if (!recorded && this.mode === 'enforce' && (decision === 'none' || decision === 'allow')) {
       decision = codex ? 'deny' : 'ask';
@@ -1057,7 +1203,22 @@ export class ClaudeHookBridge {
         permissionDecision: decision,
         permissionDecisionReason: reason,
       },
+      ...(count?.stop ? this.stop(input, count, reason, codex) : {}),
     };
+  }
+
+  /** What is added to the refusal that reaches the limit. */
+  private stop(input: ClaudeHookInput, count: { inARow: number; total: number }, reason: string, codex: boolean): Pick<PreToolUseHookOutput, 'continue' | 'stopReason' | 'systemMessage'> {
+    try {
+      this.onRefusalAlert?.({ sessionId: input.session_id, agentId: this.agentId, mode: this.mode, inARow: count.inARow, total: count.total, reason });
+    } catch {
+      /* an alert that fails must not change the decision */
+    }
+    const what = `Network-AI refused ${count.total} calls of this agent, ${count.inARow} of them in a row. The last one: ${reason}`;
+    if (this.mode === 'observe') return { systemMessage: `${what}. Look at what it is trying to do` };
+    const message = `${what}. The agent was stopped. Look at what it tried to do before you let it go on`;
+    // Codex takes `continue` for a mistake and would run the call.
+    return codex ? { systemMessage: message } : { continue: false, stopReason: message, systemMessage: message };
   }
 
   /** Record an entry; `false` when the audit file could not be written. */

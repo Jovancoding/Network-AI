@@ -634,9 +634,11 @@ async function testRuntime(): Promise<void> {
     const strictRt = new AgentRuntime({ policy: { basePath: base, allowedCommands: ['node -p *'] }, autoApproveAll: true, asi: { proofGate: noGate, config } });
     const scrubbed = await strictRt.exec(`node -p process.env.${key}`, 'a');
     assert(scrubbed.stdout.trim() === 'undefined', 'enforce mode withholds secret-like env vars from children', scrubbed.stdout);
-    const plainRt = new AgentRuntime({ policy: { basePath: base, allowedCommands: ['node *'] }, autoApproveAll: true });
+    const plainRt = new AgentRuntime({ policy: { basePath: base, allowedCommands: ['node *'] }, autoApproveAll: true, scrubEnv: false });
     const visible = await plainRt.exec(`node -p process.env.${key}`, 'a');
-    assert(visible.stdout.trim() === process.env[key], 'runtime without strict mode unchanged');
+    assert(visible.stdout.trim() === process.env[key], 'without strict mode, scrubEnv: false passes them on');
+    const forced = new AgentRuntime({ policy: { basePath: base, allowedCommands: ['node -p *'] }, autoApproveAll: true, scrubEnv: false, asi: { proofGate: noGate, config } });
+    assert((await forced.exec(`node -p process.env.${key}`, 'a')).stdout.trim() === 'undefined', 'enforce mode ignores scrubEnv: false');
   } finally {
     delete process.env[key];
   }

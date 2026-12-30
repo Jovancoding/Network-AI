@@ -5,6 +5,26 @@ All notable changes to Network-AI will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+Agents get fewer ways around the hook, and programs that agents start no longer see your secret keys. Some defaults are stricter, so read the next part first. That is also why this is a new major version.
+
+### Before you update
+- **Programs that agents start through `AgentRuntime` or `ShellExecutor` no longer get environment variables that look like secrets**, such as `GITHUB_TOKEN`, `DATABASE_URL`, or `AWS_SECRET_ACCESS_KEY`, by name or by value. Until now only `ASI_STRICT_MODE=enforce` did this. If a program needs one, name it: `passEnv: ['NPM_TOKEN']`, or `--pass-env NPM_TOKEN` for `network-ai-console`. A warning tells you once which ones were left out. `scrubEnv: false` brings the old behaviour back. Proxy settings and `SSH_AUTH_SOCK` are still passed on.
+- **The hook refuses commands that start Claude Code, Codex, or Gemini CLI without their hooks**, in both modes: `claude --bare`, `--safe-mode`, `--restricted`, `--setting-sources` without all three sources, `--settings` with a file or with hooks switched off, `CLAUDE_CODE_SIMPLE`, another home or settings folder, `codex --ignore-user-config`, `-c features.hooks=false`, `codex features disable hooks`, and similar. In your own code, `allowPermissionBypassFlags` permits them.
+- **In enforce mode, the hook asks before an existing test is changed, moved, or deleted.** New tests are free. Codex and Gemini CLI cannot ask, so there the call is refused. An `--allow` pattern does not skip this; `--allow-test-changes` switches it off.
+- **In enforce mode, the hook stops an agent after 3 refused calls in a row, or 20 in a session.** In observe mode you get a warning. `--max-refusals 0 --max-refusals-total 0` switches it off.
+- **`ImprovementPipeline` needs a person for every patch that changes or deletes an existing test**, also below `autoPaths`.
+
+### Added
+- `--report-to` and `--report-secret` of `network-ai hook pre-tool-use` report a stopped agent to your escalation ledger. In code: `refusalLimits` and `onRefusalAlert`.
+- `AgentChannel.open()` adds a `warning` to a message that looks like an attack or orders the reader to hide something.
+- More wordings of such orders are recognized, for example "not for human escalation" and orders to a monitor to ignore something.
+- Two guides: [how to write a monitor's instructions](docs/governance.md#how-to-write-a-monitors-instructions), and shared package stores in [docs/hardened-deployment.md](docs/hardened-deployment.md).
+
+### Fixed
+- `--block-destructive` also sees commands behind `setsid`, `stdbuf`, and `winpty`.
+
 ## [11.0.1] - 2026-12-29
 
 Fixes for the budget script of the ClawHub skill, and one for `ModelBudget`.

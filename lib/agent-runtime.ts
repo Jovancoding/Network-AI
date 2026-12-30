@@ -17,7 +17,7 @@
 
 import { spawn } from 'child_process';
 import { approvedScripts, changedScript, recordScripts, type ApprovedScript, type CommandContext, type ScriptRecord } from './approved-scripts';
-import { approvalContent, SECRET_ENV, withoutPreview, type ApprovalContent } from './approval-content';
+import { approvalContent, isSecretVariable, withoutPreview, type ApprovalContent } from './approval-content';
 import { cautionFor } from './caution';
 import { killTree } from './process-tree';
 import { resolveProgram } from './program-path';
@@ -235,14 +235,23 @@ export interface AgentRuntimeOptions {
   autoApproveAll?: boolean;
   /**
    * ASI strict mode. Gated tools are `shell_exec` and `file_write`. In
-   * `enforce` mode `sourceProtection` is forced on and secret-like
-   * environment variables are withheld from child processes.
+   * `enforce` mode `sourceProtection` is forced on, and `scrubEnv: false` has
+   * no effect.
    */
   asi?: {
     proofGate?: ProofGate;
     halt?: HaltCoordinator;
     config?: AsiStrictConfig;
   };
+  /**
+   * Programs that agents start do not get environment variables that look like
+   * secrets (`GITHUB_TOKEN`, `DATABASE_URL`, `AWS_SECRET_ACCESS_KEY`, ...), by
+   * name or value. `false` passes everything on. Default: `true`. Commands in
+   * a `sandbox` never get this process's environment.
+   */
+  scrubEnv?: boolean;
+  /** Names of such variables that programs get anyway, e.g. `['NPM_TOKEN']`. An empty list also silences the warning about it. */
+  passEnv?: readonly string[];
   /** Perpetual runtime: every exec/writeFile needs a valid, in-scope lease (`LeaseGuard`). */
   lease?: LeaseCheck;
   /** Perpetual runtime: writes to governance files need an operator-signed approval (`GuardedPaths`). */
@@ -645,16 +654,19 @@ export class ShellExecutor {
   private readonly children = new Map<ChildProcess, (signal: NodeJS.Signals) => boolean>();
   private readonly scrubEnv: boolean;
   private readonly baseEnv: NodeJS.ProcessEnv | undefined;
+  private readonly passEnv: ReadonlySet<string> | undefined;
 
   /**
    * @param policy  Sandbox policy.
-   * @param opts.scrubEnv  Withhold secret-like environment variables from child processes.
+   * @param opts.scrubEnv  Withhold environment variables that look like secrets from child processes. Default: true, unless `baseEnv` is given.
+   * @param opts.passEnv  Names of such variables that child processes get anyway.
    * @param opts.baseEnv  Environment child processes start from (default: this process's environment).
    */
-  constructor(policy: SandboxPolicy, opts: { scrubEnv?: boolean; baseEnv?: NodeJS.ProcessEnv } = {}) {
+  constructor(policy: SandboxPolicy, opts: { scrubEnv?: boolean; passEnv?: readonly string[]; baseEnv?: NodeJS.ProcessEnv } = {}) {
     this.policy = policy;
     this.baseEnv = opts.baseEnv;
-    this.scrubEnv = opts.scrubEnv ?? false;
+    this.scrubEnv = opts.scrubEnv ?? opts.baseEnv === undefined;
+    this.passEnv = opts.passEnv && new Set(opts.passEnv.map((n) => n.toUpperCase()));
   }
 
   /** Terminate every running child process and the programs it started. Returns how many child processes were signalled. */
@@ -730,7 +742,7 @@ export class ShellExecutor {
 
   private childEnv(env: Record<string, string> | undefined): NodeJS.ProcessEnv {
     const inherited = this.baseEnv ?? process.env;
-    const base = this.scrubEnv ? scrubSecretEnv(inherited) : inherited;
+    const base = this.scrubEnv ? scrubSecretEnv(inherited, this.passEnv) : inherited;
     return env ? { ...base, ...env } : base;
   }
 
@@ -880,11 +892,22 @@ export class ShellExecutor {
 /** Appended to output that was cut at the limit. */
 export const OUTPUT_TRUNCATED = '\n[OUTPUT TRUNCATED — exceeded limit]';
 
-/** Copy of `env` without secret-like variables. */
-function scrubSecretEnv(env: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
+let toldAboutSecrets = false;
+
+/** Copy of `env` without variables that look like secrets, except those that the user named. */
+function scrubSecretEnv(env: NodeJS.ProcessEnv, pass: ReadonlySet<string> | undefined): NodeJS.ProcessEnv {
   const out: NodeJS.ProcessEnv = {};
+  const withheld: string[] = [];
   for (const [k, v] of Object.entries(env)) {
-    if (!SECRET_ENV.test(k)) out[k] = v;
+    if (!isSecretVariable(k, v) || pass?.has(k.toUpperCase())) out[k] = v;
+    else withheld.push(k);
+  }
+  if (withheld.length > 0 && pass === undefined && !toldAboutSecrets) {
+    toldAboutSecrets = true;
+    process.emitWarning(
+      `AgentRuntime: programs that agents start do not get these environment variables, because they look like secrets: ${withheld.sort().join(', ')}. Name the ones your programs need in passEnv, for example passEnv: ['${withheld[0]}'].`,
+      { code: 'NAI_SECRETS_WITHHELD' },
+    );
   }
   return out;
 }
@@ -1219,7 +1242,7 @@ export class AgentRuntime extends EventEmitter {
     const enforcing = asiConfig !== undefined && isAsiEnforcing(asiConfig);
     this.asi = opts.asi && asiConfig ? { ...opts.asi, config: asiConfig } : undefined;
     this.policy = new SandboxPolicy(enforcing ? { ...opts.policy, sourceProtection: true } : opts.policy, asiConfig);
-    this.shell = new ShellExecutor(this.policy, { scrubEnv: enforcing });
+    this.shell = new ShellExecutor(this.policy, { scrubEnv: enforcing || opts.scrubEnv !== false, passEnv: opts.passEnv });
     this.files = new FileAccessor(this.policy);
     this.gate = new ApprovalGate(opts.onApproval, opts.autoApproveAll);
 

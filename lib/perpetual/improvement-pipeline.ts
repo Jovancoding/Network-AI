@@ -16,6 +16,7 @@
  * @module ImprovementPipeline
  */
 
+import { isTestPath } from '../hook-tripwires';
 import { cpSync, existsSync, mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync, renameSync, unlinkSync, readFileSync } from 'fs';
 import { tmpdir } from 'os';
 import { dirname, isAbsolute, join, relative, resolve, sep } from 'path';
@@ -364,6 +365,10 @@ export class ImprovementPipeline {
         else if (added.length > 0) out.push({ path: rel, rule: 'dependency-diff', detail: `adds dependencies: ${added.join(', ')}`, severity: 'escalate' });
       }
       if (/\.(sh|ps1|bat|cmd|exe|dll|so|dylib)$/i.test(rel)) out.push({ path: rel, rule: 'executable', detail: 'adds or changes an executable/script', severity: 'escalate' });
+    }
+    // Tests decide whether the patch is good, so the patch must not decide about the tests. New ones are fine.
+    if (isTestPath(rel) && file.content !== previous && existsSync(this.abs(file.path))) {
+      out.push({ path: rel, rule: 'test-change', detail: file.content === null ? 'deletes an existing test' : 'changes an existing test', severity: 'escalate' });
     }
     for (const rule of this.options.staticRules ?? []) {
       try {

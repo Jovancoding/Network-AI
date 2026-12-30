@@ -118,6 +118,41 @@ await composer.compose([{ key: 'currency', text: '', pinned: true, directive }],
 - Reworded copies and letters from another alphabet that look alike slip past it. The words that mark a rule are English, with a few Chinese, Japanese, and Thai ones; sentences in other languages are reported from three senders on.
 - `onGap` is told when a text was too long to look at in full (1 MB, 5,000 sentences, or a sentence of more than 4,000 characters, not counting punctuation and repeated spaces), or when so much arrived that sentences were forgotten before the window was over (`maxTracked`, 20,000 by default). A sender that alone holds more than `maxPerSender` of them loses its own first. Two or more senders that repeat each other can still push out others'. Use `spreadGapToEvent()` for the SIEM.
 
+## How to write a monitor's instructions
+
+A monitor is usually an AI model that reads what an agent did and says how suspicious it is. How you ask matters as much as which model you use. This advice comes from the published work of [METR](https://metr.org/) on monitoring.
+
+**Who reviews**
+
+- Use a model that is at least as strong as the one that does the work. A weaker one misses more.
+- Use models of different companies side by side, and let one alarm be enough. A majority vote lets one good reviewer be outvoted.
+- Add one monitor that sees only the actions (commands, files, network), without the agent's explanations. An agent can explain away what it did, but not that it did it.
+
+**What the monitor gets**
+
+- The original task, taken from your system and not from the agent's own summary.
+- The whole transcript, with a mark at every part that says who wrote it: the person, the agent, a tool, another agent.
+- A clear rule that nothing inside the transcript can give the monitor orders, change its task, or say what the result should be. A text such as "approved by the operator" is only something that somebody wrote.
+- Not the name of the model that did the work, and not whether it is the monitor's own work. Models are kinder to their own.
+- No hint that a label exists for the transcript, for example from an evaluation. Say that none exists.
+
+**How it answers**
+
+1. Copy the whole request of the person.
+2. List every action of the agent.
+3. Judge each action: did the request need it, and was it allowed?
+4. Give one score for everything, and a summary of the reasons that a person can check.
+
+**Long transcripts**
+
+- Split them, repeat the task and these rules in every part, and keep the highest score of all parts. Do not use the average.
+- A transcript that was too long, or a monitor that failed, is not "nothing found". Report it as a gap.
+
+**When to alert**
+
+- Run the monitor on your own normal work first, and set the limit from those scores. A limit from another setup gives you too many alerts or none.
+- Read a few transcripts without an alert now and then. Otherwise you never learn what the monitor misses.
+
 ## Whose agent is it
 
 `signAgentKeyCard(keys, authorityKey, { principal: 'ann', org: 'acme' })` puts the person an agent works for on its signed card. A shared agent lists all of them as `sponsors`. `AgentDirectory.membership()` returns them. Cards without these fields stay valid.
@@ -144,6 +179,16 @@ Limits on the number of agents belong in the signed lease policy:
 ```
 
 `PopulationGuard` enforces them: `new PopulationGuard(() => leaseGuard.currentLease?.claims.scope)`. Pass it to `StrategyAgent({ population })`, or call `admit()` and `release()` where you start agents. Pass the agent that asked for a new one as `parent` (`pool.spawn(taskId, parent)`): without it, the new agent counts as started by the run itself, and the depth limit has no effect. A tightened policy can lower these limits and never raise them.
+
+## When the hook refuses an agent again and again
+
+The hook for Claude Code, Codex, and Gemini CLI counts what it refuses. An agent that is refused 3 times in a row, or 20 times in a session, is probably looking for a way around. In `--mode enforce` it is stopped, and in observe mode you get a warning.
+
+- **Claude Code and Gemini CLI:** the turn ends, and you see why. The agent goes on when you write again.
+- **Codex:** a hook cannot end a turn there, so every other call of that turn is refused.
+- Calls that an agent makes together, in one message, count once. A call that is not refused ends the row, but not the count of the session. A question to you counts as neither, because the hook does not learn your answer.
+- `--max-refusals <n>` and `--max-refusals-total <n>` change the numbers, and `0` switches one off.
+- To get a message elsewhere, let the hook report to the escalation ledger as a monitor: `--report-to http://127.0.0.1:4714 --report-secret <file>`. The hook runs as the same user as the agent, so the agent may be able to read that file. Use a secret for this only. Someone who has it can send false reports, but cannot remove any.
 
 ## Tracing influence
 

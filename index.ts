@@ -1394,7 +1394,8 @@ export type { ApprovalEntry, ApprovalInboxOptions, ApprovalStatus, InboxEvent, I
 export { ClaudeHookBridge, DEFAULT_TOOL_RESOURCE_MAP } from './lib/claude-hooks';
 export { isDestructiveCommand } from './lib/destructive-commands';
 export type { DestructiveCommandOptions } from './lib/destructive-commands';
-export type { ClaudeHookBridgeOptions, ClaudeHookInput, ClaudeHookEvent, HookPermissionDecision, PreToolUseHookOutput, BeforeToolHookOutput, UserPromptExpansionHookOutput, HookAuditEntry } from './lib/claude-hooks';
+export type { ClaudeHookBridgeOptions, ClaudeHookInput, ClaudeHookEvent, HookPermissionDecision, PreToolUseHookOutput, BeforeToolHookOutput, UserPromptExpansionHookOutput, HookAuditEntry, RefusalAlert } from './lib/claude-hooks';
+export type { RefusalLimits } from './lib/refusal-count';
 export { SkillApprovals, defaultApprovedSkillsPath, listInstalledSkills } from './lib/installed-skills';
 export type { CheckedSkill, InstalledSkill, SkillPlaces, SkillStatus } from './lib/installed-skills';
 export { createElicitationApprovalCallback, StdioElicitationChannel } from './lib/mcp-elicitation';
