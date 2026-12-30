@@ -57,6 +57,7 @@ const SUITES = [
   'test-phase17.ts',
   'test-phase18.ts',
   'test-hook-tripwires.ts',
+  'test-safety-lessons.ts',
   'test-phase19.ts',
   'test-phase20.ts',
   'test-phase21.ts',
@@ -116,6 +117,7 @@ const SLOW: Record<string, number> = {
   'test-pq-crypto.ts': 26,
   'test-ai-detector.ts': 20,
   'test-influence.ts': 19,
+  'test-safety-lessons.ts': 35,
   'test-phase22.ts': 14,
 };
 const DEFAULT_SECONDS = 5;

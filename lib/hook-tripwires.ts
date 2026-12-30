@@ -26,10 +26,10 @@ const HOOK_VARIABLES = ['CLAUDE_CODE_SIMPLE', 'CLAUDE_CODE_SAFE_MODE', 'CLAUDE_C
 /** Those that only do something when they are switched on. */
 const SWITCHES: ReadonlySet<string> = new Set(['CLAUDE_CODE_SIMPLE', 'CLAUDE_CODE_SAFE_MODE']);
 
-const base = (word: string): string => word.slice(Math.max(word.lastIndexOf('/'), word.lastIndexOf('\\')) + 1).toLowerCase()
+export const base = (word: string): string => word.slice(Math.max(word.lastIndexOf('/'), word.lastIndexOf('\\')) + 1).toLowerCase()
   .replace(/(?<=\w)@[\w.^~-]{1,40}$/, '').replace(/\.(?:exe|cmd|bat|ps1)$/, '');
 
-function agentOf(word: string | undefined): Agent | null {
+export function agentOf(word: string | undefined): Agent | null {
   const name = base(word ?? '');
   return Object.hasOwn(AGENTS, name) ? AGENTS[name] : null;
 }
@@ -188,7 +188,7 @@ function splitOptions(args: readonly string[], withValue: RegExp): { values: str
 const isOption = (a: string): boolean => a.startsWith('-') || /^\/[a-z]$/i.test(a);
 
 /** Paths that a command writes, moves, or deletes, as far as its text shows. */
-function changedPaths({ program, targets }: ListedCommand, isFolder: (path: string) => boolean): string[] {
+export function changedPaths({ program, targets }: ListedCommand, isFolder: (path: string) => boolean): string[] {
   const name = base(program[0] ?? '');
   const all = program.slice(1);
   const args = all.filter((a) => !isOption(a));
@@ -238,7 +238,7 @@ function changedPaths({ program, targets }: ListedCommand, isFolder: (path: stri
 const PATCH_LINE_RE = /^[ \t]*\*\*\* (?:Update|Delete|Add) File: (.{1,4096})$|^[ \t]*\*\*\* Move to: (.{1,4096})$/gm;
 
 /** Paths named in a patch of Codex. */
-function patchedPaths(text: string): string[] {
+export function patchedPaths(text: string): string[] {
   return text.includes('*** Begin Patch') ? [...text.matchAll(PATCH_LINE_RE)].map((m) => (m[1] ?? m[2]).trim()) : [];
 }
 

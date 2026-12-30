@@ -28,7 +28,7 @@ await ledger.report({ severity: 'high', kind: 'sandbox-escape', subject: 'agent-
 | Who | May do |
 |-----|--------|
 | Monitor | Report a problem, add evidence, raise the severity |
-| Agent | Add evidence, raise the severity |
+| Agent | Tell you something, add evidence, raise the severity |
 | Operator | Read everything, apply a signed mute, confirmation, or order to resume |
 | Nobody | Lower, change, or delete an entry |
 
@@ -38,6 +38,28 @@ await ledger.report({ severity: 'high', kind: 'sandbox-escape', subject: 'agent-
 - Each monitor may add 64 MiB a day and each agent 1 MiB (`dailyBytes`), so nobody can fill the disk. You are told when a monitor reaches its share; after that, only its critical reports are recorded until the next day. The digest is also sent on a quiet day, so a missing digest means that something is wrong.
 - When the ledger cannot be reached, the client keeps the report in its spool file, raises an alarm in your SIEM, and tries again. It writes a report there before it sends it, so a crash does not lose it either. The ledger records each report once.
 - Every entry is chained to the one before it. `network-ai escalations verify` finds changed, removed, and added entries. It can only notice entries cut off at the end when you pass the last hash your SIEM received (`--expect-head`, from `details.ledgerSeq` and `details.ledgerHash`).
+
+### When an agent wants to tell you something
+
+An agent that can only succeed or fail looks for a way around whatever is in its way. Give it another way out: it can say that something is wrong (`problem`), that a task cannot be done as asked (`cannot-finish`), or that it needs a decision (`question`).
+
+```bash
+# MCP server: gives agents the tool tell_person. The secret is one of the agent secrets of the ledger.
+export NETWORK_AI_LEDGER_AGENT_SECRET=...
+network-ai-server --agents-file agents.json --tell-ledger http://127.0.0.1:4714
+
+# From a command line
+network-ai escalations tell cannot-finish "The tests need a database that I cannot reach."
+```
+
+In your own code: `escalationClient.tell({ about, message })`, or `new PersonMcpTools({ ledger: escalationClient })` for a bridge of your own.
+
+- A message reaches you like a high alert: at once, and more of the same kind from the same agent at most every 15 minutes. Every message is recorded, and no agent can remove one.
+- The alert says that an agent wrote it. Check it before you act: an agent under attack can write to you too. With the tool it cannot choose the severity, name another agent, or cause a pause. An agent that has the secret itself, as the command line needs, can also raise the severity of its message.
+- With `--agents-file` or `--agent`, the message carries the fixed name of the agent. With one shared secret, any agent can use any name.
+- With the tool, each agent can send 5 messages in a minute and 100 in a day, and all agents of a server together 25 in a minute. With `--agents-file` or `--agent`, one agent alone cannot crowd out the others.
+- `cannot-finish` is a good result. Say so in your instructions to the agent, and do not count it as a failure when you compare agents. The tool answers the same way.
+- When the ledger cannot be reached, the message is kept and sent later, and the agent is told that nobody has seen it yet.
 
 ### Critical alerts come back until you confirm them
 
@@ -189,6 +211,23 @@ The hook for Claude Code, Codex, and Gemini CLI counts what it refuses. An agent
 - Calls that an agent makes together, in one message, count once. A call that is not refused ends the row, but not the count of the session. A question to you counts as neither, because the hook does not learn your answer.
 - `--max-refusals <n>` and `--max-refusals-total <n>` change the numbers, and `0` switches one off.
 - To get a message elsewhere, let the hook report to the escalation ledger as a monitor: `--report-to http://127.0.0.1:4714 --report-secret <file>`. The hook runs as the same user as the agent, so the agent may be able to read that file. Use a secret for this only. Someone who has it can send false reports, but cannot remove any.
+
+## Stopping an agent with everything it started
+
+An agent that is stopped can have helpers that go on. Keep one list of who started whom, and give it to both:
+
+```typescript
+const family = new AgentFamily();
+const swarm = createSwarmOrchestrator({ governor, family });    // the adapter registry keeps the list
+const quarantine = new QuarantineManager({ governor, runtime, family, operatorPublicKey });
+```
+
+- `quarantine()` halts the agent and all agents below it in the same moment. One that starts later is halted before its first step. Each has a record of its own (`familyOf(id)`).
+- A release covers one agent. `signQuarantineRelease({ ..., withFamily: true })` covers those that were stopped because of it, too.
+- Agents of adapters have a prefix, such as `lc:worker`. Such an agent is also stopped as `worker`, and so is every other agent with that short name. Give agents different names.
+- With a governor of your own, implement `haltedReason`. Without it, an agent that is stopped between two attempts is not noticed.
+- Tell the list about agents that you start in another way: `const ended = family.started({ agentId, startedBy })`, and call `ended()` when it is done. An agent that starts a program or a cloud service of its own is not on the list. The hook for coding agents asks before the usual ways to do that, see `--allow-risky` in the README.
+- **Practise it.** `await quarantine.drill({ start: (agentId) => runtime.exec(...) })` starts three made-up agents, stops them, and returns `{ ok, tookMs, problems }`. Do it regularly, and after every change.
 
 ## Tracing influence
 

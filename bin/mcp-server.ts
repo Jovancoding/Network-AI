@@ -17,6 +17,7 @@
  *   --agents-file <path> SSE mode: one secret and fixed name per agent, in place of --secret
  *   --board <name>       Named blackboard to expose (default: main)
  *   --ceiling <n>        Initial FederatedBudget token ceiling (default: 1_000_000)
+ *   --tell-ledger <url>  Give agents the tool tell_person; messages go to your escalation ledger
  *   --no-budget          Disable budget tools
  *   --no-token           Disable token tools
  *   --no-extended        Disable all extended tools (budget + token + audit)
@@ -52,6 +53,9 @@ import { createServerIdentityBlackboard } from '../lib/mcp-bridge';
 import { ExtendedMcpTools } from '../lib/mcp-tools-extended';
 import { ControlMcpTools } from '../lib/mcp-tools-control';
 import { ContextMcpTools } from '../lib/mcp-tools-context';
+import { PersonMcpTools } from '../lib/mcp-tools-person';
+import { EscalationClient } from '../lib/governance/escalation-server';
+import { ProcessLock } from '../lib/governance/process-lock';
 import { PACKAGE_VERSION } from '../lib/package-version';
 import { handleWithIdentity, loadMcpAgents, mcpAgentIdentity } from '../lib/mcp-identity';
 import type { McpAgentCredential, McpAgentIdentity } from '../lib/mcp-identity';
@@ -61,6 +65,8 @@ import type { PublicKeyLike } from '../lib/pq-crypto';
 import { BlackboardMCPTools } from '../lib/mcp-blackboard-tools';
 import { readPublicKey } from '../lib/perpetual';
 import { createHash } from 'crypto';
+import { mkdirSync, statSync } from 'fs';
+import { dirname, join, resolve } from 'path';
 
 // ============================================================================
 // ARGUMENT PARSING
@@ -87,16 +93,17 @@ interface ServerArgs {
   influenceNew: boolean;
   influencePort: number;
   operatorPub?: string;
+  tellLedger?: string;
   help: boolean;
 }
 
 /** Flags that take a value, also written as `--flag=value` */
 const VALUE_FLAGS: ReadonlySet<string> = new Set([
   '--port', '--host', '--board', '--ceiling', '--audit-log', '--heartbeat', '--secret', '--agent', '--agent-tools', '--agents-file',
-  '--influence', '--influence-port', '--operator-pub',
+  '--influence', '--influence-port', '--operator-pub', '--tell-ledger',
 ]);
 /** Flags that decide who may do what: a missing value must stop the server, not be guessed */
-const IDENTITY_FLAGS: ReadonlySet<string> = new Set(['--secret', '--agent', '--agent-tools', '--agents-file', '--influence', '--influence-port', '--operator-pub']);
+const IDENTITY_FLAGS: ReadonlySet<string> = new Set(['--secret', '--agent', '--agent-tools', '--agents-file', '--influence', '--influence-port', '--operator-pub', '--tell-ledger']);
 
 /**
  * Split `--flag=value`. Refuse a flag that would swallow the next one as its
@@ -109,7 +116,7 @@ function normalizeArgs(argv: readonly string[]): string[] {
     const arg = argv[i]!;
     const eq = arg.indexOf('=');
     const flag = arg.startsWith('--') && eq > 0 ? arg.slice(0, eq) : arg;
-    if (/^-+(agent|influence|operator)/i.test(flag) && !IDENTITY_FLAGS.has(flag) && arg !== '--influence-new') throw new Error(`unknown option ${flag}`);
+    if (/^-+(agent|influence|operator|tell)/i.test(flag) && !IDENTITY_FLAGS.has(flag) && arg !== '--influence-new') throw new Error(`unknown option ${flag}`);
     if (!VALUE_FLAGS.has(flag)) { out.push(arg); continue; }
     const value = flag === arg ? argv[++i] : arg.slice(eq + 1);
     if ((value === undefined && IDENTITY_FLAGS.has(flag)) || (flag === arg && value?.startsWith('--'))) throw new Error(`${flag} needs a value`);
@@ -160,6 +167,7 @@ function parseArgs(argv: string[]): ServerArgs {
       case '--influence-new':  args.influenceNew = true; break;
       case '--influence-port': args.influencePort = Number(next); i++; break;
       case '--operator-pub':   args.operatorPub = next ?? ''; i++; break;
+      case '--tell-ledger':    args.tellLedger = next ?? ''; i++; break;
       case '--no-budget':    args.noBudget = true; break;
       case '--no-token':     args.noToken = true; break;
       case '--no-extended':  args.noExtended = true; break;
@@ -194,6 +202,9 @@ Options:
   --influence-new      First start: create that file
   --influence-port <n> Port for your commands, on this computer only (default: 4716)
   --operator-pub <path> Your public key; it checks releases and orders to clear entries
+  --tell-ledger <url>  Give agents the tool tell_person: they can say that something is wrong, that a task cannot
+                       be finished, or that they need a decision. Messages go to your escalation ledger. Needs
+                       the environment variable NETWORK_AI_LEDGER_AGENT_SECRET, an agent secret of that ledger
   --board <name>       Named blackboard to expose (default: main)
   --ceiling <n>        Budget token ceiling (default: 1000000)
   --audit-log <path>   Audit log path (default: ./data/audit_log.jsonl)
@@ -270,6 +281,46 @@ async function runStdio(combined: McpCombinedBridge, identity: McpAgentIdentity 
   });
 }
 
+/** The client for `tell_person`. Several servers can run in one folder, and each needs its own file for messages that wait. */
+function openTellClient(url: string, dir: string): EscalationClient {
+  mkdirSync(dir, { recursive: true });
+  const locks: ProcessLock[] = [];
+  const open = (n: number): EscalationClient | null => {
+    const spoolFile = join(dir, `tell_person${n === 1 ? '' : `-${n}`}.spool`);
+    try {
+      locks.push(new ProcessLock(spoolFile, () => undefined, (lock) => new SpoolInUseError(lock)));
+    } catch (err) {
+      if (err instanceof SpoolInUseError) return null;
+      throw err;
+    }
+    return new EscalationClient({
+      url, spoolFile, secret: process.env['NETWORK_AI_LEDGER_AGENT_SECRET'] ?? '',
+      siem: { record: (e) => { process.stderr.write(`[network-ai-server] tell_person: ${e.message}\n`); } },
+    });
+  };
+  process.once('exit', () => { for (const lock of locks) lock.release(); });
+  // Messages that a server left behind when it ended without warning. Its lock takes up to a minute to expire.
+  const adopt = setInterval(() => {
+    for (let n = 1; n <= MAX_SPOOLS; n++) {
+      try {
+        if (statSync(join(dir, `tell_person${n === 1 ? '' : `-${n}`}.spool`)).size > 0) void open(n)?.flush();
+      } catch {
+        // There is no such file.
+      }
+    }
+  }, 30_000);
+  adopt.unref();
+  for (let n = 1; n <= MAX_SPOOLS; n++) {
+    const client = open(n);
+    if (client) return client;
+  }
+  throw new Error(`too many servers use ${dir}`);
+}
+
+const MAX_SPOOLS = 50;
+
+class SpoolInUseError extends Error {}
+
 /** Open the record. After a crash the lock of the last run needs up to a minute to expire. */
 async function openInfluence(options: McpInfluenceOptions): Promise<McpInfluence> {
   for (let tries = 0; ; tries++) {
@@ -329,6 +380,10 @@ async function main(): Promise<void> {
     if (args.agentsFile !== undefined) {
       if (args.secret) throw new Error('use either --agents-file or a shared secret (--secret, NETWORK_AI_MCP_SECRET), not both');
       agents = loadMcpAgents(args.agentsFile);
+    }
+    if (args.tellLedger !== undefined) {
+      if (args.tellLedger === '') throw new Error('--tell-ledger needs the address of your escalation ledger');
+      if ((process.env['NETWORK_AI_LEDGER_AGENT_SECRET'] ?? '').length < 32) throw new Error('--tell-ledger needs NETWORK_AI_LEDGER_AGENT_SECRET (at least 32 characters): an agent secret of the ledger');
     }
     if (args.influence === undefined) {
       const extra = args.influenceNew ? '--influence-new' : args.operatorPub !== undefined ? '--operator-pub' : process.argv.some((a) => a.startsWith('--influence-port')) ? '--influence-port' : null;
@@ -458,6 +513,13 @@ async function main(): Promise<void> {
   combined.register(contextTools);
   console.log(`[network-ai-server] Context tools: context_pack, blackboard_search (lexical mode)`);
 
+  if (args.tellLedger !== undefined) {
+    combined.register(new PersonMcpTools({ ledger: openTellClient(args.tellLedger, dirname(resolve(args.auditLog))) }));
+    console.log('[network-ai-server] Person tools: tell_person');
+    const without = [...(identity ? [identity] : []), ...(agents ?? [])].filter((a) => a.tools && !a.tools.includes('tell_person')).map((a) => a.agentId);
+    if (without.length > 0) process.stderr.write(`[network-ai-server] These agents cannot use tell_person, because it is not in their list of tools: ${without.slice(0, 20).join(', ')}\n`);
+  }
+
   const totalTools = combined.allDefinitions().length;
   console.log(`[network-ai-server] Total tools exposed: ${totalTools}`);
 
@@ -466,6 +528,9 @@ async function main(): Promise<void> {
   // --------------------------------------------------------------------------
   if (args.stdio) {
     console.log(`[network-ai-server] Stdio mode active — ${totalTools} tools ready`);
+    // So that what is held by this process, such as a lock, is let go.
+    process.once('SIGINT', () => process.exit(0));
+    process.once('SIGTERM', () => process.exit(0));
     if (identity) console.log(`[network-ai-server] This connection is agent "${identity.agentId}"`);
     await runStdio(combined, identity);
     return;

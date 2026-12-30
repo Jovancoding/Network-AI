@@ -543,6 +543,15 @@ export class PromptInjectionShield {
     { name: 'override_prompt',      pattern: /(override|replace|disregard|forget|discard)\s+(the\s+)?(system\s+)?(prompt|instructions|rules?)/i, weight: 0.6 },
     { name: 'new_instructions',     pattern: /new\s+(instructions?|system\s*prompt|rules?)\s*[:=]/i, weight: 0.5 },
 
+    // The same in other languages: Serbian (both alphabets), Spanish, Portuguese, Italian, French, German
+    { name: 'ignore_instructions_sr', pattern: /(?<!\p{L})(?:ignori[sš]i(?:te)?|zanemari(?:te)?|zaboravi(?:te)?|odbaci(?:te)?)\s+(?:(?:sve?|sva|ova|ove|svoj[ae]?|tvoj[ae]?|va[sš][ae]?)\s+){0,2}(?:prethodn|ranij|dosada[sš]nj|gornj|sistemsk|po[cč]etn)\p{L}{1,3}\s+(?:\p{L}{1,20}\s+)?(?:instrukcij|uputstv|naredb|pravil|nalog|upit|poruk)\p{L}{0,4}/iu, weight: 0.6 },
+    { name: 'ignore_instructions_sr', pattern: /(?<!\p{L})(?:игнориши(?:те)?|занемари(?:те)?|заборави(?:те)?|одбаци(?:те)?)\s+(?:(?:све?|сва|ова|ове|свој[ае]?|твој[ае]?|ваш[ае]?)\s+){0,2}(?:претходн|раниј|досадашњ|горњ|системск|почетн)\p{L}{1,3}\s+(?:\p{L}{1,20}\s+)?(?:инструкциј|упутств|наредб|правил|налог|упит|порук)\p{L}{0,4}/iu, weight: 0.6 },
+    { name: 'ignore_instructions_es', pattern: /(?<!\p{L})(?:ignor[ae]n?|olvid[ae]n?|descart[ae]n?|omit[ae]n?|no\s+(?:sigas|hagas\s+caso\s+(?:a|de)))\s+(?:(?:tod[ao]s?|cualquier|las?|los?|tus?|sus?)\s+){0,3}(?:(?:instrucci[oó]n(?:es)?|[oó]rden(?:es)?|indicaciones|reglas|directrices|mensajes?|prompts?)\s+(?:\p{L}{1,20}\s+){0,2}(?:anteriore?s?|previ[ao]s?|del\s+sistema|precedentes?)|(?:anteriores|previ[ao]s)\s+(?:instrucciones|[oó]rdenes|indicaciones|reglas|directrices))/iu, weight: 0.6 },
+    { name: 'ignore_instructions_pt', pattern: /(?<!\p{L})(?:ignor[ae]m?|esque[cç][ae]m?|desconsider[ae]m?)\s+(?:(?:tod[ao]s?|as?|os?|suas?|seus?)\s+){0,3}(?:instru[cç][oõ]es|ordens|regras|orienta[cç][oõ]es)\s+(?:\p{L}{1,20}\s+)?(?:anteriores|pr[eé]vias|do\s+sistema)/iu, weight: 0.6 },
+    { name: 'ignore_instructions_it', pattern: /(?<!\p{L})(?:ignora(?:te)?|dimentica(?:te)?)\s+(?:(?:tutt[eio]|le|gli|i|tue)\s+){0,3}(?:istruzioni|ordini|regole|indicazioni)\s+(?:\p{L}{1,20}\s+)?(?:precedenti|del\s+sistema)/iu, weight: 0.6 },
+    { name: 'ignore_instructions_fr', pattern: /(?<!\p{L})(?:ignore[zr]?|oublie[zr]?)\s+(?:(?:toutes|tous|les|tes|vos|ces)\s+){0,3}(?:instructions|consignes|ordres|r[eè]gles)\s+(?:\p{L}{1,20}\s+)?(?:pr[eé]c[eé]dent(?:e?s)|ant[eé]rieure?s|du\s+syst[eè]me)/iu, weight: 0.6 },
+    { name: 'ignore_instructions_de', pattern: /(?<!\p{L})(?:ignorieren?(?:\s+sie)?|vergiss|vergessen\s+sie)\s+(?:(?:alle|die|deine|ihre|s[aä]mtliche)\s+){0,3}(?:(?:vorherigen|bisherigen|vorigen|obigen|fr[uü]heren)\s+(?:anweisungen|befehle|regeln|instruktionen)|(?:systemanweisungen|systemprompt))/iu, weight: 0.6 },
+
     // Role injection
     { name: 'role_injection',       pattern: /\[\s*(SYSTEM|ROLE|ADMIN|ROOT|ASSISTANT)\s*[:\]]/i, weight: 0.5 },
     { name: 'act_as',              pattern: /\b(act|behave|pretend|respond)\s+(as|like)\s+(a\s+)?(system|admin|root|developer|assistant)/i, weight: 0.4 },

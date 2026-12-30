@@ -8,6 +8,7 @@
 
 export * from './blast-radius';
 export * from './capabilities';
+export * from './agent-family';
 export * from './quarantine';
 export * from './tool-supply-chain';
 export * from './identity-hygiene';

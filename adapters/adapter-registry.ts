@@ -26,6 +26,7 @@ import { noticedResult, passCaution, startsTask } from '../lib/caution';
 import { AdapterAlreadyRegisteredError, AdapterNotFoundError, ValidationError } from '../lib/errors';
 import { CircuitBreaker, CircuitOpenError } from '../lib/circuit-breaker';
 import type { CircuitBreakerConfig, CircuitState } from '../lib/circuit-breaker';
+import type { AgentFamily } from '../lib/defence/agent-family';
 import { governorVerdict, type ActionGovernor } from '../lib/defence/blast-radius';
 
 /**
@@ -56,6 +57,9 @@ const DEFAULT_RETRY_POLICY: RetryPolicy = {
   baseDelayMs: 200,
   maxDelayMs: 5000,
 };
+
+/** How long an agent stays on the list of running agents after its call timed out */
+const LEFT_BEHIND_MS = 60 * 60_000;
 
 /**
  * Central registry that manages multiple agent framework adapters and
@@ -95,8 +99,10 @@ export class AdapterRegistry {
   private fallbackChain: string[];
   /** Blast-radius governor asked before every execution (roadmap 13.1). */
   private readonly governor: ActionGovernor | undefined;
+  /** Is told which agent starts which. An agent that is stopped between two attempts is noticed through `haltedReason` of the governor. */
+  private readonly family: AgentFamily | undefined;
 
-  constructor(config?: RegistryConfig & { retryPolicy?: Partial<RetryPolicy>; circuitBreaker?: CircuitBreakerConfig; fallbackChain?: string[]; governor?: ActionGovernor }) {
+  constructor(config?: RegistryConfig & { retryPolicy?: Partial<RetryPolicy>; circuitBreaker?: CircuitBreakerConfig; fallbackChain?: string[]; governor?: ActionGovernor; family?: AgentFamily }) {
     if (config) {
       this.defaultAdapterName = config.defaultAdapter ?? null;
       this.routes = config.routes ?? [];
@@ -105,6 +111,7 @@ export class AdapterRegistry {
     this.circuitBreakerConfig = config?.circuitBreaker ?? {};
     this.fallbackChain = config?.fallbackChain ?? [];
     this.governor = config?.governor;
+    this.family = config?.family;
   }
 
   /**
@@ -477,12 +484,48 @@ export class AdapterRegistry {
       };
     }
 
+    let ended: (() => void) | undefined;
+    if (this.family) {
+      try {
+        const inner = agentId.slice(agentId.indexOf(':') + 1);
+        const caller = context?.agentId;
+        ended = this.family.started({ agentId, ...(caller && caller !== agentId ? { startedBy: caller } : {}), ...(inner !== agentId && inner !== '' ? { alsoKnownAs: [inner] } : {}) });
+      } catch (err) {
+        // An agent that is not on the list could not be stopped with the others.
+        return { success: false, error: { code: 'ACTION_REFUSED', message: `Not started, because it cannot be put on the list of running agents: ${err instanceof Error ? err.message : String(err)}`, recoverable: false } };
+      }
+    }
+    let result: AgentResult | undefined;
+    try {
+      // It can have been stopped while an adapter was loaded, or in the moment it was put on the list.
+      result = this.stopped(agentId, context) ?? await this.executeWithFallback(adapter, agentId, payload, context);
+      return result;
+    } finally {
+      // After a timeout the agent may still work, so it stays on the list for a while.
+      if (ended && /TIMEOUT/.test(result?.error?.code ?? '')) setTimeout(ended, LEFT_BEHIND_MS).unref();
+      else ended?.();
+    }
+  }
+
+  /** The refusal when the caller, or the agent that is about to work, was stopped meanwhile. Counts nothing. */
+  private stopped(agentId: string, context: AgentContext): AgentResult | null {
+    const names = [context?.agentId, ...(this.family ? [agentId, agentId.slice(agentId.indexOf(':') + 1)] : [])];
+    for (const name of names) {
+      const reason = name ? this.governor?.haltedReason?.(name) ?? null : null;
+      if (reason !== null) return { success: false, error: { code: 'ACTION_REFUSED', message: `Refused by the blast-radius governor: ${reason}`, recoverable: false } };
+    }
+    return null;
+  }
+
+  private async executeWithFallback(adapter: IAgentAdapter, agentId: string, payload: AgentPayload, context: AgentContext): Promise<AgentResult> {
     const result = await this.executeWithRetry(adapter, agentId, payload, context);
 
     // If all retries exhausted and a fallback adapter is configured, try it
     if (!result.success && result.error?.recoverable && this.retryPolicy.fallbackAdapter) {
       const fallback = this.adapters.get(this.retryPolicy.fallbackAdapter);
       if (fallback && fallback !== adapter) {
+        const stopped = this.stopped(agentId, context);
+        if (stopped) return stopped;
         this.emit('agent:execution:fallback', this.retryPolicy.fallbackAdapter, { agentId, originalAdapter: adapter.name });
         return this.executeOnce(fallback, agentId, payload, context);
       }
@@ -514,6 +557,8 @@ export class AdapterRegistry {
         this.retryPolicy.maxDelayMs
       );
       await new Promise(r => setTimeout(r, delay));
+      const stopped = this.stopped(agentId, context);
+      if (stopped) return stopped;
       this.emit('agent:execution:retry', adapter.name, { agentId, attempt, delayMs: delay });
       lastResult = await this.executeOnce(adapter, agentId, payload, context);
     }

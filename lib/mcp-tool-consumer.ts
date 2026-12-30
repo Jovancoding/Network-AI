@@ -18,7 +18,7 @@ import { hidingOrdersIn } from './hiding-orders';
 import { noticed, plainName } from './caution';
 import { PACKAGE_VERSION } from './package-version';
 import { requireProgram } from './program-path';
-import { scanToolResult, type ToolPinStore, type McpServerAllowList } from './defence/tool-supply-chain';
+import { scanToolDefinition, scanToolResult, splitDuplicates, toolManifestHash, type ToolPinCheck, type ToolPinStore, type McpServerAllowList } from './defence/tool-supply-chain';
 import { PromptInjectionShield } from '../security';
 
 // ============================================================================
@@ -69,6 +69,21 @@ export interface MCPConsumerOptions {
    * `callTool()` (emits `tools-refused`).
    */
   pins?: ToolPinStore;
+  /**
+   * Your name for this server. Then a pin counts only when it was approved for
+   * this server (`pins.approve(tool, hash, server)`), so that another server
+   * cannot use the approval.
+   */
+  server?: string;
+  /**
+   * Check the definitions of tools (descriptions, titles, notes, and every text
+   * in their schemas) when `pins` is not set: `'block'` (default) hides and
+   * refuses a tool whose definition looks like an attack, and emits
+   * `tools-refused`; `'flag'` only emits `tools-flagged`; `'off'` does not check.
+   * A server that gives no list has no definitions to check, so its tools can be
+   * called.
+   */
+  definitionScan?: 'off' | 'flag' | 'block';
   /**
    * Scan tool results for prompt-injection indicators: `'flag'` (default) emits
    * `tool-result-flagged`, and puts an agent that calls the tool during a task
@@ -271,6 +286,12 @@ export class MCPToolConsumer extends EventEmitter implements MCPServerConnection
   private readonly resultScan: 'off' | 'flag' | 'block';
   private readonly shield: PromptInjectionShield;
   private approvedTools = new Set<string>();
+  private readonly server?: string;
+  private readonly definitionScan: 'off' | 'flag' | 'block';
+  /** Without pins: tools that the last list had, but that must not be used */
+  private refusedTools = new Set<string>();
+  /** The server answered with an error instead of its list; not asked again before a call until then */
+  private noListUntil = 0;
 
   constructor(options: MCPConsumerOptions) {
     super();
@@ -279,6 +300,9 @@ export class MCPToolConsumer extends EventEmitter implements MCPServerConnection
     this.callTimeoutMs = options.callTimeoutMs ?? 30_000;
     this.prefix = options.prefix ?? 'mcp';
     this.pins = options.pins;
+    this.server = options.server;
+    this.definitionScan = options.definitionScan ?? 'block';
+    if (!['off', 'flag', 'block'].includes(this.definitionScan)) throw new TypeError("MCPToolConsumer: definitionScan must be 'off', 'flag', or 'block'");
     this.resultScan = options.resultScan ?? 'flag';
     this.shield = options.shield ?? new PromptInjectionShield();
   }
@@ -330,10 +354,12 @@ export class MCPToolConsumer extends EventEmitter implements MCPServerConnection
     const listed = result?.tools;
     let tools = Array.isArray(listed) ? listed : [];
     if (this.pins) {
-      const { accepted, refused } = this.pins.filter(tools);
+      const { accepted, refused } = this.pins.filter(tools, this.server);
       tools = accepted;
       this.approvedTools = new Set(accepted.map((t) => t.name));
       if (refused.length > 0) this.emit('tools-refused', refused);
+    } else {
+      tools = this.withoutPoisoned(tools);
     }
     this.toolCache = tools;
     this.toolCacheTime = now;
@@ -374,6 +400,20 @@ export class MCPToolConsumer extends EventEmitter implements MCPServerConnection
       }
     }
 
+    if (!this.pins && this.definitionScan === 'block' && Date.now() >= this.noListUntil && (!this.toolCache || (Date.now() - this.toolCacheTime) >= this.toolCacheTtlMs)) {
+      // Nobody has seen the definitions of a server that does not tell them, so there is nothing to refuse then.
+      this.invalidateCache();
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      const late = new Promise<'late'>((r) => { timer = setTimeout(() => r('late'), this.callTimeoutMs); });
+      const listed = await Promise.race([this.listTools().then(() => 'ok', () => 'none'), late]);
+      clearTimeout(timer);
+      if (listed === 'late') throw new Error(`Tool call timeout: ${name} (the server did not answer with its list of tools)`);
+      if (listed === 'none') this.noListUntil = Date.now() + this.toolCacheTtlMs;
+    }
+    if (this.refusedTools.has(name)) {
+      return { content: [{ type: 'text', text: `Tool refused: the definition of '${plainName(name)}' looks like an attack, or the server lists the name twice` }], isError: true };
+    }
+
     const info = this.toolInfo.get(name);
     if (info) info.callCount++;
 
@@ -408,6 +448,27 @@ export class MCPToolConsumer extends EventEmitter implements MCPServerConnection
       if (info) info.errorCount++;
       throw err;
     }
+  }
+
+  /** Without pins: leave out tools with the same name, and those whose definition looks like an attack. */
+  private withoutPoisoned(tools: MCPTool[]): MCPTool[] {
+    const { single, duplicates } = splitDuplicates(tools);
+    const suspicious: ToolPinCheck[] = [];
+    if (this.definitionScan !== 'off') {
+      for (const tool of single) {
+        const matchedRules = scanToolDefinition(tool, this.shield);
+        if (matchedRules.length === 0) continue;
+        let hash = '';
+        try { hash = toolManifestHash(tool); } catch { /* cannot be read, which is why it is here */ }
+        suspicious.push({ tool: String(tool.name), status: 'suspicious', accepted: this.definitionScan === 'flag', hash, matchedRules });
+      }
+    }
+    const refused = [...duplicates, ...suspicious.filter((s) => !s.accepted)];
+    this.refusedTools = new Set(refused.map((r) => r.tool));
+    if (refused.length > 0) this.emit('tools-refused', refused);
+    const flagged = suspicious.filter((s) => s.accepted);
+    if (flagged.length > 0) this.emit('tools-flagged', flagged);
+    return single.filter((t) => !this.refusedTools.has(t.name));
   }
 
   /** Apply the result-scan policy to `scanned`; withhold `result` in block mode. */

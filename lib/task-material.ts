@@ -113,6 +113,22 @@ export function looksLikeAttack(shield: PromptInjectionShield, value: unknown): 
   return scan.incomplete || scan.findings.some(isAttack);
 }
 
+/** Rules that program code and the output of commands match often: `users[root]`, `<context>`, `DAN`, `--yes  Continue without confirmation`. */
+const CODE_RULE = /^(?:role_injection|xml_injection|do_anything_now|claimed_approval)$/;
+
+/**
+ * The rules of an attack in what a coding agent reads, or none. As
+ * {@link looksLikeAttack}, but the rules that program code matches often count
+ * only beside another one.
+ */
+export function attackInCode(shield: PromptInjectionShield, value: unknown): string[] {
+  const attack = (f: MaterialFinding): boolean => isAttack(f) && !f.rules.every((rule) => WEAK_RULE.test(rule) || CODE_RULE.test(rule));
+  const scan = new Scan(shield, true, attack);
+  scan.add(value, 'value');
+  if (scan.incomplete) return ['too_much_to_check'];
+  return scan.findings.find(attack)?.rules ?? [];
+}
+
 function isAttack(finding: MaterialFinding): boolean {
   const rules = finding.rules.filter((rule) => !WEAK_RULE.test(rule));
   return rules.length > 1 || rules.some((rule) => !PARTIAL_RULE.test(rule));
@@ -143,6 +159,13 @@ function isPlain(value: object): boolean {
   return proto === null || Object.getPrototypeOf(proto) === null;
 }
 
+/** `text` as a person sees it: without invisible characters, comments and tags of HTML, and the stars of Markdown. */
+function asShown(text: string): string[] {
+  if (!/[\p{Cf}<*`]/u.test(text)) return [];
+  const shown = text.replace(/<!--[^>]{0,1000}-->/g, ' ').replace(/<\/?[a-z][^<>]{0,300}>/gi, ' ').replace(/\*{1,3}|`/g, '');
+  return [shown.replace(/\p{Cf}/gu, ''), shown.replace(/\p{Cf}/gu, ' ')];
+}
+
 /** Goes through every text of a value, names included. */
 class Scan {
   readonly findings: MaterialFinding[] = [];
@@ -155,8 +178,11 @@ class Scan {
   /** Short texts that were harmless */
   private readonly seen = new Set<string>();
 
-  /** @param material - Also look for orders to hide something, which only material must not hold */
-  constructor(private readonly shield: PromptInjectionShield, private readonly material = false) {}
+  /**
+   * @param material - Also look for orders to hide something, which only material must not hold
+   * @param attack - Which findings are kept first
+   */
+  constructor(private readonly shield: PromptInjectionShield, private readonly material = false, private readonly attack = isAttack) {}
 
   add(value: unknown, field: string): void {
     if (this.left <= 0) { this.incomplete = true; return; }
@@ -190,7 +216,7 @@ class Scan {
         if (joined.length > this.leftInLists) this.incomplete = true;
         const whole = { field, rules: this.rulesIn(joined.slice(0, Math.max(0, this.leftInLists))) };
         this.leftInLists -= joined.length;
-        if (isAttack(whole)) this.report(whole);
+        if (this.attack(whole)) this.report(whole);
       }
       return;
     }
@@ -215,14 +241,14 @@ class Scan {
 
   /** Weak findings must not use up the place of an attack. */
   private report(finding: MaterialFinding): void {
-    const attack = isAttack(finding);
-    if (this.findings.filter((f) => isAttack(f) === attack).length < MAX_FINDINGS / 2) this.findings.push(finding);
+    const attack = this.attack(finding);
+    if (this.findings.filter((f) => this.attack(f) === attack).length < MAX_FINDINGS / 2) this.findings.push(finding);
   }
 
   /** The rules that match somewhere in `text`: as it is, and without parts that could hide a phrase. */
   private rulesIn(text: string): string[] {
     const rules = new Set<string>();
-    for (const form of new Set([text, withoutHidingParts(text), withoutHidingParts(text, true)])) {
+    for (const form of new Set([text, withoutHidingParts(text), withoutHidingParts(text, true), ...(this.material ? asShown(text) : [])])) {
       // Long gaps must not push the parts of a phrase into different pieces.
       const short = form.replace(/[^\S\n]+/g, ' ').replace(/\n\s+/g, '\n');
       for (let at = 0; at === 0 || at + OVERLAP < short.length; at += PIECE - OVERLAP) {

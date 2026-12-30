@@ -57,6 +57,15 @@ export interface EgressRoute {
    */
   forwardHeaders?: readonly string[];
   /**
+   * Credentials that the agent brings itself: `'refuse'` (default) does not pass
+   * on headers such as `X-Api-Key`, and refuses an address with one, such as
+   * `?api_key=…`. Otherwise an agent could work with an account that is not
+   * yours. `'allow'` passes both. A header in `forwardHeaders` always passes.
+   */
+  agentCredentials?: 'refuse' | 'allow';
+  /** Longest path with query that is passed on, in characters: data can be sent out in an address too. Above 8,192 every address is refused. */
+  maxUrlLength?: number;
+  /**
    * Financial route: every request must carry a JSON body with a numeric amount
    * at `amountField` (dot path, in USD). Requests above `maxPerRequestUsd`, or
    * that would take a run past `maxPerRunUsd`, are refused here, outside the agent.
@@ -90,6 +99,8 @@ export interface EgressEvent {
    * claims such as `X-Forwarded-User`, which are dropped unless `allowClaimHeaders` is on.
    */
   unlistedHeaders?: readonly string[];
+  /** Names of headers with a credential of the agent that were not passed on */
+  agentCredentials?: readonly string[];
   /** Hash of the last entry stored for this exchange (routes with `record`) */
   recordHash?: string;
 }
@@ -132,7 +143,7 @@ export interface EgressProxyOptions {
   requirePqTls?: boolean;
   /** Extra trusted CA certificates (PEM) for private upstreams; used with `requirePqTls` */
   pqTlsCa?: string | Buffer;
-  /** Decoy credentials (`TripwireSet`); any request carrying one is refused and never forwarded */
+  /** Decoy credentials (`TripwireSet`); any request carrying one is refused and never forwarded, and an answer with one is not given to the agent */
   tripwires?: { scan(value: unknown): readonly { label: string }[] };
   /** Called on every tripwire hit (wire to the authority as the proxy's own sentry identity) */
   onTripwire?: (hit: { label: string; route?: string; runId?: string; leaseId?: string }) => void;
@@ -145,7 +156,7 @@ export interface EgressProxyOptions {
   /**
    * Blast-radius governor (`BlastRadiusGovernor`); asked before every forward
    * with the run id as the agent id, the route as destination, the credential
-   * route as secret, and the body size as bytes out. A refusal answers 429.
+   * route as secret, and the size of the body and the query as bytes out. A refusal answers 429.
    */
   governor?: ActionGovernor;
   /** Where routes with `record: true` are stored, e.g. `FileConversationLog` */
@@ -184,6 +195,32 @@ const METHOD_REQUEST_HEADERS = new Set(['x-http-method', 'x-http-method-override
 const canonicalHeader = (name: string): string => name.toLowerCase().replace(/_/g, '-');
 const isClaimHeader = (canonical: string): boolean =>
   CLAIM_REQUEST_HEADERS.has(canonical) || CLAIM_REQUEST_PREFIXES.some((p) => canonical.startsWith(p));
+/** Headers in which services take a credential, in the spelling of {@link canonicalHeader} */
+const CREDENTIAL_HEADER = /^(?:(?!(?:[a-z0-9]+-){0,6}(?:csrf|xsrf|idempotency|cache|surrogate|request|correlation|page|next|continuation|partition|routing|sort|public|customer|encryption|websocket|trace|dedup|deduplication|lock|client|sync|change|concurrency|delta|resume|cursor|row|object|file|message)-(?:key|token)$)(?:[a-z0-9]+-){1,6}(?:key|token|secret|password)|api-?key|apikey|password|(?:x-)?(?:token|secret|auth|authorization|access|api-authorization)|x-(?:amz|goog)-security-token|(?:job|deploy)-token)$/;
+/** The same in the query of an address, without signs */
+const CREDENTIAL_PARAM = /^(?:api|access|auth|private|secret|subscription|client|session|security|app|refresh|id|user|xamz|xgoog)*(?:apikey|token|secret|password|passwd|accesskey|accesskeyid|secretkey|subscriptionkey|credential|authkey|privatekey|authorization)$|^(?:xamzsignature|xgoogsignature)$/;
+/** `key=` and the like are normal names too, so the value must look like a credential */
+const VAGUE_PARAM = /^(?:key|auth|sig|signature|pass|pwd|k)$/;
+
+/** Whether a route lets the agent use a credential of its own */
+const passesOwn = ({ agentCredentials: setting }: EgressRoute): boolean => setting === 'allow';
+/** `token=2` and `secret=false` hold none. */
+const NO_VALUE = /^(?:true|false|yes|no|on|off|null|\d{1,3})?$/i;
+/** A known beginning, or a long run of letters and digits. `reports/2024/summary-final.csv` and `user-settings-v2-production` are names. */
+const looksRandom = (value: string): boolean => /^(?:sk-|pk-|rk_|sk_|AIza|AKIA|ASIA|gh[opsu]_|github_pat_|glpat-|xox[a-z]-|eyJ)/.test(value) || /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i.test(value) || (value.match(/[A-Za-z0-9]{20,}/g) ?? []).some((run) => /[A-Za-z]/.test(run) && run.replace(/\D/g, '').length >= 3);
+
+/** The name of a parameter that holds a credential, or `null`. */
+function credentialParam(query: URLSearchParams): string | null {
+  for (const [name, value] of query) {
+    if (NO_VALUE.test(value)) continue;
+    const plain = name.toLowerCase().replace(/[^a-z0-9]/g, '');
+    // `page_token=…` and `next_token=…` are places in a list.
+    if (CREDENTIAL_PARAM.test(plain) && !/^id(?:token)?$/.test(plain)) return name;
+    if (plain === 'idtoken') return name;
+    if (VAGUE_PARAM.test(plain) && looksRandom(value)) return name;
+  }
+  return null;
+}
 const PROXY_USER_AGENT = 'network-ai-egress-proxy';
 const HEADER_NAME = /^[A-Za-z0-9!#$%&'*+.^_`|~-]{1,128}$/;
 const DROP_RESPONSE_HEADERS = new Set(['set-cookie', 'connection', 'keep-alive', 'transfer-encoding', 'content-length', 'content-encoding']);
@@ -225,6 +262,8 @@ export class EgressProxy {
       if (route.record !== undefined && typeof route.record !== 'boolean') throw new TypeError(`EgressProxy: route ${route.name} has an invalid record setting`);
       if (route.record && typeof options.recorder?.record !== 'function') throw new TypeError(`EgressProxy: route ${route.name} is recorded, but no recorder is set`);
       if (route.duringCaution !== undefined && route.duringCaution !== 'refuse' && route.duringCaution !== 'allow') throw new TypeError(`EgressProxy: route ${route.name} has an invalid duringCaution setting`);
+      if (route.agentCredentials !== undefined && route.agentCredentials !== 'refuse' && route.agentCredentials !== 'allow') throw new TypeError(`EgressProxy: route ${route.name} has an invalid agentCredentials setting`);
+      if (route.maxUrlLength !== undefined && !(Number.isInteger(route.maxUrlLength) && route.maxUrlLength > 0)) throw new TypeError(`EgressProxy: route ${route.name} has an invalid maxUrlLength`);
       const fin = route.financial;
       if (fin && (!/^[A-Za-z0-9_]{1,64}(\.[A-Za-z0-9_]{1,64}){0,7}$/.test(fin.amountField)
         || !(fin.maxPerRequestUsd >= 0 && Number.isFinite(fin.maxPerRequestUsd))
@@ -357,6 +396,12 @@ export class EgressProxy {
     target.search = url.search;
     if (target.origin !== route.base.origin || target.pathname !== upstreamPath) return this.deny(res, 400, 'invalid path', ctx);
 
+    if (target.pathname.length + target.search.length > (route.maxUrlLength ?? Infinity)) return this.deny(res, 414, 'address too long', ctx);
+    if (!passesOwn(route)) {
+      const param = credentialParam(target.searchParams);
+      if (param !== null) return this.deny(res, 400, `the address must not hold a credential (${param.slice(0, 64)}): this proxy adds the right one`, ctx);
+    }
+
     const body = await readBody(req, this.options.maxRequestBytes ?? 1024 * 1024);
     if (body === null) return this.deny(res, 413, 'request body too large', ctx);
     const inBody = this.tripwireIn([body]);
@@ -364,7 +409,7 @@ export class EgressProxy {
     if (route.credential && this.credentialRevoked.has(routeName)) return this.deny(res, 503, 'credential revoked', ctx);
     const verdict = governorVerdict(this.options.governor, {
       agentId: ctx.runId, runId: ctx.runId, kind: 'egress', destination: routeName,
-      ...(route.credential ? { secret: `egress:${routeName}` } : {}), bytesOut: body.length,
+      ...(route.credential ? { secret: `egress:${routeName}` } : {}), bytesOut: body.length + Buffer.byteLength(target.search),
     });
     if (!verdict.allowed) return this.deny(res, 429, 'blast-radius limit', ctx);
 
@@ -389,11 +434,16 @@ export class EgressProxy {
     // A header named in Connection is meant for this hop only (RFC 9110, 7.6.1).
     const hopOnly = new Set(String(req.headers['connection'] ?? '').toLowerCase().split(',').map((h) => h.trim()));
     const reserved = new Set([...DROP_REQUEST_HEADERS, ...(route.credential ? [canonicalHeader(route.credential.header)] : [])]);
+    const ownCredentials: string[] = [];
     let unnamed = 0;
     for (const [key, value] of Object.entries(req.headers)) {
       const canonical = canonicalHeader(key);
       // The agent never supplies the credential header, in any spelling.
       if (reserved.has(canonical) || hopOnly.has(key) || value === undefined) continue;
+      if (!passesOwn(route) && !route.allowed?.has(key) && CREDENTIAL_HEADER.test(canonical)) {
+        if (ownCredentials.length < 20) ownCredentials.push(key.slice(0, 64));
+        continue;
+      }
       const listed = route.allowed ? route.allowed.has(key) : BASIC_REQUEST_HEADERS.has(key);
       if (!listed && !CLIENT_NOISE_HEADERS.has(key)) {
         if (unlisted.length < 100) unlisted.push(key.slice(0, 64));
@@ -489,14 +539,17 @@ export class EgressProxy {
       if (!DROP_RESPONSE_HEADERS.has(key.toLowerCase())) outHeaders[key] = scrub(value, secrets);
     });
     const scrubbed = scrubBytes(raw, secrets);
+    const inAnswer = this.tripwireIn([scrubbed, Object.entries(outHeaders).map(([k, v]) => `${k}: ${v}`).join('\n')]);
     const kept = await store({
       kind: 'response', status: upstream.status,
       headers: outHeaders, ...recordedBody(scrubbed),
     });
     // Not 503: the upstream has already acted, and a retry would repeat that.
     if (!kept) return refuse(502, 'the request was sent, but its answer could not be recorded');
+    // The agent has found a decoy, for example in a store that it searched. It does not get it.
+    if (inAnswer) return this.tripped(res, inAnswer, recorded(), true);
     res.writeHead(upstream.status, { ...outHeaders, 'content-length': String(scrubbed.length) }).end(scrubbed);
-    this.emit({ outcome: 'forwarded', ...ctx, status: upstream.status, ...(unlisted.length > 0 ? { unlistedHeaders: unlisted } : {}), ...recorded() });
+    this.emit({ outcome: 'forwarded', ...ctx, status: upstream.status, ...(unlisted.length > 0 ? { unlistedHeaders: unlisted } : {}), ...(ownCredentials.length > 0 ? { agentCredentials: ownCredentials } : {}), ...recorded() });
   }
 
   private tripwireIn(parts: readonly (string | Buffer)[]): string | null {

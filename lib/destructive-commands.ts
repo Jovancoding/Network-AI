@@ -20,6 +20,8 @@ interface SimpleCommand {
   input: string;
   /** Files that `>` and `>>` write to */
   targets: string[];
+  /** Files that `<` reads */
+  sources?: string[];
 }
 
 /** Commands inside commands (`bash -c "…"`, `$(…)`) are followed this deep. */
@@ -64,6 +66,7 @@ class CommandReader {
           if (writes) current.targets.push(word);
           // `bash <<< "…"`
           if (isInput) current.input += word;
+          else if (!writes) (current.sources ??= []).push(word);
           isInput = false;
         }
         else current.words.push(word);
@@ -390,6 +393,10 @@ export interface ListedCommand {
   program: string[];
   /** Files that `>` and `>>` write to */
   targets: string[];
+  /** Files that `<` reads */
+  sources?: string[];
+  /** The programs in front of it in the same pipe, first one first */
+  pipedFrom?: string[][];
   /** Commands inside commands went too deep to be followed */
   tooDeep?: true;
 }
@@ -404,7 +411,10 @@ export function listCommands(text: string, options: Pick<DestructiveCommandOptio
     const args = program.slice(1);
     const lower = args.map((a) => a.toLowerCase());
     const inner = (script: string, shell = options.shell): ListedCommand[] => (script === '' ? [] : listCommands(script, { shell }, depth + 1));
-    const listed: ListedCommand[] = [{ words: c.words, program, targets: c.targets }];
+    // A pipe can be long: the last 20 programs are enough, and the time stays linear.
+    const pipedFrom: string[][] = [];
+    for (let at = i; commands[at].piped && at > 0 && pipedFrom.length < 20; at--) pipedFrom.unshift(unwrap(commands[at - 1].words));
+    const listed: ListedCommand[] = [{ words: c.words, program, targets: c.targets, ...(c.sources ? { sources: c.sources } : {}), ...(pipedFrom.length > 0 ? { pipedFrom } : {}) }];
     if (['bash', 'sh', 'zsh', 'dash', 'ksh'].includes(name)) {
       const at = args.findIndex((a) => /^-[a-z]*c$/i.test(a));
       const piped = c.piped ? commands[i - 1] : undefined;

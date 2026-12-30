@@ -164,7 +164,7 @@ export function readJsonFile(file: string): unknown {
 
 /**
  * Load egress routes from a JSON array:
- * `[{ name, upstream, methods?, pathPrefixes?, forwardHeaders?, record?, credential?: { header, env, prefix? } }]`.
+ * `[{ name, upstream, methods?, pathPrefixes?, forwardHeaders?, agentCredentials?, maxUrlLength?, record?, credential?: { header, env, prefix? } }]`.
  * Each `credential.env` must name a set environment variable.
  */
 export function loadRoutes(file: string, env: NodeJS.ProcessEnv = process.env): EgressRoute[] {
@@ -179,6 +179,8 @@ export function loadRoutes(file: string, env: NodeJS.ProcessEnv = process.env): 
     const notRecord = Object.keys(r).find((k) => k !== 'record' && /record/i.test(k));
     if (notRecord !== undefined) throw new TypeError(`route ${i} has an unknown field "${notRecord.slice(0, 64)}"; did you mean record?`);
     if (r['record'] !== undefined && typeof r['record'] !== 'boolean') throw new TypeError(`route ${i}.record must be true or false`);
+    if (r['agentCredentials'] !== undefined && r['agentCredentials'] !== 'refuse' && r['agentCredentials'] !== 'allow') throw new TypeError(`route ${i}.agentCredentials must be "refuse" or "allow"`);
+    if (r['maxUrlLength'] !== undefined && typeof r['maxUrlLength'] !== 'number') throw new TypeError(`route ${i}.maxUrlLength must be a number`);
     if (typeof r['name'] !== 'string' || typeof r['upstream'] !== 'string') throw new TypeError(`route ${i} needs string name and upstream`);
     const route: EgressRoute = {
       name: r['name'],
@@ -186,6 +188,8 @@ export function loadRoutes(file: string, env: NodeJS.ProcessEnv = process.env): 
       methods: stringList(r['methods'], `route ${i}.methods`),
       pathPrefixes: stringList(r['pathPrefixes'], `route ${i}.pathPrefixes`),
       forwardHeaders: stringList(r['forwardHeaders'], `route ${i}.forwardHeaders`),
+      ...(r['agentCredentials'] === 'allow' ? { agentCredentials: 'allow' as const } : {}),
+      ...(typeof r['maxUrlLength'] === 'number' ? { maxUrlLength: r['maxUrlLength'] } : {}),
       ...(r['record'] === true ? { record: true } : {}),
     };
     const fin = r['financial'];
