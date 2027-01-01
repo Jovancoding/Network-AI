@@ -12,6 +12,8 @@
  * @version 1.0.0
  */
 
+import { readOptions, readRunner, SUDO_RULES } from './command-options';
+
 /** One simple command: its words without quotes, and whether it reads from a pipe. */
 interface SimpleCommand {
   words: string[];
@@ -22,6 +24,8 @@ interface SimpleCommand {
   targets: string[];
   /** Files that `<` reads */
   sources?: string[];
+  /** What its input is taken from, in this order. `<<` stands for a text in the command line. */
+  stdin?: string[];
 }
 
 /** Commands inside commands (`bash -c "…"`, `$(…)`) are followed this deep. */
@@ -58,6 +62,13 @@ class CommandReader {
     let isTarget = false;
     let writes = false;
     let isInput = false;
+    // The number in front of `<`, as in `3< file`. Only 0 is the input.
+    let channel = '0';
+    const readChannel = () => {
+      channel = /^\d{1,4}$/.test(word) ? word : '0';
+      if (channel === word) { word = ''; inWord = false; }
+      endWord();
+    };
     let brackets = 0;
     const endWord = () => {
       if (inWord) {
@@ -67,6 +78,7 @@ class CommandReader {
           // `bash <<< "…"`
           if (isInput) current.input += word;
           else if (!writes) (current.sources ??= []).push(word);
+          if (!writes && channel === '0') (current.stdin ??= []).push(isInput ? '<<' : word);
           isInput = false;
         }
         else current.words.push(word);
@@ -126,25 +138,25 @@ class CommandReader {
         add('{}');
         this.i++;
       } else if ((c === '>' || c === '<') && !(c === '<' && next === '<') && next !== '(') {
-        if (/^\d$/.test(word)) { word = ''; inWord = false; }
-        endWord();
+        readChannel();
         while ('>&|'.includes(text[this.i + 1] ?? ' ')) this.i++;
         isTarget = true;
         writes = c === '>';
       } else if (c === '<' && next === '<' && text[this.i + 2] === '<') {
-        endWord();
+        readChannel();
         this.i += 2;
         isTarget = true;
         writes = false;
         isInput = true;
       } else if (c === '<' && next === '<') {
-        endWord();
+        readChannel();
         let at = this.i + (text[this.i + 2] === '-' ? 3 : 2);
         while (text[at] === ' ' || text[at] === '\t') at++;
         const from = at;
         while (at < text.length && !/[\s;&|<>()]/.test(text[at])) at++;
         const end = text.slice(from, at).replace(/['"\\]/g, '');
         if (end) docs.push({ end, target: current });
+        if (end && channel === '0') (current.stdin ??= []).push('<<');
         this.i = Math.max(at - 1, this.i + 1);
       } else if (c === '\n') {
         // After `|` the command goes on in the next line.
@@ -155,7 +167,7 @@ class CommandReader {
         this.i = stop < 0 ? text.length : stop - 1;
       } else if (c === '|') {
         endCommand(next !== '|');
-        if (next === '|') this.i++;
+        if (next === '|' || next === '&') this.i++;
       } else if (c === '&' && next === '>') {
         endWord();
       } else if (c === ')' && nesting > 0 && brackets === 0) {
@@ -220,7 +232,7 @@ class CommandReader {
 
 /** Words that start another command, with their options that take a value. */
 const WRAPPERS: Record<string, readonly string[]> = {
-  sudo: ['--user', '--group', '--chdir', '-u', '-g', '-h', '-p', '-C', '-D', '-R', '-T'], doas: ['-u', '-C'], env: ['-u', '-C', '--unset', '--chdir'], xargs: ['--max-args', '--max-procs', '--max-lines', '--delimiter', '--arg-file', '-n', '-I', '-P', '-L', '-d', '-s', '-a', '-E'],
+  sudo: [], doas: ['-u', '-C'], env: ['-u', '-C', '--unset', '--chdir'], xargs: ['--max-args', '--max-procs', '--max-lines', '--delimiter', '--arg-file', '-n', '-I', '-P', '-L', '-d', '-s', '-a', '-E'],
   npx: ['-p', '--package'], bunx: [], pnpx: [], nohup: [], time: [], nice: ['-n'], command: [], exec: ['-a'], builtin: [], timeout: ['-s', '-k', '--signal', '--kill-after'], setsid: [], stdbuf: ['-i', '-o', '-e'], winpty: [],
   caffeinate: ['-t', '-w'], unbuffer: [], ionice: ['-c', '-n'], 'xvfb-run': ['-n', '-s', '-e'],
   do: [], then: [], else: [], if: [], while: [], until: [], wsl: ['-d', '-u'], '!': [], '&': [],
@@ -229,6 +241,11 @@ const WRAPPERS: Record<string, readonly string[]> = {
 /** Program name without folder and extension, in lower case. */
 function programName(word: string): string {
   return word.slice(Math.max(word.lastIndexOf('/'), word.lastIndexOf('\\')) + 1).toLowerCase().replace(/\.(?:exe|cmd|bat)$/, '');
+}
+
+/** Whether the value of an option is the next word, also for letters in one word, such as `-0n` of `xargs`. */
+function takesNext(word: string, options: readonly string[]): boolean {
+  return options.includes(word) || (/^-\w{2,20}$/.test(word) && [...word].findIndex((l) => options.includes(`-${l}`)) === word.length - 1);
 }
 
 /** Remove assignments and wrappers such as `sudo` in front of the program. */
@@ -247,7 +264,8 @@ function unwrap(words: string[]): string[] {
     }
     if (!Object.hasOwn(WRAPPERS, name)) break;
     i++;
-    while (i < words.length && words[i].startsWith('-')) i += WRAPPERS[name].includes(words[i]) ? 2 : 1;
+    if (name === 'sudo') { i += readOptions(words.slice(i, i + 100), SUDO_RULES).count; continue; }
+    while (i < words.length && words[i].startsWith('-')) i += takesNext(words[i], WRAPPERS[name]) ? 2 : 1;
     if (name === 'timeout') i++;
   }
   // `rd/s/q folder` and `rimraf@5 folder`
@@ -398,10 +416,10 @@ export interface ListedCommand {
   sources?: string[];
   /** The programs in front of it in the same pipe, first one first */
   pipedFrom?: string[][];
-  /** What each of these programs reads with `<`. `<<` stands for a here-document or here-string. */
-  pipeSources?: string[][];
-  /** It gets its input in the command line, as a here-document or here-string */
-  hasInput?: true;
+  /** What the input is taken from with `<`, in this order. `<<` stands for a text in the command line. */
+  stdin?: string[];
+  /** The same for each program in `pipedFrom` */
+  pipeStdin?: string[][];
   /** Commands inside commands went too deep to be followed */
   tooDeep?: true;
 }
@@ -418,13 +436,12 @@ export function listCommands(text: string, options: Pick<DestructiveCommandOptio
     const inner = (script: string, shell = options.shell): ListedCommand[] => (script === '' ? [] : listCommands(script, { shell }, depth + 1));
     // A pipe can be long: the last 20 programs are enough, and the time stays linear.
     const pipedFrom: string[][] = [];
-    const pipeSources: string[][] = [];
+    const pipeStdin: string[][] = [];
     for (let at = i; commands[at].piped && at > 0 && pipedFrom.length < 20; at--) {
-      const before = commands[at - 1];
-      pipedFrom.unshift(unwrap(before.words));
-      pipeSources.unshift([...(before.sources ?? []), ...(before.input !== '' ? ['<<'] : [])]);
+      pipedFrom.unshift(unwrap(commands[at - 1].words));
+      pipeStdin.unshift(commands[at - 1].stdin ?? []);
     }
-    const listed: ListedCommand[] = [{ words: c.words, program, targets: c.targets, ...(c.sources ? { sources: c.sources } : {}), ...(pipedFrom.length > 0 ? { pipedFrom, pipeSources } : {}), ...(c.input !== '' ? { hasInput: true as const } : {}) }];
+    const listed: ListedCommand[] = [{ words: c.words, program, targets: c.targets, ...(c.sources ? { sources: c.sources } : {}), ...(pipedFrom.length > 0 ? { pipedFrom, pipeStdin } : {}), ...(c.stdin ? { stdin: c.stdin } : {}) }];
     if (['bash', 'sh', 'zsh', 'dash', 'ksh'].includes(name)) {
       const at = args.findIndex((a) => /^-[a-z]*c$/i.test(a));
       const piped = c.piped ? commands[i - 1] : undefined;
@@ -438,8 +455,16 @@ export function listCommands(text: string, options: Pick<DestructiveCommandOptio
     } else if (name === 'cmd') {
       const at = lower.findIndex((a) => /^\/{1,2}[ck]$/.test(a));
       listed.push(...inner(at >= 0 ? args.slice(at + 1).join(' ') : ''));
+    } else if (name === 'su' || name === 'script') {
+      const run = readRunner(name, args);
+      if (run?.command === undefined) listed.push(...(run?.rest ?? []).filter((a) => /\s/.test(a)).flatMap((a) => inner(a)));
+      // Another program than a shell reads its own language.
+      else if (/^(?:\w*sh|\$.*)$/.test(programName(run.shell ?? 'sh'))) {
+        // The command inside gets the input of `su`.
+        listed.push(...inner(run.command).map((x) => (x.pipedFrom ? x : { ...x, ...(pipedFrom.length > 0 ? { pipedFrom, pipeStdin } : {}), ...(c.stdin || x.stdin ? { stdin: [...(c.stdin ?? []), ...(x.stdin ?? [])] } : {}) })));
+      }
     } else if (['eval', 'iex', 'invoke-expression'].includes(name)) listed.push(...inner(args.join(' ')));
-    else if (['tmux', 'screen', 'ssh', 'script', 'su', 'watch', 'npx', 'npm', 'env'].includes(programName(c.words.find((w) => !/^\w+=/.test(w)) ?? '')) && c.words.some((a) => /\s/.test(a) && /^\S+\s/.test(a))) {
+    else if (['tmux', 'screen', 'ssh', 'watch', 'npx', 'npm', 'env'].includes(programName(c.words.find((w) => !/^\w+=/.test(w)) ?? '')) && c.words.some((a) => /\s/.test(a) && /^\S+\s/.test(a))) {
       const outer = programName(c.words.find((w) => !/^\w+=/.test(w)) ?? '');
       // `npx -c "…"` and `env -S "…"`: only these options take a command, everything else is an argument.
       const at = c.words.findIndex((w) => (outer === 'env' ? /^(?:-S|--split-string)$/ : /^(?:-c|--call)$/).test(w));

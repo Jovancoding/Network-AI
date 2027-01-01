@@ -11,6 +11,7 @@
  * @module RiskyCommands
  */
 
+import { readOptions, readRunner, SUDO_RULES, type OptionRules } from './command-options';
 import { listCommands, type ListedCommand } from './destructive-commands';
 import { agentOf, base, changedPaths, patchedPaths } from './hook-tripwires';
 
@@ -240,25 +241,8 @@ const SQL_PROGRAMS: ReadonlySet<string> = new Set(['psql', 'mysql', 'mariadb', '
 /** Input that is the terminal, also when it is written like a file. */
 const TERMINAL_RE = /^(?:-|&?0|\/dev\/(?:tty|stdin|fd\/0)|\/proc\/self\/fd\/0)$/;
 
-/** How a program reads its options, for {@link opensShell}. */
-interface OptionRules {
-  /** Letters with a value, attached or in the next word */
-  value?: string;
-  /** Letters whose value is always in the next word, so that more letters can follow */
-  next?: string;
-  /** Letters whose value is only what is attached */
-  attached?: string;
-  /** Letters after which everything belongs to the script */
-  last?: string;
-  /** Long options with a value in the next word */
-  long?: RegExp;
-}
-
 const SHELL_RULES: OptionRules = { next: 'oO', long: /^--(?:rcfile|init-file|command)$/ };
 const FISH_RULES: OptionRules = { value: 'cCdDfo', long: /^--(?:command|init-command|features|debug|debug-output|profile)$/ };
-const SUDO_RULES: OptionRules = { value: 'ughpCTURDrt', long: /^--(?:user|group|chdir|host|prompt|close-from|command-timeout|other-user|role|type|chroot)$/ };
-const SU_RULES: OptionRules = { value: 'cgGsw', long: /^--(?:command|session-command|group|supp-group|shell|whitelist-environment)$/ };
-const SCRIPT_RULES: OptionRules = { value: 'cEIOBTmo', attached: 't', long: /^--(?:command|echo|log-in|log-out|log-io|log-timing|logging-format|output-limit)$/ };
 const PYTHON_RULES: OptionRules = { value: 'cmWX', last: 'cm', long: /^--check-hash-based-pycs$/ };
 const NODE_RULES: OptionRules = { value: 'rCe', long: /^--(?:eval|require|import|conditions|env-file|env-file-if-exists|loader|experimental-loader|title|unhandled-rejections|disable-warning|redirect-warnings|inspect-port|test-reporter)$/ };
 const PERL_RULES: OptionRules = { value: 'IeE', attached: 'mMCDFxi' };
@@ -266,51 +250,6 @@ const RUBY_RULES: OptionRules = { value: 'IreECX', attached: 'FiKTWx', long: /^-
 const IRB_RULES: OptionRules = { value: 'IrE', long: /^--(?:prompt|prompt-mode|context-mode|back-trace-limit|encoding|extra-doc-dir)$/ };
 const PHP_RULES: OptionRules = { value: 'dcfrBREFStz' };
 const POWERSHELL_VALUE_RE = /^-(?:ex\w*|ep|w\w*|v\w+|o\w*|inp\w*|con\w*|cu\w*|settings\w*)$/i;
-
-interface ReadOptions {
-  letters: Set<string>;
-  long: string[];
-  /** The text of `-c`, `--command`, or `--session-command` */
-  command?: string;
-  script?: string;
-  /** `--` came before the script */
-  ended?: true;
-  rest: string[];
-}
-
-/** The options in front of a script or another program, and what follows them. */
-function readOptions(args: readonly string[], rules: OptionRules): ReadOptions {
-  const read: ReadOptions = { letters: new Set(), long: [], rest: [] };
-  for (let i = 0; i < args.length; i++) {
-    const a = args[i];
-    if (a === '--' || !/^[-+]./.test(a)) {
-      const at = a === '--' ? i + 1 : i;
-      return { ...read, ...(a === '--' ? { ended: true as const } : {}), script: args[at], rest: args.slice(at + 1) };
-    }
-    if (a.startsWith('--')) {
-      read.long.push(a);
-      const command = /^--(?:session-)?command(?:=([\s\S]*))?$/.exec(a);
-      if (command) read.command = command[1] ?? args[i + 1] ?? '';
-      if (rules.long?.test(a)) i++;
-      continue;
-    }
-    let more = 0;
-    for (let at = 1; at < a.length; at++) {
-      const letter = a[at];
-      read.letters.add(letter);
-      if (rules.value?.includes(letter)) {
-        const value = at + 1 < a.length ? a.slice(at + 1) : args[i + ++more] ?? '';
-        if (letter === 'c') read.command = value;
-        if (rules.last?.includes(letter)) return { ...read, script: '', rest: args.slice(i + more + 1) };
-        break;
-      }
-      if (rules.attached?.includes(letter)) break;
-      if (rules.next?.includes(letter)) more++;
-    }
-    i += more;
-  }
-  return read;
-}
 
 const quoted = (words: readonly string[]): string => words.map((w) => `'${w.replace(/'/g, "'\\''")}'`).join(' ');
 
@@ -320,18 +259,18 @@ const textOpensShell = (text: string, depth: number): boolean => depth > 5 || li
 const isTty = (file: string): boolean => file === '/dev/tty';
 
 /** Whether what is typed arrives at a program: through the pipe in front of it, as in `cat | bash` and `cat a.sh - | bash`, or with `<`. */
-function getsTyped({ pipedFrom, pipeSources, sources, hasInput }: Pick<ListedCommand, 'pipedFrom' | 'pipeSources' | 'sources' | 'hasInput'>): boolean {
+function getsTyped({ pipedFrom, pipeStdin, stdin }: Pick<ListedCommand, 'pipedFrom' | 'pipeStdin' | 'stdin'>): boolean {
   // `<` counts more than the pipe, and the last one counts.
-  const from = (typed: boolean, files: readonly string[]): boolean => files.reduce((t, f) => isTty(f) || (t && TERMINAL_RE.test(f)), typed);
+  const from = (typed: boolean, files: readonly string[] = []): boolean => files.reduce((t, f) => isTty(f) || (t && f !== '-' && TERMINAL_RE.test(f)), typed);
   let typed = true;
   pipedFrom?.forEach((p, i) => {
-    typed = from(typed, pipeSources?.[i] ?? []);
+    typed = from(typed, pipeStdin?.[i]);
     const name = base(p[0] ?? '');
     const files = p.slice(1).filter((a) => a === '-' || !a.startsWith('-'));
     if (name === 'cat') typed = files.length === 0 ? typed : files.some((f) => isTty(f) || (typed && TERMINAL_RE.test(f)));
     else typed = typed && name === 'tee';
   });
-  return hasInput !== true && from(typed, sources ?? []);
+  return from(typed, stdin);
 }
 
 /** Whether a command opens a program that waits for more commands, such as `bash` or `python3` without a script. */
@@ -344,9 +283,11 @@ function opensShell(command: Omit<ListedCommand, 'targets' | 'tooDeep'>, depth =
   const front = start.slice(0, start.length - program.length).map(base);
   // `command -v python3` only looks for it, and `xargs` adds what is missing.
   if (front.some((w, i) => w === 'command' && /^-[a-z]*v/.test(front[i + 1] ?? '')) || front.includes('xargs')) return false;
-  const sudo = start.slice(0, front.length + 1).findIndex((w) => base(w) === 'sudo');
+  const sudo = start.slice(0, front.length + 1).findIndex((w) => /^(?:sudo|doas)$/.test(base(w)));
   if (sudo >= 0) {
-    const { letters, long, script } = readOptions(start.slice(sudo + 1), SUDO_RULES);
+    const { letters, long, script } = readOptions(start.slice(sudo + 1, sudo + 101), SUDO_RULES);
+    // It only lists what is allowed.
+    if (letters.has('l') || long.includes('--list')) return false;
     if (script === undefined) return letters.has('i') || letters.has('s') || long.some((o) => /^--(?:login|shell)$/.test(o));
   }
   const name = base(program[0] ?? '');
@@ -399,26 +340,14 @@ function opensShell(command: Omit<ListedCommand, 'targets' | 'tooDeep'>, depth =
   if (/^ruby[\d.]*$/.test(name)) { const { bare, is, says } = own(RUBY_RULES); return bare && !is('evhc') && !says(/^--(?:version|help|copyright)/); }
   if (name === 'php') { const { bare, is, says, script } = own(PHP_RULES); return is('a') || says(/^--interactive$/) || (script !== '-' && bare && !is('rfBRFESilmvhswH?') && !says(/^--(?:version|help|ini|r)/)); }
   if (name === 'irb') { const { bare, is, says } = own(IRB_RULES); return bare && !is('vh') && !says(/^--(?:version|help)$/); }
-  // `su` and `script` also take options behind the name of the user or the file, and the last command counts.
   if (name === 'su' || name === 'script') {
-    const words: string[] = [];
-    let given: string | undefined;
-    // `-t 0` of macOS
-    for (let left: readonly string[] = name === 'script' ? args.filter((a, i) => !(/^\d+$/.test(a) && /^-\w*t$/.test(args[i - 1] ?? ''))) : args; ;) {
-      const { letters, long, command: text, script, ended, rest } = readOptions(left, name === 'su' ? SU_RULES : SCRIPT_RULES);
-      if (letters.has('V') || letters.has('h') || long.some((l) => /^--(?:version|help)$/.test(l))) return false;
-      given = text ?? given;
-      if (script === undefined) break;
-      words.push(script);
-      // Nobody needs so many, and reading them all takes long.
-      if (words.length > 50) return true;
-      left = rest;
-      // What follows belongs to the shell of `su`, or is the command that `script` of macOS runs.
-      if (ended || (name === 'script' && words.length === 2)) { words.push(...rest); break; }
-    }
-    if (given !== undefined) return textOpensShell(given, depth);
-    const inner = words.slice(words[0] === '-' && name === 'su' ? 2 : 1);
-    return inner.length === 0 || textOpensShell(quoted(name === 'su' ? ['sh', ...inner] : inner), depth);
+    const run = readRunner(name, args);
+    if (run === undefined) return false;
+    const shell = run.shell ?? 'sh';
+    if (run.tooMany) return true;
+    if (run.command !== undefined) return textOpensShell(name === 'su' && !SHELLS.has(base(shell)) ? quoted([shell, '-c', run.command]) : run.command, depth);
+    if (run.rest.length === 0) return !/^(?:false|true|nologin)$/.test(base(shell));
+    return textOpensShell(quoted(name === 'su' ? [shell, ...run.rest] : run.rest), depth);
   }
   return false;
 }
