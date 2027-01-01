@@ -339,7 +339,8 @@ def _is_token_count(value: Any) -> bool:
 class SwarmGuard:
     """Monitors swarm health, prevents common failure modes, and enforces budgets."""
     
-    def __init__(self):
+    def __init__(self, lock: Any = None):
+        self.lock = lock  # from _lock_data: held for as long as this object exists
         self.data_dir = DATA_DIR
         _mkdir_confined(self.data_dir)
         self.task_log_path = self.data_dir / "task_tracking.json"
@@ -1175,8 +1176,7 @@ Examples:
 
     try:
         _mkdir_confined(DATA_DIR)
-        _lock = _lock_data(DATA_DIR)  # held until this process ends
-        guard = SwarmGuard()
+        guard = SwarmGuard(lock=_lock_data(DATA_DIR))
     except (TimeoutError, RuntimeError, ValueError) as exc:
         print(f"Error: {exc}", file=sys.stderr)
         sys.exit(1)

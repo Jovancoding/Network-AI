@@ -164,7 +164,9 @@ async function testRefusals(): Promise<void> {
   fs.mkdirSync(path.dirname(b.log), { recursive: true });
   fs.writeFileSync(b.log, 'no json "PreToolUse" "s1"\n{"event":"PreToolUse","sessionId":"s1","decision":"deny"\n');
   assert((await b.hook.handlePreToolUse(bad)).hookSpecificOutput.permissionDecision === 'deny', 'damaged lines are passed over');
-  assert(((() => { try { return bridge({ refusalLimits: { inARow: -1 } }) && ''; } catch (e) { return String(e); } })()).includes('refusalLimits'), 'a limit must be a number from 0');
+  let limitError = '';
+  try { bridge({ refusalLimits: { inARow: -1 } }); } catch (e) { limitError = String(e); }
+  assert(limitError.includes('refusalLimits'), 'a limit must be a number from 0');
 
   const gemini = bridge();
   past(gemini.log, ['deny', 'deny']);
