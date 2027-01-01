@@ -31,19 +31,18 @@ export interface ReadOptions {
   script?: string;
   /** `--` came before the script */
   ended?: true;
-  rest: string[];
-  /** How many words the options are, with `--` */
-  count: number;
+  /** The place of the script, or the end. What follows it is not copied, so that the time stays linear. */
+  at: number;
 }
 
-/** The options in front of a script or another program, and what follows them. */
-export function readOptions(args: readonly string[], rules: OptionRules): ReadOptions {
-  const read: ReadOptions = { letters: new Set(), long: [], rest: [], count: args.length };
-  for (let i = 0; i < args.length; i++) {
+/** The options in front of a script or another program, from a place on. */
+export function readOptions(args: readonly string[], rules: OptionRules, from = 0): ReadOptions {
+  const read: ReadOptions = { letters: new Set(), long: [], at: args.length };
+  for (let i = from; i < args.length; i++) {
     const a = args[i];
     if (a === '--' || !/^[-+]./.test(a)) {
       const at = a === '--' ? i + 1 : i;
-      return { ...read, ...(a === '--' ? { ended: true as const } : {}), script: args[at], rest: args.slice(at + 1), count: at };
+      return { ...read, ...(a === '--' ? { ended: true as const } : {}), script: args[at], at };
     }
     if (a.startsWith('--')) {
       read.long.push(a);
@@ -62,7 +61,7 @@ export function readOptions(args: readonly string[], rules: OptionRules): ReadOp
         const value = at + 1 < a.length ? a.slice(at + 1) : args[i + ++more] ?? '';
         if (letter === 'c') read.command = value;
         if (letter === 's') read.shell = value;
-        if (rules.last?.includes(letter)) return { ...read, script: '', rest: args.slice(i + more + 1) };
+        if (rules.last?.includes(letter)) return { ...read, script: '', at: i + more };
         break;
       }
       if (rules.attached?.includes(letter)) break;
@@ -91,7 +90,7 @@ export function readRunner(name: 'su' | 'script', args: readonly string[]): { co
     words.push(read.script);
     // Nobody needs so many, and reading them all takes long.
     if (words.length > 50) return { ...result(), tooMany: true };
-    left = read.rest;
+    left = left.slice(read.at + 1);
     // What follows belongs to the shell of `su`, or is the command that `script` of macOS runs.
     if (read.ended || (name === 'script' && words.length === 2)) { words.push(...left); return result(); }
   }

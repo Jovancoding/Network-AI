@@ -132,8 +132,10 @@ class CommandReader {
       } else if ((c === '$' || c === '@') && next === '{') {
         // A hash table of PowerShell may be long; a variable or stash name is not.
         const stop = text.slice(this.i, this.i + 200).indexOf('}');
+        // Programs are often started as `${SHELL}`.
+        const isShell = /^\$\{SHELL(?::?-[^{}]*)?\}/.test(text.slice(this.i, this.i + 200));
         if (stop > 0) this.i += stop;
-        add(c);
+        add(isShell ? '$SHELL' : c);
       } else if (c === '{' && next === '}') {
         add('{}');
         this.i++;
@@ -264,7 +266,7 @@ function unwrap(words: string[]): string[] {
     }
     if (!Object.hasOwn(WRAPPERS, name)) break;
     i++;
-    if (name === 'sudo') { i += readOptions(words.slice(i, i + 100), SUDO_RULES).count; continue; }
+    if (name === 'sudo') { i = readOptions(words, SUDO_RULES, i).at; continue; }
     while (i < words.length && words[i].startsWith('-')) i += takesNext(words[i], WRAPPERS[name]) ? 2 : 1;
     if (name === 'timeout') i++;
   }
@@ -441,6 +443,16 @@ export function listCommands(text: string, options: Pick<DestructiveCommandOptio
       pipedFrom.unshift(unwrap(commands[at - 1].words));
       pipeStdin.unshift(commands[at - 1].stdin ?? []);
     }
+    // Commands inside get the input of the outer one, in a pipe the first of them. `cat` and `tee` pass it on.
+    const own = (c.stdin ?? []).slice(-20);
+    const withInput = (commands: ListedCommand[]): ListedCommand[] => (pipedFrom.length === 0 && own.length === 0 ? commands : commands.map((x) => {
+      const [first, ...others] = [...(x.pipeStdin ?? []), x.stdin ?? []];
+      const before = x.pipedFrom ?? [];
+      if (first.length > 0 || !before.every((p) => ['cat', 'tee'].includes(programName(p[0] ?? '')))) return x;
+      const stdins = [...pipeStdin, own, ...others];
+      const programs = [...pipedFrom, ...before];
+      return { ...x, ...(programs.length > 0 ? { pipedFrom: programs, pipeStdin: stdins.slice(0, -1) } : {}), stdin: stdins.at(-1)! };
+    }));
     const listed: ListedCommand[] = [{ words: c.words, program, targets: c.targets, ...(c.sources ? { sources: c.sources } : {}), ...(pipedFrom.length > 0 ? { pipedFrom, pipeStdin } : {}), ...(c.stdin ? { stdin: c.stdin } : {}) }];
     if (['bash', 'sh', 'zsh', 'dash', 'ksh'].includes(name)) {
       const at = args.findIndex((a) => /^-[a-z]*c$/i.test(a));
@@ -448,7 +460,7 @@ export function listCommands(text: string, options: Pick<DestructiveCommandOptio
       // `echo "…" | sh`
       const echoed = piped && ['echo', 'printf'].includes(programName(piped.words[0] ?? '')) ? piped.words.slice(1).join(' ').replace(/\\n/g, '\n') : piped?.input ?? '';
       const script = at >= 0 ? args.slice(at + 1).find((a) => a !== '--') ?? '' : '';
-      listed.push(...inner(script), ...inner(c.input), ...inner(echoed));
+      listed.push(...withInput(inner(script)), ...inner(c.input), ...inner(echoed));
     } else if (name === 'powershell' || name === 'pwsh') {
       const at = lower.findIndex((a) => /^-c(?:o(?:m(?:m(?:a(?:nd?)?)?)?)?)?$/.test(a));
       listed.push(...inner(at >= 0 ? args.slice(at + 1).join(' ') : args.find((a) => /\s/.test(a)) ?? '', 'powershell'));
@@ -460,8 +472,7 @@ export function listCommands(text: string, options: Pick<DestructiveCommandOptio
       if (run?.command === undefined) listed.push(...(run?.rest ?? []).filter((a) => /\s/.test(a)).flatMap((a) => inner(a)));
       // Another program than a shell reads its own language.
       else if (/^(?:\w*sh|\$.*)$/.test(programName(run.shell ?? 'sh'))) {
-        // The command inside gets the input of `su`.
-        listed.push(...inner(run.command).map((x) => (x.pipedFrom ? x : { ...x, ...(pipedFrom.length > 0 ? { pipedFrom, pipeStdin } : {}), ...(c.stdin || x.stdin ? { stdin: [...(c.stdin ?? []), ...(x.stdin ?? [])] } : {}) })));
+        listed.push(...withInput(inner(run.command)));
       }
     } else if (['eval', 'iex', 'invoke-expression'].includes(name)) listed.push(...inner(args.join(' ')));
     else if (['tmux', 'screen', 'ssh', 'watch', 'npx', 'npm', 'env'].includes(programName(c.words.find((w) => !/^\w+=/.test(w)) ?? '')) && c.words.some((a) => /\s/.test(a) && /^\S+\s/.test(a))) {
@@ -473,7 +484,8 @@ export function listCommands(text: string, options: Pick<DestructiveCommandOptio
     }
     else if (name === 'find') {
       const at = args.findIndex((a) => /^-(?:exec|ok)(?:dir)?$/.test(a));
-      if (at >= 0) listed.push({ words: args.slice(at + 1), program: unwrap(args.slice(at + 1)), targets: [] });
+      const found = args.slice(at + 1, /^(?:;|\+)$/.test(args.at(-1) ?? '') ? -1 : undefined);
+      if (at >= 0) listed.push({ words: found, program: unwrap(found), targets: [] });
     }
     return listed;
   });
