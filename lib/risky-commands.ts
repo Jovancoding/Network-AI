@@ -193,14 +193,28 @@ function folderOf({ program, words }: ListedCommand, name: string): string | nul
   // `env -C folder program`, `sudo --chdir=folder program`
   const before = words.slice(0, words.length - program.length);
   if (!before.some((w) => /^(?:env|sudo)$/.test(base(w)))) return null;
-  const at = before.findIndex((w) => /^(?:-[CD]|--chdir(?:=|$))/.test(w));
-  return at < 0 ? null : before[at].replace(/^(?:-[CD]|--chdir=?)/, '') || (before[at + 1] ?? '$');
+  const all = before.flatMap((w, i) => (/^(?:-[a-zA-Z]{0,10}[CD]|--ch\w{0,3}(?:=|$))/.test(w) ? [i] : []));
+  if (all.length > 1) return '$';
+  const at = all[0];
+  return at === undefined ? null : before[at].replace(/^(?:-[a-zA-Z]{0,10}?[CD]|--ch\w{0,3}=?)/, '') || (before[at + 1] ?? '$');
 }
 
-/** Its own value in a new `PYTHONPATH` adds nothing, as in `src${PYTHONPATH:+:$PYTHONPATH}`. */
-const OWN_VALUE_RE = /\$\{(?:env:)?PYTHONPATH(?:[:;+-]|\$PYTHONPATH\b|\$\{PYTHONPATH\}){0,10}\}(?!\s{0,5}\+?=)|\$(?:env:)?PYTHONPATH\b(?!["']?\s{0,5}\+?=)|%PYTHONPATH%/gi;
-/** Other ways to write the folder that the shell is in */
-const THIS_FOLDER_RE = /\$\( {0,5}(?:pwd(?: -[LP])? {0,5}\)|git rev-parse --show-toplevel {0,5}\)(?!["']?[\\/]\.\.))|`pwd`|\$PWD\.Path\b|\((?:pwd|Get-Location)\)(?:\.Path\b)?|%CD%/gi;
+/** Stands for the value that `PYTHONPATH` already has */
+const OWN_VALUE = '$__OWN';
+/** Stands for the folder that `git rev-parse --show-toplevel` prints. The caller knows it. */
+const GIT_ROOT = '$__GIT_ROOT';
+
+/** Write the same things in the same way: the folder that the shell is in, the root of the project, and the value that `PYTHONPATH` already has. */
+function plainly(command: string, shell: 'bash' | 'powershell' | undefined): string {
+  const text = command.replace(/\\\r?\n/g, ' ')
+    .replace(/\$\( {0,5}pwd(?: -[LP])? {0,5}\)|`pwd`|%CD%|%cd%/g, '$$PWD')
+    .replace(/\$\( {0,5}git rev-parse --show-toplevel {0,5}\)/g, `$${GIT_ROOT}`)
+    .replace(/\$\{env:PYTHONPATH\}(?!\s{0,5}\+?=)|\$env:PYTHONPATH\b(?!["']?\s{0,5}\+?=)|%PYTHONPATH%/gi, `$${OWN_VALUE}`);
+  // In PowerShell, `$PYTHONPATH` is another variable, and upper and lower case are the same.
+  if (shell === 'powershell') return text.replace(/\[(?:System\.)?IO\.Path\]::PathSeparator\b/gi, "';'").replace(/\$PWD\.Path\b|\((?:pwd|Get-Location)\)(?:\.Path\b)?/gi, '$$PWD');
+  // `src${PYTHONPATH:+:$PYTHONPATH}` adds its `:` only when there is a value.
+  return text.replace(/\$\{PYTHONPATH:?[+-](?:[:;]|\$PYTHONPATH\b|\$\{PYTHONPATH\}){0,10}\}/g, '').replace(/\$\{PYTHONPATH\}|\$PYTHONPATH\b/g, `$${OWN_VALUE}`).replace(/`([^`]*)`/g, '$($1)');
+}
 
 /**
  * Whether Python is told to load code from outside the project. A folder in
@@ -211,7 +225,9 @@ const THIS_FOLDER_RE = /\$\( {0,5}(?:pwd(?: -[LP])? {0,5}\)|git rev-parse --show
  */
 function loadsPythonFromOutside(command: string, shell: 'bash' | 'powershell' | undefined, outside: (path: string, folders: readonly string[]) => boolean): boolean {
   if (!/PYTHONPATH/i.test(command)) return false;
-  const text = command.replace(/\\\r?\n/g, ' ').replace(THIS_FOLDER_RE, '$PWD').replace(OWN_VALUE_RE, '').replace(/`([^`]*)`/g, shell === 'powershell' ? '$&' : '$($1)');
+  // The names that stand for something below
+  if (/__(?:OWN|GIT_ROOT)\b/.test(command)) return true;
+  const text = plainly(command, shell);
   const commands = listCommands(text, { ...(shell ? { shell } : {}), marksOutput: true });
   const places: string[] = [];
   const found: Array<{ value: string; from: number; lasts: boolean }> = [];
@@ -220,7 +236,7 @@ function loadsPythonFromOutside(command: string, shell: 'bash' | 'powershell' | 
     const folder = folderOf(c, name);
     if (folder !== null) places.push(folder);
     setsLoadingVariable(c, name, (value) => {
-      found.push({ value, from: places.length, lasts: c.program.length === 0 || /^(?:(?:ba|z|da|k)?sh|su|script|export|declare|typeset|readonly|local|set|setx|setenv|set-item|new-item|set-content|si|ni|sc|\$\{?env:.*)$/i.test(name) });
+      found.push({ value, from: places.length, lasts: c.program.length === 0 || c.words.slice(0, 3).some((w) => /^\$\{?env:/i.test(w)) || /^(?:(?:ba|z|da|k|a|fi|c|tc|pw)?sh|\$(?!\{?env:).*|eval|busybox|su|script|export|declare|typeset|readonly|local|set|setx|setenv|set-item|new-item|set-content|si|ni|sc)$/i.test(name) });
       return false;
     }, 'PYTHONPATH');
   }
@@ -234,12 +250,20 @@ function loadsPythonFromOutside(command: string, shell: 'bash' | 'powershell' | 
   const isSure = places.length === 0 || (!/[;|&\n(){}`!]/.test(before.replace(/&&/g, '')) && !/\bpopd\b|\bpop-location\b/i.test(before) && steps === (lasts ? places.length : Math.max(...found.map((f) => f.from))));
   const leadsOut = (path: string): boolean => path.split(/[\\/]/).includes('..');
   // Paths with a start of their own do not depend on the folder.
-  const isFull = (path: string): boolean => /^(?:[\\/~]|\$\{?HOME\b|[a-z]:)/i.test(path);
-  const away = !isSure && places.some((p) => leadsOut(p) || outside(p, []));
-  return found.some(({ value, from, lasts: stays }) => {
+  const isFull = (path: string): boolean => /^(?:[\\/~]|\$\{?(?:HOME|__GIT_ROOT)\b|[a-z]:)/i.test(path);
+  const away = isSure ? places.some((_, n) => outside('.', places.slice(0, n + 1))) : places.some((p) => leadsOut(p) || outside(p, []));
+  // Elsewhere, git prints the root of another project.
+  if (away && text.includes(GIT_ROOT)) return true;
+  return found.some(({ value: whole, from, lasts: stays }) => {
+    let value = whole;
     // `:` separates folders, or stands behind the letter of a drive. Then the letter is no folder.
     const hasDrive = /(?:^|[:;])[a-z]:[\\/]/i.test(value);
-    const entries = [/[:;]/, /(?<!(?:^|[:;])[a-z]):|;/i].flatMap((by) => value.replace(/\$env:(\w{1,40})/gi, '$${$1}').split(by)).filter((p) => !/^(?:[a-z]?|\$null)$/i.test(p) || (!hasDrive && /^[a-z]$/i.test(p)));
+    // fish separates folders with spaces: `set -x PYTHONPATH src $PYTHONPATH`
+    value = value.replace(/^\$__OWN (?!\+)|(?<!\+) \$__OWN$/g, '');
+    if (value === '') return false;
+    const entries = [/[:;]/, /(?<!(?:^|[:;])[a-z]):|;/i].flatMap((by) => value.replace(/\$env:(\w{1,40})/gi, '$${$1}').split(by))
+      // Nothing between two `:` stands for the folder that the program runs in.
+      .map((p) => p.trim() || '.').filter((p) => !/^(?:\$null|(?:\+ ?)?\$__OWN(?: ?\+)?|\+)$/i.test(p) && !(hasDrive && /^[a-z]$/i.test(p)));
     return entries.some((p) => {
       if (isFull(p) || places.length === 0) return outside(p, []);
       if (!isSure) return away || leadsOut(p) || outside(p, []);
@@ -253,7 +277,9 @@ function loadsPythonFromOutside(command: string, shell: 'bash' | 'powershell' | 
 function restoresSaved(args: readonly string[]): boolean {
   const { sub, rest } = gitCommand(args);
   if (/^(?:rm|reset|clean)$/.test(sub)) return true;
-  if (sub === 'restore') return !rest.some((a) => /^(?:-[a-zA-Z]{0,10}s|--source)/.test(a));
+  // In a merge, the version of another branch, or a mix of both
+  if (rest.some((a) => /^(?:-[a-zA-Z]{0,10}[23m]|--(?:th|ou|me|conf))/.test(a))) return false;
+  if (sub === 'restore') return !rest.some((a) => /^(?:-[a-zA-Z]{0,10}s|--so)/.test(a));
   if (sub !== 'checkout') return false;
   const end = rest.indexOf('--');
   const named = (end >= 0 ? rest.slice(0, end) : rest).filter((a) => !a.startsWith('-'));
