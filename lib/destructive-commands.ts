@@ -24,7 +24,7 @@ interface SimpleCommand {
   targets: string[];
   /** Files that `<` reads */
   sources?: string[];
-  /** What its input is taken from, in this order. `<<` stands for a text in the command line. */
+  /** What its input is taken from, in this order. `<<` stands for a text in the command line, `<$` for what a command writes. */
   stdin?: string[];
 }
 
@@ -78,7 +78,7 @@ class CommandReader {
           // `bash <<< "…"`
           if (isInput) current.input += word;
           else if (!writes) (current.sources ??= []).push(word);
-          if (!writes && channel === '0') (current.stdin ??= []).push(isInput ? '<<' : word);
+          if (!writes && channel === '0') (current.stdin ??= []).push(!isInput ? word : word === '' || word === '$' ? '<$' : '<<');
           isInput = false;
         }
         else current.words.push(word);
@@ -416,7 +416,7 @@ export interface ListedCommand {
   targets: string[];
   /** Files that `<` reads */
   sources?: string[];
-  /** The programs in front of it in the same pipe, first one first */
+  /** The programs in front of it in the same pipe, first one first. `xargs` stays in front of its program. */
   pipedFrom?: string[][];
   /** What the input is taken from with `<`, in this order. `<<` stands for a text in the command line. */
   stdin?: string[];
@@ -440,17 +440,19 @@ export function listCommands(text: string, options: Pick<DestructiveCommandOptio
     const pipedFrom: string[][] = [];
     const pipeStdin: string[][] = [];
     for (let at = i; commands[at].piped && at > 0 && pipedFrom.length < 20; at--) {
-      pipedFrom.unshift(unwrap(commands[at - 1].words));
+      const before = unwrap(commands[at - 1].words);
+      // `xargs echo` passes on what it reads, `echo` does not.
+      const viaArgs = commands[at - 1].words.slice(0, commands[at - 1].words.length - before.length).some((w) => programName(w) === 'xargs');
+      pipedFrom.unshift(viaArgs ? ['xargs', ...before] : before);
       pipeStdin.unshift(commands[at - 1].stdin ?? []);
     }
-    // Commands inside get the input of the outer one, in a pipe the first of them. `cat` and `tee` pass it on.
+    // Commands inside get the input of the outer one, in a pipe the first of them.
     const own = (c.stdin ?? []).slice(-20);
-    const withInput = (commands: ListedCommand[]): ListedCommand[] => (pipedFrom.length === 0 && own.length === 0 ? commands : commands.map((x) => {
+    // `exec < /dev/tty` and `{ bash; } < /dev/tty` give them another one.
+    const withInput = (commands: ListedCommand[], script = ''): ListedCommand[] => ((pipedFrom.length === 0 && own.length === 0) || /(?:\bexec|[)}])[^;&|\n]{0,100}<\s{0,10}\/dev\/tty/.test(script) ? commands : commands.map((x) => {
       const [first, ...others] = [...(x.pipeStdin ?? []), x.stdin ?? []];
-      const before = x.pipedFrom ?? [];
-      if (first.length > 0 || !before.every((p) => ['cat', 'tee'].includes(programName(p[0] ?? '')))) return x;
-      const stdins = [...pipeStdin, own, ...others];
-      const programs = [...pipedFrom, ...before];
+      const stdins = [...pipeStdin, own.length === 0 ? first : first.length === 0 ? own : [...own, ...first.slice(-20)], ...others];
+      const programs = [...pipedFrom, ...(x.pipedFrom ?? [])];
       return { ...x, ...(programs.length > 0 ? { pipedFrom: programs, pipeStdin: stdins.slice(0, -1) } : {}), stdin: stdins.at(-1)! };
     }));
     const listed: ListedCommand[] = [{ words: c.words, program, targets: c.targets, ...(c.sources ? { sources: c.sources } : {}), ...(pipedFrom.length > 0 ? { pipedFrom, pipeStdin } : {}), ...(c.stdin ? { stdin: c.stdin } : {}) }];
@@ -460,7 +462,7 @@ export function listCommands(text: string, options: Pick<DestructiveCommandOptio
       // `echo "…" | sh`
       const echoed = piped && ['echo', 'printf'].includes(programName(piped.words[0] ?? '')) ? piped.words.slice(1).join(' ').replace(/\\n/g, '\n') : piped?.input ?? '';
       const script = at >= 0 ? args.slice(at + 1).find((a) => a !== '--') ?? '' : '';
-      listed.push(...withInput(inner(script)), ...inner(c.input), ...inner(echoed));
+      listed.push(...withInput(inner(script), script), ...inner(c.input), ...inner(echoed));
     } else if (name === 'powershell' || name === 'pwsh') {
       const at = lower.findIndex((a) => /^-c(?:o(?:m(?:m(?:a(?:nd?)?)?)?)?)?$/.test(a));
       listed.push(...inner(at >= 0 ? args.slice(at + 1).join(' ') : args.find((a) => /\s/.test(a)) ?? '', 'powershell'));
@@ -472,7 +474,7 @@ export function listCommands(text: string, options: Pick<DestructiveCommandOptio
       if (run?.command === undefined) listed.push(...(run?.rest ?? []).filter((a) => /\s/.test(a)).flatMap((a) => inner(a)));
       // Another program than a shell reads its own language.
       else if (/^(?:\w*sh|\$.*)$/.test(programName(run.shell ?? 'sh'))) {
-        listed.push(...withInput(inner(run.command)));
+        listed.push(...withInput(inner(run.command), run.command));
       }
     } else if (['eval', 'iex', 'invoke-expression'].includes(name)) listed.push(...inner(args.join(' ')));
     else if (['tmux', 'screen', 'ssh', 'watch', 'npx', 'npm', 'env'].includes(programName(c.words.find((w) => !/^\w+=/.test(w)) ?? '')) && c.words.some((a) => /\s/.test(a) && /^\S+\s/.test(a))) {
@@ -483,9 +485,14 @@ export function listCommands(text: string, options: Pick<DestructiveCommandOptio
       listed.push(...texts.flatMap((a) => inner(a)));
     }
     else if (name === 'find') {
-      const at = args.findIndex((a) => /^-(?:exec|ok)(?:dir)?$/.test(a));
-      const found = args.slice(at + 1, /^(?:;|\+)$/.test(args.at(-1) ?? '') ? -1 : undefined);
-      if (at >= 0) listed.push({ words: found, program: unwrap(found), targets: [] });
+      // Each action ends with `;`, or with `+` behind `{}`.
+      for (let at = 0; at < args.length; at++) {
+        if (!/^-(?:exec|ok)(?:dir)?$/.test(args[at])) continue;
+        const from = at + 1;
+        for (at = from; at < args.length && args[at] !== ';' && !(args[at] === '+' && args[at - 1] === '{}');) at++;
+        const found = args.slice(from, at);
+        listed.push(...withInput([{ words: found, program: unwrap(found), targets: [] }]));
+      }
     }
     return listed;
   });

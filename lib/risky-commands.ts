@@ -158,13 +158,13 @@ function kindOf(command: ListedCommand, all: readonly ListedCommand[]): RiskyKin
 
   // Text from the internet or from a model, run at once
   const interprets = INTERPRETERS.has(name.replace(/^(python|perl|ruby|php)[\d.]+$/, '$1'));
-  const isSource = (words_: readonly string[]): boolean => DOWNLOADERS.has(base(words_[0] ?? '')) || MODEL_PROGRAMS.has(base(words_[0] ?? '')) || (agentOf(words_[0]) !== null && words_.some((w) => /^(?:-p|--print|--prompt|exec|e)$/.test(w)));
-  if (interprets && command.pipedFrom?.some(isSource)
-    // `curl … | python -c "…"` and `| node script.js`: the text is only data, except for a shell without a script.
-    && (args.every((a) => a.startsWith('-') && !/^-(?:-?e(?:val)?|c|m|p|r|-print|n|ne|pe)$/.test(a)) || (SHELLS.has(name) && args.some((a) => /^-[a-z]*s$/.test(a))) || /^(?:iex|invoke-expression)$/.test(name))) return 'download-and-run';
-  if (start[0] === 'xargs' && SHELLS.has(name) && command.pipedFrom?.some(isSource)) return 'download-and-run';
+  const isDownloaded = inputOf(command) === 'downloaded';
+  // `bash <<< "$(curl …)"` and `bash < <(curl …)`: the inner command is listed on its own.
+  const isInserted = command.stdin?.at(-1) === '<$' && all.some((c) => isSource(c.program));
+  if (interprets && (isDownloaded || isInserted) && runsInput(name, args)) return 'download-and-run';
+  if (start[0] === 'xargs' && SHELLS.has(name) && isDownloaded) return 'download-and-run';
   // `curl … | sudo -s` and `| su`
-  if ((name === 'su' || name === '') && command.pipedFrom?.some(isSource) && opensShell({ words, program })) return 'download-and-run';
+  if ((name === 'su' || name === '') && isDownloaded && opensShell({ words, program })) return 'download-and-run';
   // `bash <(curl …)`, `sh -c "$(curl …)"`, `eval "$(curl …)"`: the inner command is listed on its own.
   if (SHELLS.has(name) && args.some((a) => /^(?:<?\$)?$/.test(a)) && all.some((c) => isSource(c.program))) return 'download-and-run';
   // `curl -o a.sh … && bash a.sh`
@@ -276,21 +276,40 @@ function filesOfCat(program: readonly string[]): { tty: boolean; input: boolean 
   return 'none' in known ? undefined : known;
 }
 
-/** Whether what is typed arrives at a program: through the pipe in front of it, as in `cat | bash` and `cat a.sh - | bash`, or with `<`. */
-function getsTyped({ pipedFrom, pipeStdin, stdin }: Pick<ListedCommand, 'pipedFrom' | 'pipeStdin' | 'stdin'>): boolean {
-  // `<` counts more than the pipe, and the last one counts.
-  const from = (typed: boolean, files: readonly string[] = []): boolean => files.reduce((t, f) => isTty(f) || (t && f !== '-' && TERMINAL_RE.test(f)), typed);
-  let typed = true;
+/** Whether an interpreter runs its input. `python -c "…"` and `node script.js` only read it as data. */
+function runsInput(name: string, args: readonly string[]): boolean {
+  if (args.some((a) => /^(?:--version|--help|-V)$/.test(a))) return false;
+  const isInput = (script: string | undefined): boolean => script !== undefined && !isTty(script) && TERMINAL_RE.test(script);
+  if (SHELL_NAME_RE.test(name)) {
+    const { letters, script, at } = readOptions(args, name === 'zsh' ? ZSH_RULES : SHELL_RULES);
+    return !letters.has('c') && (letters.has('s') || script === undefined || isInput(script === '-' ? args[at + 1] ?? '-' : script));
+  }
+  return args.every((a) => a.startsWith('-') && !/^-(?:-?e(?:val)?|c|m|p|r|-print|n|ne|pe)$/.test(a)) || (SHELLS.has(name) && args.some((a) => /^-[a-z]*s$/.test(a)))
+    || /^(?:iex|invoke-expression)$/.test(name) || isInput(args.find((a) => !a.startsWith('-')));
+}
+
+/** Whether a program brings text from the internet or from a model. */
+const isSource = (words: readonly string[]): boolean => DOWNLOADERS.has(base(words[0] ?? '')) || MODEL_PROGRAMS.has(base(words[0] ?? '')) || (agentOf(words[0]) !== null && words.some((w) => /^(?:-p|--print|--prompt|exec|e)$/.test(w)));
+
+/** Programs that read no input */
+const NO_INPUT: ReadonlySet<string> = new Set(['echo', 'printf', 'ls', 'pwd', 'date', 'true']);
+
+/** What a program reads: what is typed, text from the internet or a model, or something else. It goes through the pipe in front of the program, as in `cat | bash` and `cat a.sh - | bash`, and comes with `<`. */
+function inputOf({ pipedFrom, pipeStdin, stdin }: Pick<ListedCommand, 'pipedFrom' | 'pipeStdin' | 'stdin'>): 'typed' | 'downloaded' | 'other' {
+  type Input = ReturnType<typeof inputOf>;
+  // `<` counts more than the pipe, and the last one counts. `<&0` and `< /dev/stdin` change nothing.
+  const redirected = (input: Input, files: readonly string[] = []): Input => files.reduce<Input>((now, f) => (isTty(f) ? 'typed' : f !== '-' && TERMINAL_RE.test(f) ? now : 'other'), input);
+  let input: Input = 'typed';
   pipedFrom?.forEach((p, i) => {
-    typed = from(typed, pipeStdin?.[i]);
+    input = redirected(input, pipeStdin?.[i]);
     const name = base(p[0] ?? '');
-    if (name === 'cat') {
-      const files = filesOfCat(p);
-      typed = files === undefined ? typed : files.tty || (typed && files.input);
-    }
-    else typed = typed && name === 'tee';
+    const files = name === 'cat' ? filesOfCat(p) : undefined;
+    if (files !== undefined) input = files.tty ? 'typed' : files.input ? input : 'other';
+    else if (isSource(name === 'xargs' ? p.slice(1) : p)) input = 'downloaded';
+    // Other programs, such as `grep`, change a downloaded text, but it still is one.
+    else if (NO_INPUT.has(name) || (input === 'typed' && name !== 'cat' && name !== 'tee')) input = 'other';
   });
-  return from(typed, stdin);
+  return redirected(input, stdin);
 }
 
 /** Whether the script of a program is the terminal. */
@@ -299,15 +318,15 @@ function readsTty(program: readonly string[]): boolean {
   const isShell = SHELL_NAME_RE.test(name) || SHELL_VARIABLE_RE.test(program[0] ?? '');
   const rules = name === 'zsh' ? ZSH_RULES : isShell ? SHELL_RULES : ({ fish: FISH_RULES, python: PYTHON_RULES, ipython: PYTHON_RULES, py: PYTHON_RULES, node: NODE_RULES, perl: PERL_RULES, ruby: RUBY_RULES, irb: IRB_RULES, php: PHP_RULES } as Record<string, OptionRules | undefined>)[name];
   if (rules === undefined || !program.includes('/dev/tty')) return false;
-  const { script, letters } = readOptions(program, rules, 1);
-  return script === '/dev/tty' && !(isShell && letters.has('s'));
+  const { script, letters, at } = readOptions(program, rules, 1);
+  return (isShell && script === '-' ? program[at + 1] : script) === '/dev/tty' && !(isShell && letters.has('s'));
 }
 
 /** Whether a command opens a program that waits for more commands, such as `bash` or `python3` without a script. */
 function opensShell(command: Omit<ListedCommand, 'targets' | 'tooDeep'>, depth = 0): boolean {
   const { program, words } = command;
   // `bash /dev/tty` reads the terminal whatever its input is.
-  if (!getsTyped(command) && !readsTty(program)) return false;
+  if (inputOf(command) !== 'typed' && !readsTty(program)) return false;
   const start = words.filter((w) => !/^\w+\+?=/.test(w));
   // Words in front of the program, such as `if` and `sudo`; without a program, all of them
   const front = start.slice(0, start.length - program.length).map(base);
