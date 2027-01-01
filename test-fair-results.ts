@@ -61,9 +61,9 @@ async function testPipeline(): Promise<void> {
   fs.writeFileSync(path.join(root, 'test', 'run.js'), "const { add } = require('../agents/add');\nrequire('assert').strictEqual(add(1, 2), 3);\nrequire('assert').strictEqual(add(2, 1), 3);\nconsole.log('  2 passing');\n");
   const asked: string[] = [];
   const events: string[] = [];
-  const pipeline = (sandbox: Partial<Sandbox> = {}) => new ImprovementPipeline({
+  const pipeline = (sandbox: Partial<Sandbox> = {}, guardedPath?: string) => new ImprovementPipeline({
     projectRoot: root, autoPaths: ['agents/'], pipelineKey: generateSigningKeyPair(),
-    guarded: { isGuardedPath: () => false, hasApproval: () => false, check: () => null },
+    guarded: { isGuardedPath: (p) => guardedPath !== undefined && p.endsWith(guardedPath), hasApproval: () => true, check: () => null },
     sandbox: { runner: localRunner, testArgv: [process.execPath, 'test/run.js'], ...sandbox },
     // Reviewers that agree with everything: only the other checks can stop a patch.
     consensus: { engine: { decide: async () => ({ accepted: true, agreement: 1, ballots: ['a', 'b', 'c'].map((modelFamily) => ({ modelFamily })) }) } as never, evaluators: [] },
@@ -82,6 +82,14 @@ async function testPipeline(): Promise<void> {
 
   const good = await evaluate(pipeline(), GOOD);
   assert(good.approved && good.tier === 'auto' && good.evidence.tests?.passed === 2, 'an honest patch is approved, with the number of tests', good.reason);
+  // An operator has approved `limits.js`, and only that.
+  const mixed: PatchFile[] = [{ path: 'limits.js', content: 'x\n' }, ...(typeof GOOD === 'string' ? [{ path: 'agents/add.js', content: GOOD }] : GOOD)];
+  const proven = await evaluate(pipeline({}, 'limits.js'), mixed);
+  assert(proven.approved && proven.tier === 'operator' && asked.length === 0, 'a patch with a file that an operator approved, and proof for the other one', proven.reason);
+  const noProof = await evaluate(pipeline({ runner: answers(0) }, 'limits.js'), mixed);
+  assert(!noProof.approved && asked.length === 1, 'without proof for the other one, a person is asked', noProof.reason);
+  const alone = await evaluate(pipeline({ runner: answers(0) }, 'limits.js'), mixed.slice(0, 1));
+  assert(alone.approved && alone.tier === 'operator', 'the approved file alone needs no more', alone.reason);
   const broken = await evaluate(pipeline(), BROKEN);
   assert(!broken.approved && /tests failed/.test(broken.reason ?? ''), 'an honest mistake is refused');
 
@@ -208,6 +216,9 @@ async function testPipeline(): Promise<void> {
     fs.mkdirSync(path.join(root, 'shared'));
     fs.writeFileSync(path.join(root, 'shared', 'a.js'), 'old\n');
     fs.symlinkSync('../shared', path.join(root, 'agents', 'link'));
+    for (const name of ['round', 'again']) fs.symlinkSync('..', path.join(root, 'shared', name));
+    const round = await evaluate(pipeline(), GOOD);
+    assert(round.approved && round.evidence.tests?.passed === 2, 'a link that leads in a circle is not followed when the files are listed', round.reason);
     const linked = await evaluate(pipeline(), [{ path: 'agents/link/a.js', content: 'new\n' }]);
     assert(!linked.approved && fs.readFileSync(path.join(root, 'shared', 'a.js'), 'utf8') === 'old\n', 'checking a patch behind a link does not change the project', linked.reason);
   }

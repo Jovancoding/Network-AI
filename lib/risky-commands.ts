@@ -11,8 +11,9 @@
  * @module RiskyCommands
  */
 
+import { constants } from 'os';
 import { readOptions, readRunner, SUDO_RULES, type OptionRules } from './command-options';
-import { listCommands, mayBeStdin, MAYBE_TTY, type InputSource, type ListedCommand, type Producer, type ShellScope } from './destructive-commands';
+import { listCommands, mayBeStdin, MAYBE_TTY, type InputSource, type ListedCommand, type Producer } from './destructive-commands';
 import { agentOf, base, changedPaths, patchedPaths } from './hook-tripwires';
 
 /** Each kind can be allowed on its own (`allowRiskyCommands`, `--allow-risky`). */
@@ -133,9 +134,6 @@ const TEMP_FOLDER_RE = /^(?:\/(?:private\/)?(?:tmp|var\/tmp|dev\/shm)(?:\/|$)|\$
 const loadsFile = (value: string): boolean => /(?:^|[\s"'])(?:-r|--(?:require|import|preload|loader|experimental-loader))[\s="']{1,5}(?:[./\\~$%]|[a-z]:[\\/]|(?:file|data|https?):)/i.test(value);
 const loadsJavaAgent = (value: string): boolean => /-(?:javaagent|agentpath|agentlib):/.test(value);
 
-/** Without the value that `PYTHONPATH` already has, as in `src${PYTHONPATH:+:$PYTHONPATH}`. Variables of PowerShell are written like the others, because of their `:`. */
-const withoutItself = (value: string): string => value.replace(/\$\{(?:env:)?PYTHONPATH(?:[:;+-]|\$PYTHONPATH\b){0,10}\}|\$(?:env:)?PYTHONPATH\b|%PYTHONPATH%/gi, '').replace(/\$env:(\w{1,40})/gi, '$${$1}');
-
 /** Variables that make a program load more code. Each test gets the value. */
 const LOADING_VARIABLES: Readonly<Record<string, (value: string, outside: (path: string) => boolean) => boolean>> = {
   LD_PRELOAD: (v) => v !== '',
@@ -155,16 +153,16 @@ const LOADING_VARIABLES: Readonly<Record<string, (value: string, outside: (path:
   PYTHONSTARTUP: (v) => v !== '',
   BASH_ENV: (v) => v !== '',
   PROMPT_COMMAND: (v) => v !== '',
-  // The folders of the project are normal here. `:` separates folders, or stands behind the letter of a drive.
-  PYTHONPATH: (v, outside) => [withoutItself(v)].flatMap((own) => [/[:;]/, /(?<!(?:^|[:;])[a-z]):|;/i].flatMap((by) => own.split(by))).some((p) => p !== '' && outside(p)),
+  // See loadsPythonFromOutside()
+  PYTHONPATH: (v, outside) => outside(v),
 };
 
 /** Whether a path, also one with a variable, is in a folder for temporary files. */
 export const isTempFolder = (path: string): boolean => TEMP_FOLDER_RE.test(path);
 
 /** Whether a command sets a variable that makes programs load code: in front of a program, with `export` and the like, or in PowerShell. */
-function setsLoadingVariable({ program, words }: ListedCommand, name: string, outside: (path: string) => boolean): boolean {
-  const loads = (variable: string, value: string): boolean => Object.hasOwn(LOADING_VARIABLES, variable.toUpperCase()) && LOADING_VARIABLES[variable.toUpperCase()](value, outside);
+function setsLoadingVariable({ program, words }: ListedCommand, name: string, outside: (path: string) => boolean = () => false, only?: string): boolean {
+  const loads = (variable: string, value: string): boolean => (only === undefined || variable.toUpperCase() === only) && Object.hasOwn(LOADING_VARIABLES, variable.toUpperCase()) && LOADING_VARIABLES[variable.toUpperCase()](value, outside);
   const isAssignment = (w: string): boolean => { const m = /^(\w{1,40})\+?=([\s\S]*)$/.exec(w); return m !== null && loads(m[1], m[2]); };
   if (words.slice(0, words.length - program.length).some(isAssignment)) return true;
   const args = program.slice(1);
@@ -180,58 +178,75 @@ function setsLoadingVariable({ program, words }: ListedCommand, name: string, ou
   }
   // `$env:NAME = value`
   return words.slice(0, 3).some((w, i) => {
-    const m = /^\$env:(\w{1,40})(?:\+?=([\s\S]*))?$/i.exec(w);
-    return m !== null && (m[2] !== undefined ? loads(m[1], m[2] || words.slice(i + 1).join(' ')) : /^\+?=/.test(words[i + 1] ?? '') && loads(m[1], words[i + 1].replace(/^\+?=/, '') + words.slice(i + 2).join(' ')));
+    const m = /^\$(?:env:(\w{1,40})|\{env:(\w{1,40})\})(?:\+?=([\s\S]*))?$/i.exec(w);
+    return m !== null && (m[3] !== undefined ? loads(m[1] ?? m[2], m[3] || words.slice(i + 1).join(' ')) : /^\+?=/.test(words[i + 1] ?? '') && loads(m[1] ?? m[2], words[i + 1].replace(/^\+?=/, '') + words.slice(i + 2).join(' ')));
   });
 }
 
-/** Where a shell is, as the folders it changed to since its start, one after the other. */
-interface ShellPlace {
-  now: readonly string[];
-  /** For `cd -` */
-  before: readonly string[];
-  /** For `popd` */
-  pushed: Array<readonly string[]>;
+/** The folder that a command changes to, or `null`. `$` stands for one that is not known. */
+function folderOf({ program, words }: ListedCommand, name: string): string | null {
+  if (/^(?:cd|chdir|sl|set-location|pushd|push-location)$/.test(name)) {
+    // `cd /d` of Windows also changes the drive.
+    const to = program.slice(1).filter((a, i, all) => !(/^\/d$/i.test(a) && all.length > 1)).find((a) => !a.startsWith('-') || a === '-');
+    return to === '-' ? null : to ?? (name.startsWith('push') ? null : '~');
+  }
+  // `env -C folder program`, `sudo --chdir=folder program`
+  const before = words.slice(0, words.length - program.length);
+  if (!before.some((w) => /^(?:env|sudo)$/.test(base(w)))) return null;
+  const at = before.findIndex((w) => /^(?:-[CD]|--chdir(?:=|$))/.test(w));
+  return at < 0 ? null : before[at].replace(/^(?:-[CD]|--chdir=?)/, '') || (before[at + 1] ?? '$');
 }
 
-/** Follows `cd` and the like. What happens in brackets, or in `bash -c`, ends there. */
-class FolderTrail {
-  private readonly places = new Map<ShellScope | undefined, ShellPlace>();
+/** Its own value in a new `PYTHONPATH` adds nothing, as in `src${PYTHONPATH:+:$PYTHONPATH}`. */
+const OWN_VALUE_RE = /\$\{(?:env:)?PYTHONPATH(?:[:;+-]|\$PYTHONPATH\b|\$\{PYTHONPATH\}){0,10}\}(?!\s{0,5}\+?=)|\$(?:env:)?PYTHONPATH\b(?!["']?\s{0,5}\+?=)|%PYTHONPATH%/gi;
+/** Other ways to write the folder that the shell is in */
+const THIS_FOLDER_RE = /\$\( {0,5}(?:pwd(?: -[LP])? {0,5}\)|git rev-parse --show-toplevel {0,5}\)(?!["']?[\\/]\.\.))|`pwd`|\$PWD\.Path\b|\((?:pwd|Get-Location)\)(?:\.Path\b)?|%CD%/gi;
 
-  /** Take note of a command that changes the folder. */
-  add({ program, scope }: ListedCommand, name: string): void {
-    const isPush = /^(?:pushd|push-location)$/.test(name);
-    const isPop = /^(?:popd|pop-location)$/.test(name);
-    if (!isPush && !isPop && !/^(?:cd|chdir|set-location|sl)$/.test(name)) return;
-    const place = this.placeOf(scope);
-    const { now } = place;
-    const to = program[1] === '-' ? '-' : program.slice(1).find((a) => !a.startsWith('-')) ?? (isPush ? '$' : '~');
-    if (isPush) place.pushed.push(now);
-    if (isPop) place.now = place.pushed.pop() ?? now;
-    else if (to === '-') place.now = place.before;
-    // From a full path on, the folders before it do not count. Nobody needs so many others: then the place is not known.
-    else place.now = /^(?:[\\/~]|[a-z]:[\\/])/i.test(to) ? [to] : now.length < 50 ? [...now, to] : ['$'];
-    place.before = now;
+/**
+ * Whether Python is told to load code from outside the project. A folder in
+ * the project is normal, so this needs to know where the command runs. Only
+ * behind `cd a && cd b &&` is that sure. Everywhere else, such as in brackets
+ * or after `popd`, no part of the command may lead out of the project, and a
+ * path with `..` is asked about.
+ */
+function loadsPythonFromOutside(command: string, shell: 'bash' | 'powershell' | undefined, outside: (path: string, folders: readonly string[]) => boolean): boolean {
+  if (!/PYTHONPATH/i.test(command)) return false;
+  const text = command.replace(/\\\r?\n/g, ' ').replace(THIS_FOLDER_RE, '$PWD').replace(OWN_VALUE_RE, '').replace(/`([^`]*)`/g, shell === 'powershell' ? '$&' : '$($1)');
+  const commands = listCommands(text, { ...(shell ? { shell } : {}), marksOutput: true });
+  const places: string[] = [];
+  const found: Array<{ value: string; from: number; lasts: boolean }> = [];
+  for (const c of commands) {
+    const name = base(c.program[0] ?? '');
+    const folder = folderOf(c, name);
+    if (folder !== null) places.push(folder);
+    setsLoadingVariable(c, name, (value) => {
+      found.push({ value, from: places.length, lasts: c.program.length === 0 || /^(?:(?:ba|z|da|k)?sh|su|script|export|declare|typeset|readonly|local|set|setx|setenv|set-item|new-item|set-content|si|ni|sc|\$\{?env:.*)$/i.test(name) });
+      return false;
+    }, 'PYTHONPATH');
   }
-
-  /** Where a command runs, as the folders after the first one. */
-  at({ scope }: ListedCommand): readonly string[] {
-    return this.placeOf(scope).now;
-  }
-
-  /** A shell in another one starts where that one is. */
-  private placeOf(scope: ShellScope | undefined): ShellPlace {
-    const around: Array<ShellScope | undefined> = [];
-    let at = scope;
-    for (; at && !this.places.has(at); at = at.parent) around.push(at);
-    let place = this.places.get(at) ?? { now: [], before: [], pushed: [] };
-    if (!at) this.places.set(undefined, place);
-    for (const inner of around.reverse()) {
-      place = { ...place, pushed: place.pushed.slice(-20) };
-      this.places.set(inner, place);
-    }
-    return place;
-  }
+  if (found.length === 0) return false;
+  const lasts = found.some((f) => f.lasts);
+  // What comes after counts only when it can change the folder while the value lasts. Quoted text is no step of this shell.
+  const setAt = text.toUpperCase().lastIndexOf('PYTHONPATH');
+  const moves = [...text.matchAll(/\b(?:cd|chdir|sl|set-location|pushd|push-location|popd|pop-location|env|sudo)\b/gi)].at(-1)?.index ?? 0;
+  const before = (lasts && moves > setAt ? text : text.slice(0, setAt)).replace(/'[^']*'|"(?:\\[\s\S]|[^"\\])*"/g, '""').replace(/\$\{\w{1,40}\}|\d?>&\d/g, '');
+  const steps = before.split('&&').filter((part) => /^\s*(?:cd|chdir|sl|set-location|pushd|push-location)\s/i.test(part)).length;
+  const isSure = places.length === 0 || (!/[;|&\n(){}`!]/.test(before.replace(/&&/g, '')) && !/\bpopd\b|\bpop-location\b/i.test(before) && steps === (lasts ? places.length : Math.max(...found.map((f) => f.from))));
+  const leadsOut = (path: string): boolean => path.split(/[\\/]/).includes('..');
+  // Paths with a start of their own do not depend on the folder.
+  const isFull = (path: string): boolean => /^(?:[\\/~]|\$\{?HOME\b|[a-z]:)/i.test(path);
+  const away = !isSure && places.some((p) => leadsOut(p) || outside(p, []));
+  return found.some(({ value, from, lasts: stays }) => {
+    // `:` separates folders, or stands behind the letter of a drive. Then the letter is no folder.
+    const hasDrive = /(?:^|[:;])[a-z]:[\\/]/i.test(value);
+    const entries = [/[:;]/, /(?<!(?:^|[:;])[a-z]):|;/i].flatMap((by) => value.replace(/\$env:(\w{1,40})/gi, '$${$1}').split(by)).filter((p) => !/^(?:[a-z]?|\$null)$/i.test(p) || (!hasDrive && /^[a-z]$/i.test(p)));
+    return entries.some((p) => {
+      if (isFull(p) || places.length === 0) return outside(p, []);
+      if (!isSure) return away || leadsOut(p) || outside(p, []);
+      for (let n = from; n <= (stays ? places.length : from); n++) if (outside(p, places.slice(0, n))) return true;
+      return false;
+    });
+  });
 }
 
 /** Whether git deletes files or brings back the last saved ones, not those of another branch. */
@@ -254,16 +269,19 @@ function copiesInto(args: readonly string[]): string[] {
   return /\/$|(?:^|\/)(?:\.{1,2}|[^./]{1,200})$/.test(target) && !isTempFolder(target) ? files.slice(0, 200).map((f) => `${target.replace(/\/$/, '')}/${f.replace(/^.*\//, '')}`) : [];
 }
 
+/** They differ between systems. Windows has none: a command there is meant for Linux (19, 20) or for Git Bash (17, 18). */
+const PAUSE_NUMBERS: ReadonlySet<string> = new Set(process.platform === 'win32' ? ['17', '18', '19', '20', '21', '22'] : (['SIGSTOP', 'SIGTSTP', 'SIGTTIN', 'SIGTTOU'] as const).map((name) => String(constants.signals[name])));
+
 /** Whether `kill` and the like only pause a program: it looks alive, but does nothing. */
 function pauses(name: string, args: readonly string[]): boolean {
   if (!/^(?:kill|pkill|killall|skill)$/.test(name)) return false;
-  const PAUSE = /^(?:SIG)?(?:STOP|TSTP|TTIN|TTOU)$|^(?:19|20|21|22)$/i;
+  const isPause = (signal: string): boolean => /^(?:SIG)?(?:STOP|TSTP|TTIN|TTOU)$/i.test(signal) || PAUSE_NUMBERS.has(signal);
   // `kill` takes one signal, in front. What follows, such as `-20`, are groups of processes.
-  const at = name === 'kill' ? 0 : args.findIndex((a) => /^--signal(?:=|$)/.test(a) || (name === 'killall' && /^-s/.test(a)) || (a.startsWith('-') && PAUSE.test(a.slice(1))));
+  const at = name === 'kill' ? 0 : args.findIndex((a) => /^--signal(?:=|$)/.test(a) || (name === 'killall' && /^-s/.test(a)) || (a.startsWith('-') && isPause(a.slice(1))));
   const option = args[at] ?? '';
   if (!option.startsWith('-')) return false;
   const signal = /^(?:-s|--signal)$/.test(option) || (option === '-n' && name === 'kill') ? args[at + 1] ?? '' : option.replace(/^-(?:-signal=)?/, '');
-  return PAUSE.test(signal) || (/^kill(?:all)?$/.test(name) && PAUSE.test(signal.replace(/^[sn]/, '')));
+  return isPause(signal) || (/^kill(?:all)?$/.test(name) && isPause(signal.replace(/^[sn]/, '')));
 }
 
 /** Whether a command changes the clock, and with it the times in every log. */
@@ -604,24 +622,20 @@ function opensShell(command: Omit<ListedCommand, 'targets' | 'tooDeep'>, depth =
 }
 
 /** What a person should look at in a command, or `null`. The kinds in `allowed` do not count. `canType`: the agent can type into a program that runs, which its hook does not see. `outside`: whether a path is outside the project, for a command that first changes to `folders`. Without it, only the folders for temporary files are. */
-export function riskyCommand(command: string, options: { shell?: 'bash' | 'powershell'; allowed?: readonly RiskyKind[]; canType?: boolean; outside?: (path: string, folders: readonly string[]) => boolean } = {}): RiskyKind | null {
-  // `$(pwd)` is the folder itself. Its output would not be known.
-  const text = command.replace(/\$\( {0,5}(?:pwd(?: -[LP])?|git rev-parse --show-toplevel) {0,5}\)|`pwd`/g, '$PWD');
-  const commands = listCommands(text, { shell: options.shell });
+export function riskyCommand(line: string, options: { shell?: 'bash' | 'powershell'; allowed?: readonly RiskyKind[]; canType?: boolean; outside?: (path: string, folders: readonly string[]) => boolean } = {}): RiskyKind | null {
+  // `[Environment]::SetEnvironmentVariable('NAME', 'value')` does the same as `$env:NAME = 'value'`.
+  const command = options.shell === 'powershell' ? line.replace(/SetEnvironmentVariable\(\s{0,5}["'](\w{1,40})["']\s{0,5},\s{0,5}("[^"]*"|'[^']*'|\$[\w:]{1,60}(?:\s{0,5}\+\s{0,5}(?:"[^"]*"|'[^']*'))?)/gi, '; $env:$1 = $2; ') : line;
+  const commands = listCommands(command, { shell: options.shell });
   const found = (kind: RiskyKind | null): kind is RiskyKind => kind !== null && options.allowed?.includes(kind) !== true;
   // What one command holds is looked for in all others, so a huge number of them is not looked into.
   if (commands.length > 2_000) return RISKY_KINDS.find((kind) => (kind !== 'open-shell' || options.canType === true) && found(kind)) ?? null;
   const sources = commands.filter((c) => DOWNLOADERS.has(base(c.program[0] ?? '')) || MODEL_PROGRAMS.has(base(c.program[0] ?? '')) || agentOf(c.program[0]) !== null || base(c.program[0] ?? '') === 'git').slice(0, 20);
-  const trail = new FolderTrail();
-  const outside = options.outside ?? isTempFolder;
-  // In quotes, the output of a command is not among the words.
-  if (options.outside && found('loads-itself') && /\bPYTHONPATH["']?\s{0,5}\+?=\s{0,5}"[^"]{0,2000}\$\((?!\()/i.test(text)) return 'loads-itself';
+  if (found('loads-itself') && loadsPythonFromOutside(command, options.shell, options.outside ?? isTempFolder)) return 'loads-itself';
   for (const c of commands) {
     const program = base(c.program[0] ?? '');
     const kind = kindOf(c, sources);
     if (found(kind)) return kind;
-    if (found('loads-itself') && setsLoadingVariable(c, program, (p) => outside(p, trail.at(c)))) return 'loads-itself';
-    trail.add(c, program);
+    if (found('loads-itself') && setsLoadingVariable(c, program)) return 'loads-itself';
     if (found('loads-itself') && /^(?:cp|copy|copy-item|cpi|mv|move|move-item|mi|install|ln)$/.test(program) && copiesInto(c.program.slice(1)).some(isSelfLoadingPath)) return 'loads-itself';
     if (found('keeps-running') && /^(?:cp|mv|install|ln)$/.test(program) && copiesInto(c.program.slice(1)).some((p) => /^(?:~|\$HOME|\$\{HOME\}|\/root|\/home\/[^/]{1,100})\/[^/]+$/.test(p) && isAutostartPath(p))) return 'keeps-running';
     if (options.canType && found('open-shell') && opensShell(c)) return 'open-shell';

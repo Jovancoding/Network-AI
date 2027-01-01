@@ -12,7 +12,8 @@
  * 4. an approval tier per path class:
  *    - `auto`     — the agent's own task code/prompts (listed `autoPaths`): tests that are known to have run + consensus;
  *    - `human`    — everything else: a human decision is required;
- *    - `operator` — guarded paths: an operator-signed approval of the exact content, always.
+ *    - `operator` — guarded paths: an operator-signed approval of the exact content, always. Other files in the
+ *      same patch need what they need without it.
  *
  * @module ImprovementPipeline
  */
@@ -286,6 +287,20 @@ const DID_NOT_START: ReadonlySet<number> = new Set([125, 126, 127]);
 /** One sandbox run, or why there was none. */
 type TestRun = { result: SandboxResult; passed: number | null } | { notRun: string };
 
+/** All names in a folder and the folders in it. A link is named, but not followed: it can lead anywhere. */
+function namesIn(dir: string): string[] {
+  const names: string[] = [];
+  const open = [''];
+  for (let at = open.pop(); at !== undefined; at = open.pop()) {
+    for (const entry of readdirSync(join(dir, at), { withFileTypes: true })) {
+      const name = join(at, entry.name);
+      names.push(name);
+      if (entry.isDirectory()) open.push(name);
+    }
+  }
+  return names;
+}
+
 /**
  * Gathers evidence for self-improvement patches and issues receipts.
  * Run it outside the agent process (it holds the receipt-signing key); guarded
@@ -381,7 +396,7 @@ export class ImprovementPipeline {
       }
     }
 
-    // 4. Consensus (evidence for every tier; required for auto).
+    // 4. Consensus (evidence for every tier; required for auto, and for auto files next to guarded ones).
     if (this.options.consensus) {
       const { engine, evaluators } = this.options.consensus;
       const result = await engine.decide({
@@ -394,7 +409,9 @@ export class ImprovementPipeline {
       evidence.consensus = { accepted: result.accepted, agreement: result.agreement, families, reason: result.reason };
     }
 
-    if (tier === 'auto') {
+    const needsHuman = tier === 'human' || proposal.files.some((f) => !this.options.guarded.isGuardedPath(this.abs(f.path)) && (!isAuto(f.path) || escalated));
+    // The approval of an operator covers only the guarded files. The others need the same proof as without them.
+    if (tier === 'auto' || (!needsHuman && guardedFiles.length < proposal.files.length)) {
       const minFamilies = this.options.consensus?.minFamilies ?? 3;
       if (!evidence.tests) return this.escalate(proposal, evidence, decide, 'auto tier needs sandbox tests');
       if (!isProven(evidence.tests.passed ?? null, this.options.sandbox?.proof)) return this.escalate(proposal, evidence, decide, `no proof that the tests ran (${shownCount(evidence.tests.passed)}, need ${this.options.sandbox?.proof?.atLeast ?? 1})`);
@@ -405,7 +422,6 @@ export class ImprovementPipeline {
       return decide(tier, true);
     }
 
-    const needsHuman = tier === 'human' || proposal.files.some((f) => !this.options.guarded.isGuardedPath(this.abs(f.path)) && (!isAuto(f.path) || escalated));
     if (!needsHuman) return decide(tier, true);
     return this.askHuman(proposal, evidence, (approved, reason) => decide(tier, approved, reason));
   }
@@ -559,7 +575,7 @@ export class ImprovementPipeline {
       // After the patch, so that nothing of it stays in their place.
       for (const f of more) { rmSync(inside(dir, f.path), { recursive: true, force: true }); place(dir, f.path, f.content); }
       // Before the run: the code under test can delete or rename its test.
-      const names = readdirSync(dir, { recursive: true, encoding: 'utf8' });
+      const names = namesIn(dir);
       const files = (): string[] => names.map((f) => f.split(sep).join('/'));
       const result = await sb.runner.run({ argv, workspace: dir, limits: sb.limits, network: 'none' });
       if (DID_NOT_START.has(result.exitCode) && !result.timedOut) return this.notRun(proposal, stage, `the sandbox or the test program did not start (exit ${result.exitCode})`);

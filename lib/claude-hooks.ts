@@ -1299,20 +1299,28 @@ export class ClaudeHookBridge {
       const cwd = this.cwdOf(input);
       const root = projectRoot(cwd);
       const realRoot = resolveExisting(root);
-      const setHere = new Set([...command.matchAll(/(\w{1,40})["']?\s{0,5}\+?=/g)].map((m) => m[1]));
-      const known = (name: string): string | undefined => (setHere.has(name) ? undefined : name === 'PWD' ? '.' : name === 'HOME' ? os.homedir() : process.env[name]);
-      // A variable counts with the value it has here. What the command sets itself, or nobody knows, stays as it is.
+      // Gemini CLI can name the folder of a command.
+      const own = [toolInput['dir_path'], toolInput['directory']].find((v): v is string => typeof v === 'string' && v !== '');
+      const start = own === undefined ? cwd : toAbsolute(cwd, own);
+      // A name without `$` may be a place where its value changes: `X=…`, `read X`, `Set-Item Env:X`.
+      const changed = new Set([...command.matchAll(/(?<!\$|\$\{|%|\w|env:)\w{1,40}(?!\w)/gi)].map((m) => m[0]));
+      for (const m of command.matchAll(/(?<![$\w]|\$\{)env:[\\/]?(\w{1,40})|\$\{?env:(\w{1,40})\}?\s{0,5}[+?]{0,2}=/gi)) changed.add((m[1] ?? m[2]).toUpperCase());
+      // A variable counts with the value it has here. What the command may change, or nobody knows, stays as it is.
+      const known = (name: string): string | undefined => (changed.has(name) || changed.has(name.toUpperCase()) ? undefined : /^pwd$/i.test(name) ? '.' : name === 'HOME' ? os.homedir() : process.env[name]);
       const expand = (p: string): string => p.replace(/^~(?=[\\/]|$)/, '$HOME').replace(/\$\{(\w{1,40})\}|\$(\w{1,40})|%(\w{1,40})%/g, (all, a?: string, b?: string, c?: string) => known(a ?? b ?? c ?? '') ?? all);
-      let looks = 0;
       const isUnknown = (p: string): boolean => isPathTooLong(p) || /[$`%]|^~[^\\/]/.test(p);
+      const leavesProject = (real: string): boolean => { const from = path.relative(realRoot, real); return from.startsWith('..') || path.isAbsolute(from); };
+      let looks = 0;
       const outside = (entry: string, folders: readonly string[]): boolean => {
-        const p = expand(entry);
         const places = folders.map(expand);
-        // Each part costs a look at the disk. Nobody needs so many.
-        looks += 1 + p.split('/').length;
-        if (looks > 2_000 || isUnknown(p) || (!path.isAbsolute(p) && places.some(isUnknown))) return true;
-        const from = path.relative(realRoot, resolveSteps(places.filter((f) => !isUnknown(f)).reduce(toAbsolute, cwd), p));
-        return from.startsWith('..') || path.isAbsolute(from);
+        // A variable can hold several folders.
+        return (/[$%]/.test(entry) ? expand(entry).split(path.delimiter) : [expand(entry)]).some((p) => {
+          // Each part costs a look at the disk. Nobody needs so many.
+          looks += 1 + [...places, p].reduce((n, x) => n + x.split('/').length, 0);
+          if (looks > 2_000 || isUnknown(p) || isPathTooLong(start) || places.some(isUnknown)) return true;
+          // `cd link/..` goes back to where it was, and with `-P` next to the target of the link.
+          return leavesProject(resolveSteps(places.reduce(toAbsolute, start), p)) || leavesProject(resolveSteps(places.reduce(resolveSteps, start), p));
+        });
       };
       return shellsOf(toolName, input).map((shell) => riskyCommand(command, { shell, allowed, canType: this.isCodex(input), outside })).find((k) => k !== null) ?? null;
     }

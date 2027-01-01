@@ -914,9 +914,9 @@ npm run owasp:evidence                # Regenerate docs/owasp-evidence.md
 | `test-caution.ts` | 48 | After a warning about its context, an agent's commands and file changes need approval and its permission requests are refused, until the task ends |
 | `test-agent-reads.ts` | 94 | What an agent reads while it works: blackboard entries, results of other agents and of tools; caution until the task ends or a person has checked the text |
 | `test-installed-skills.ts` | 167 | The list of installed skills and their approval; questions of the hook before skills are installed, changed, or used |
-| `test-hook-tripwires.ts` | 272 | Agents started without their hooks, changes of existing tests, repeated refusals, and secrets kept from the programs that agents start |
-| `test-safety-lessons.ts` | 1034 | Tool results that look like an attack, risky commands, decoys, tool definitions, agent families in quarantine, credentials at the proxy, and messages from an agent to a person |
-| `test-fair-results.ts` | 146 | Self-improvement patches that cheat (tests that did not run, code that only fits the visible tests), comparisons without a winner by chance, and a judge for several agents |
+| `test-hook-tripwires.ts` | 273 | Agents started without their hooks, changes of existing tests, repeated refusals, and secrets kept from the programs that agents start |
+| `test-safety-lessons.ts` | 1105 | Tool results that look like an attack, risky commands, decoys, tool definitions, agent families in quarantine, credentials at the proxy, and messages from an agent to a person |
+| `test-fair-results.ts` | 150 | Self-improvement patches that cheat (tests that did not run, code that only fits the visible tests), comparisons without a winner by chance, and a judge for several agents |
 | `test-approval-stop.ts` | 126 | What a person sees before approving a file change; stopping an agent ends its programs, also in a sandbox, and refuses what waits for approval |
 | `test-unanswered-alerts.ts` | 113 | Critical alerts that come back until they are confirmed, pausing and resuming agents, monitors that stop |
 | `test-governance.ts` | 260 | Governance for large groups: escalation ledger and its server, signed directives and mutes, spread detection, group and sponsor caps, population limits, authority labels |

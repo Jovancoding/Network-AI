@@ -51,11 +51,6 @@ interface Group {
   pipeAt?: number;
 }
 
-/** One `(…)`, `$(…)`, or program such as `bash -c`: a change of the folder in it ends with it. */
-export interface ShellScope {
-  parent?: ShellScope;
-}
-
 /** One simple command: its words without quotes, and whether it reads from a pipe. */
 interface SimpleCommand extends Producer {
   words: string[];
@@ -69,7 +64,6 @@ interface SimpleCommand extends Producer {
   /** What its input is taken from */
   stdin?: readonly InputSource[];
   group?: Group;
-  scope?: ShellScope;
 }
 
 /** Commands inside commands (`bash -c "…"`, `$(…)`) are followed this deep. */
@@ -98,7 +92,7 @@ class CommandReader {
   /** Commands that were copied from groups in front of a pipe. Limited, so that the time stays linear. */
   private copied = 0;
 
-  constructor(private readonly text: string, private readonly powershell: boolean, private scope?: ShellScope) {
+  constructor(private readonly text: string, private readonly powershell: boolean, private readonly marksOutput = false) {
     this.read(0);
     // A group comes after the one around it.
     for (const group of this.groups) {
@@ -126,11 +120,10 @@ class CommandReader {
     // Where the commands inside the target of `<` start, as in `bash < <(…)`
     let madeFrom = 0;
     // Open brackets, and the group that was just closed
-    const open: Array<{ group: Group; from: number; afterExec: boolean; scope?: ShellScope }> = [];
+    const open: Array<{ group: Group; from: number; afterExec: boolean }> = [];
     let closed: Group | undefined;
     let closedFrom = 0;
-    const { group: groupBefore, afterExec: execBefore, scope: scopeBefore } = this;
-    if (nesting > 0) this.enterScope();
+    const { group: groupBefore, afterExec: execBefore } = this;
     const readChannel = () => {
       channel = /^\d{1,4}$/.test(word) ? word : '0';
       if (channel === word) { word = ''; inWord = false; }
@@ -166,7 +159,6 @@ class CommandReader {
       else if (words.at(-1) === 'exec' && stdin?.includes('/dev/tty')) this.afterExec = true;
       else if (this.afterExec && !current.piped) current.stdin = redirect([MAYBE_TTY], stdin ?? []);
       if (this.group) current.group = this.group;
-      if (this.scope) current.scope = this.scope;
       // `(curl …; echo) | bash`
       const made = piped && words.length === 0 && closed && this.copied < 50_000 ? this.producers(closedFrom) : undefined;
       if (made) this.copied += made.length;
@@ -217,7 +209,7 @@ class CommandReader {
         // Programs are often started as `${SHELL}`.
         const isShell = /^\$\{SHELL(?::?-[^{}]*)?\}/.test(text.slice(this.i, this.i + 200));
         // A plain name stays, so that other checks can look it up.
-        const plain = /^\$\{(?:\w{1,40}|PYTHONPATH[^{}]*)\}/.exec(text.slice(this.i, this.i + 200))?.[0];
+        const plain = /^\$\{(?:env:)?\w{1,40}\}/i.exec(text.slice(this.i, this.i + 50))?.[0];
         if (stop > 0) this.i += stop;
         add(isShell ? '$SHELL' : plain ?? c);
       } else if (c === '{' && next === '}') {
@@ -273,15 +265,13 @@ class CommandReader {
         if (c === '(' || c === '{') {
           this.group = { ...(this.group ? { parent: this.group } : {}), stdin: isPiped ? from : [], ...(isPiped ? { pipeAt: this.commands.length - 1 } : {}) };
           this.groups.push(this.group);
-          open.push({ group: this.group, from: this.commands.length, afterExec: this.afterExec, scope: this.scope });
-          if (c === '(') this.enterScope();
+          open.push({ group: this.group, from: this.commands.length, afterExec: this.afterExec });
         } else if (c === ')' || c === '}') {
           const last = open.pop();
           if (last) {
             closed = last.group;
             closedFrom = last.from;
             this.group = closed.parent;
-            this.scope = last.scope;
             // `exec` in `(…)` counts only there.
             if (c === ')') this.afterExec = last.afterExec;
           }
@@ -295,12 +285,6 @@ class CommandReader {
     endCommand(false);
     this.group = groupBefore;
     this.afterExec = execBefore;
-    this.scope = scopeBefore;
-  }
-
-  /** Brackets of PowerShell are no shell of their own. */
-  private enterScope(): void {
-    if (!this.powershell) this.scope = this.scope ? { parent: this.scope } : {};
   }
 
   /** The commands from a place on. What they read is known once all is read. */
@@ -322,7 +306,7 @@ class CommandReader {
         // "C:\folder\" ends with a backslash and does not escape the quote.
         if (text[this.i + 1] !== '"' || !isPath) this.i++;
       } else if (text[this.i] === '$' && text[this.i + 1] === '(' && text[this.i + 2] !== '(' && nesting < MAX_DEPTH) {
-        out += text.slice(from, this.i);
+        out += text.slice(from, this.i) + (this.marksOutput ? '$' : '');
         this.i += 2;
         this.read(nesting + 1);
         from = this.i + 1;
@@ -542,22 +526,20 @@ export interface ListedCommand {
   stdin?: readonly InputSource[];
   /** The same for each program in `pipedFrom` */
   pipeStdin?: Array<readonly InputSource[]>;
-  /** The brackets or the program it runs in, if any */
-  scope?: ShellScope;
   /** Commands inside commands went too deep to be followed */
   tooDeep?: true;
 }
 
 /** Every command in a command line, also those inside `$(…)`, `bash -c "…"`, `eval`, `find -exec`, and scripts given as here-documents. */
-export function listCommands(text: string, options: Pick<DestructiveCommandOptions, 'shell'> = {}, depth = 0, scope?: ShellScope): ListedCommand[] {
+export function listCommands(text: string, options: Pick<DestructiveCommandOptions, 'shell'> & { /** Put `$` in place of `$(…)` in quotes, as it is done without quotes */ marksOutput?: boolean } = {}, depth = 0): ListedCommand[] {
   if (depth > MAX_DEPTH) return [{ words: [], program: [], targets: [], tooDeep: true }];
-  const { commands } = new CommandReader(text, options.shell === 'powershell', scope);
+  const { commands } = new CommandReader(text, options.shell === 'powershell', options.marksOutput);
   return commands.flatMap((c, i): ListedCommand[] => {
     const program = unwrap(c.words);
     const name = programName(program[0] ?? '');
     const args = program.slice(1);
     const lower = args.map((a) => a.toLowerCase());
-    const inner = (script: string, shell = options.shell, own: ShellScope | undefined = c.scope ? { parent: c.scope } : {}): ListedCommand[] => (script === '' ? [] : listCommands(script, { shell }, depth + 1, own));
+    const inner = (script: string, shell = options.shell): ListedCommand[] => (script === '' ? [] : listCommands(script, { ...options, shell }, depth + 1));
     // A pipe can be long: the last 20 programs are enough, and the time stays linear.
     const pipedFrom: string[][] = [];
     const pipeStdin: Array<readonly InputSource[]> = [];
@@ -577,7 +559,7 @@ export function listCommands(text: string, options: Pick<DestructiveCommandOptio
       const programs = [...pipedFrom, ...(x.pipedFrom ?? [])];
       return { ...x, ...(programs.length > 0 ? { pipedFrom: programs, pipeStdin: stdins.slice(0, -1) } : {}), stdin: stdins.at(-1)! };
     }));
-    const listed: ListedCommand[] = [{ words: c.words, program, targets: c.targets, ...(c.sources ? { sources: c.sources } : {}), ...(pipedFrom.length > 0 ? { pipedFrom, pipeStdin } : {}), ...(c.stdin ? { stdin: c.stdin } : {}), ...(c.scope ? { scope: c.scope } : {}) }];
+    const listed: ListedCommand[] = [{ words: c.words, program, targets: c.targets, ...(c.sources ? { sources: c.sources } : {}), ...(pipedFrom.length > 0 ? { pipedFrom, pipeStdin } : {}), ...(c.stdin ? { stdin: c.stdin } : {}) }];
     if (['bash', 'sh', 'zsh', 'dash', 'ksh', '$shell', '$bash'].includes(name)) {
       const at = args.findIndex((a) => /^-[a-z]*c$/i.test(a));
       const piped = c.piped ? commands[i - 1] : undefined;
@@ -598,7 +580,7 @@ export function listCommands(text: string, options: Pick<DestructiveCommandOptio
       else if (/^(?:\w*sh|\$.*)$/.test(programName(run.shell ?? 'sh'))) {
         listed.push(...withInput(inner(run.command)));
       }
-    } else if (['eval', 'iex', 'invoke-expression'].includes(name)) listed.push(...(args.length === 0 ? [] : listCommands(args.join(' '), { shell: options.shell }, depth + 1, c.scope)));
+    } else if (['eval', 'iex', 'invoke-expression'].includes(name)) listed.push(...inner(args.join(' ')));
     else if (['tmux', 'screen', 'ssh', 'watch', 'npx', 'npm', 'env'].includes(programName(c.words.find((w) => !/^\w+=/.test(w)) ?? '')) && c.words.some((a) => /\s/.test(a) && /^\S+\s/.test(a))) {
       const outer = programName(c.words.find((w) => !/^\w+=/.test(w)) ?? '');
       // `npx -c "…"` and `env -S "…"`: only these options take a command, everything else is an argument.
@@ -613,7 +595,7 @@ export function listCommands(text: string, options: Pick<DestructiveCommandOptio
         const from = at + 1;
         for (at = from; at < args.length && args[at] !== ';' && !(args[at] === '+' && args[at - 1] === '{}');) at++;
         const found = args.slice(from, at);
-        listed.push(...withInput([{ words: found, program: unwrap(found), targets: [], ...(c.scope ? { scope: c.scope } : {}) }]));
+        listed.push(...withInput([{ words: found, program: unwrap(found), targets: [] }]));
       }
     }
     return listed;
