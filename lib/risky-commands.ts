@@ -11,7 +11,8 @@
  * @module RiskyCommands
  */
 
-import { listCommands, type ListedCommand } from './destructive-commands';
+import { readOptions, readRunner, SUDO_RULES, type OptionRules } from './command-options';
+import { listCommands, mayBeStdin, MAYBE_TTY, type InputSource, type ListedCommand, type Producer } from './destructive-commands';
 import { agentOf, base, changedPaths, patchedPaths } from './hook-tripwires';
 
 /** Each kind can be allowed on its own (`allowRiskyCommands`, `--allow-risky`). */
@@ -157,11 +158,11 @@ function kindOf(command: ListedCommand, all: readonly ListedCommand[]): RiskyKin
 
   // Text from the internet or from a model, run at once
   const interprets = INTERPRETERS.has(name.replace(/^(python|perl|ruby|php)[\d.]+$/, '$1'));
-  const isSource = (words_: readonly string[]): boolean => DOWNLOADERS.has(base(words_[0] ?? '')) || MODEL_PROGRAMS.has(base(words_[0] ?? '')) || (agentOf(words_[0]) !== null && words_.some((w) => /^(?:-p|--print|--prompt|exec|e)$/.test(w)));
-  if (interprets && command.pipedFrom?.some(isSource)
-    // `curl … | python -c "…"` and `| node script.js`: the text is only data, except for a shell without a script.
-    && (args.every((a) => a.startsWith('-') && !/^-(?:-?e(?:val)?|c|m|p|r|-print|n|ne|pe)$/.test(a)) || (SHELLS.has(name) && args.some((a) => /^-[a-z]*s$/.test(a))) || /^(?:iex|invoke-expression)$/.test(name))) return 'download-and-run';
-  if (start[0] === 'xargs' && SHELLS.has(name) && command.pipedFrom?.some(isSource)) return 'download-and-run';
+  const isDownloaded = inputOf(command).downloaded;
+  if (interprets && isDownloaded && runsInput(name, args)) return 'download-and-run';
+  if (start[0] === 'xargs' && SHELLS.has(name) && isDownloaded) return 'download-and-run';
+  // `curl … | sudo -s` and `| su`
+  if ((name === 'su' || name === '') && isDownloaded && opensShell({ words, program })) return 'download-and-run';
   // `bash <(curl …)`, `sh -c "$(curl …)"`, `eval "$(curl …)"`: the inner command is listed on its own.
   if (SHELLS.has(name) && args.some((a) => /^(?:<?\$)?$/.test(a)) && all.some((c) => isSource(c.program))) return 'download-and-run';
   // `curl -o a.sh … && bash a.sh`
@@ -240,69 +241,202 @@ const SQL_PROGRAMS: ReadonlySet<string> = new Set(['psql', 'mysql', 'mariadb', '
 /** Input that is the terminal, also when it is written like a file. */
 const TERMINAL_RE = /^(?:-|&?0|\/dev\/(?:tty|stdin|fd\/0)|\/proc\/self\/fd\/0)$/;
 
-/** Options that take the next word, for the programs of {@link opensShell}. */
-const VALUE_OPTIONS: Readonly<Record<string, RegExp>> = {
-  shell: /^(?:[-+][oO]|--rcfile|--init-file)$/, python: /^-[a-zA-Z]*[WX]$/, powershell: /^-(?:ex\w*|ep|w\w*|v\w+|o\w*|inp\w*|config\w*|settings\w*)$/i, node: /^(?:-r|--require|--import|-C|--conditions|--env-file)$/, sudo: /^-[a-zA-Z]*[ughpCTURD]$/,
-};
+const SHELL_NAME_RE = /^(?:bash|sh|zsh|dash|ksh|tcsh|csh|ash)$/;
+const SHELL_VARIABLE_RE = /^\$(?:SHELL|\{SHELL(?::?-[^{}]*)?\})$/;
+const SHELL_RULES: OptionRules = { next: 'oO', long: /^--(?:rcfile|init-file|command)$/ };
+/** In zsh, the value of `-o` can also be attached. */
+const ZSH_RULES: OptionRules = { value: 'o' };
+const FISH_RULES: OptionRules = { value: 'cCdDfo', long: /^--(?:command|init-command|features|debug|debug-output|profile)$/ };
+const PYTHON_RULES: OptionRules = { value: 'cmWX', last: 'cm', long: /^--check-hash-based-pycs$/ };
+const NODE_RULES: OptionRules = { value: 'rCe', long: /^--(?:eval|require|import|conditions|env-file|env-file-if-exists|loader|experimental-loader|title|unhandled-rejections|disable-warning|redirect-warnings|inspect-port|test-reporter)$/ };
+const PERL_RULES: OptionRules = { value: 'IeE', attached: 'mMCDFxi' };
+const RUBY_RULES: OptionRules = { value: 'IreECX', attached: 'FiKTWx', long: /^--(?:encoding|external-encoding|internal-encoding|enable|disable)$/ };
+const IRB_RULES: OptionRules = { value: 'IrE', long: /^--(?:prompt|prompt-mode|context-mode|back-trace-limit|encoding|extra-doc-dir)$/ };
+const PHP_RULES: OptionRules = { value: 'dcfrBREFStz', long: /^--(?:define|php-ini|docroot|zend-extension)$/ };
+const LANGUAGE_RULES: ReadonlyMap<string, OptionRules> = new Map([['fish', FISH_RULES], ['python', PYTHON_RULES], ['ipython', PYTHON_RULES], ['py', PYTHON_RULES], ['node', NODE_RULES], ['perl', PERL_RULES], ['ruby', RUBY_RULES], ['irb', IRB_RULES], ['php', PHP_RULES]]);
+const POWERSHELL_VALUE_RE = /^-(?:ex\w*|ep|w\w*|v\w*|o\w*|inp\w*|con\w*|cu\w*|settings\w*)$/i;
 
-/** The options in front of a script, and the script. */
-function ownOptions(args: readonly string[], withValue?: RegExp): { options: string[]; script: string | undefined; rest: string[] } {
-  const options: string[] = [];
-  for (let i = 0; i < args.length; i++) {
-    if (!/^[-+]./.test(args[i])) return { options, script: args[i], rest: args.slice(i + 1) };
-    options.push(args[i]);
-    if (withValue?.test(args[i])) i++;
+const quoted = (words: readonly string[]): string => words.map((w) => `'${w.replace(/'/g, "'\\''")}'`).join(' ');
+
+/** Whether a text of commands opens a shell. */
+const textOpensShell = (text: string, depth: number): boolean => depth > 5 || listCommands(text).some((c) => opensShell(c, depth + 1));
+
+const isTty = (file: string): boolean => file === '/dev/tty';
+
+/** Whether `cat` reads the terminal or its input beside other files, or `undefined` without files. Many commands can share one pipe, so it is looked up once. */
+const CAT_FILES = new WeakMap<readonly string[], { tty: boolean; input: boolean; maybe: boolean } | { none: true }>();
+function filesOfCat(program: readonly string[]): { tty: boolean; input: boolean; maybe: boolean } | undefined {
+  let known = CAT_FILES.get(program);
+  if (known === undefined) {
+    const files = program.slice(1).filter((a) => a === '-' || !a.startsWith('-'));
+    known = files.length === 0 ? { none: true } : { tty: files.some(isTty), input: files.some((f) => !isTty(f) && TERMINAL_RE.test(f)), maybe: files.some(mayBeStdin) };
+    CAT_FILES.set(program, known);
   }
-  return { options, script: undefined, rest: [] };
+  return 'none' in known ? undefined : known;
+}
+
+/** How an interpreter reads its options */
+const rulesOf = (name: string): OptionRules | undefined => (name === 'zsh' ? ZSH_RULES : SHELL_NAME_RE.test(name) ? SHELL_RULES : LANGUAGE_RULES.get(name.replace(/[\d.]+$/, '')));
+
+/** Whether an interpreter runs its input. `python -c "…"` and `node script.js` only read it as data. */
+function runsInput(name: string, args: readonly string[]): boolean {
+  const rules = rulesOf(name);
+  const isShell = SHELL_NAME_RE.test(name);
+  const { letters, script, at } = rules ? readOptions(args, rules) : { letters: new Set<string>(), script: args.find((a) => !a.startsWith('-')), at: args.length };
+  const options = args.slice(0, at);
+  if (options.some((a) => /^(?:--version|--help|-V)$/.test(a)) || (isShell ? letters.has('c') : options.some((a) => /^-(?:-?e(?:val)?|c|m|p|r|-print|n|ne|pe)$/.test(a)))) return false;
+  if (script === undefined || (isShell && letters.has('s')) || /^(?:iex|invoke-expression)$/.test(name) || (SHELLS.has(name) && options.some((a) => /^-[a-z]*s$/.test(a)))) return true;
+  const file = isShell && script === '-' ? args[at + 1] ?? '-' : script;
+  return !isTty(file) && TERMINAL_RE.test(file);
+}
+
+/** Whether a program brings text from the internet or from a model. */
+const isSource = (words: readonly string[]): boolean => DOWNLOADERS.has(base(words[0] ?? '')) || MODEL_PROGRAMS.has(base(words[0] ?? '')) || (agentOf(words[0]) !== null && words.some((w) => /^(?:-p|--print|--prompt|exec|e)$/.test(w)));
+
+/** The same for a program that starts others, as in `sh -c 'curl …' | bash`. Looked up only when a word names such a program. */
+const STARTS_SOURCE_RE = new RegExp(`(?:^|[^\\w-])(?:${[...DOWNLOADERS, ...MODEL_PROGRAMS].map((w) => w.replace(/[^\w-]/g, '\\$&')).join('|')})(?:\\s|$)`, 'i');
+const BRINGS_SOURCE = new WeakMap<readonly string[], boolean>();
+function bringsSource(words: readonly string[]): boolean {
+  let known = BRINGS_SOURCE.get(words);
+  if (known === undefined) {
+    known = isSource(words) || (words.some((w) => STARTS_SOURCE_RE.test(w)) && listCommands(quoted(words)).some((c) => isSource(c.program)));
+    BRINGS_SOURCE.set(words, known);
+  }
+  return known;
+}
+
+/** Programs that read no input */
+const NO_INPUT: ReadonlySet<string> = new Set(['echo', 'printf', 'ls', 'pwd', 'date', 'true']);
+
+/** What a program may read or write: what is typed, and text from the internet or a model */
+interface Stream { typed: boolean; downloaded: boolean }
+
+/** What a program writes when it reads this */
+function passedOn(program: readonly string[], { typed, downloaded }: Stream): Stream {
+  const name = base(program[0] ?? '');
+  const files = name === 'cat' ? filesOfCat(program) : undefined;
+  const source = name === 'xargs' ? isSource(program.slice(1)) : bringsSource(program);
+  return {
+    typed: files ? files.tty || (files.input && typed) : typed && !source && (name === 'cat' || name === 'tee'),
+    // Other programs, such as `grep`, change a downloaded text, but it still is one.
+    downloaded: source || (downloaded && (files ? files.input || files.maybe : !NO_INPUT.has(name))),
+  };
+}
+
+/** What is left after `<` */
+function redirected(stream: Stream, from: readonly InputSource[] = []): Stream {
+  return from.reduce<Stream>((now, f) => (typeof f !== 'string' ? writtenBy(f, now)
+    : { typed: f === MAYBE_TTY || isTty(f), downloaded: now.downloaded && (f === MAYBE_TTY || mayBeStdin(f)) }), stream);
+}
+
+/** What `$(…)` or `<(…)` writes. Many commands can share one, so each of the four cases is looked up once. */
+const WRITTEN = new WeakMap<readonly Producer[], Stream[]>();
+function writtenBy(made: readonly Producer[], inherited: Stream): Stream {
+  const known = WRITTEN.get(made) ?? [];
+  WRITTEN.set(made, known);
+  return known[(inherited.typed ? 1 : 0) + (inherited.downloaded ? 2 : 0)] ??= (() => {
+    const all: Stream = { typed: false, downloaded: false };
+    let before = inherited;
+    made.forEach((p, i) => {
+      before = passedOn(p.program ?? [], redirected(p.piped && i > 0 ? before : inherited, p.stdin));
+      if (made[i + 1]?.piped) return;
+      all.typed ||= before.typed;
+      all.downloaded ||= before.downloaded;
+    });
+    return all;
+  })();
+}
+
+/** What a command may read. It goes through the pipe in front of the program, as in `cat | bash` and `cat a.sh - | bash`, and comes with `<`. */
+function inputOf({ pipedFrom, pipeStdin, stdin }: Pick<ListedCommand, 'pipedFrom' | 'pipeStdin' | 'stdin'>): Stream {
+  return redirected((pipedFrom ?? []).reduce<Stream>((now, p, i) => passedOn(p, redirected(now, pipeStdin?.[i])), { typed: true, downloaded: false }), stdin);
+}
+
+/** Whether the script of a program is the terminal. */
+function readsTty(program: readonly string[]): boolean {
+  const name = base(program[0] ?? '').replace(/[\d.]+$/, '');
+  const isShell = SHELL_NAME_RE.test(name) || SHELL_VARIABLE_RE.test(program[0] ?? '');
+  const rules = isShell && name !== 'zsh' ? SHELL_RULES : rulesOf(name);
+  if (rules === undefined || !program.includes('/dev/tty')) return false;
+  const { script, letters, at } = readOptions(program, rules, 1);
+  return (isShell && script === '-' ? program[at + 1] : script) === '/dev/tty' && !(isShell && letters.has('s'));
 }
 
 /** Whether a command opens a program that waits for more commands, such as `bash` or `python3` without a script. */
-function opensShell({ program, words, pipedFrom, sources, hasInput }: Pick<ListedCommand, 'program' | 'words' | 'pipedFrom' | 'sources' | 'hasInput'>): boolean {
-  // `cat | bash` passes on what is typed.
-  const typed = pipedFrom?.every((p) => base(p[0] ?? '') === 'cat' && p.slice(1).every((a) => a.startsWith('-'))) ?? true;
-  if (!typed || hasInput || sources?.some((s) => !TERMINAL_RE.test(s))) return false;
+function opensShell(command: Omit<ListedCommand, 'targets' | 'tooDeep'>, depth = 0): boolean {
+  const { program, words } = command;
+  // `bash /dev/tty` reads the terminal whatever its input is.
+  if (!inputOf(command).typed && !readsTty(program)) return false;
   const start = words.filter((w) => !/^\w+\+?=/.test(w));
   // Words in front of the program, such as `if` and `sudo`; without a program, all of them
   const front = start.slice(0, start.length - program.length).map(base);
   // `command -v python3` only looks for it, and `xargs` adds what is missing.
   if (front.some((w, i) => w === 'command' && /^-[a-z]*v/.test(front[i + 1] ?? '')) || front.includes('xargs')) return false;
-  const sudo = front.indexOf('sudo');
+  const sudo = start.slice(0, front.length + 1).findIndex((w) => /^(?:sudo|doas)$/.test(base(w)));
   if (sudo >= 0) {
-    const { options, script } = ownOptions(start.slice(sudo + 1), VALUE_OPTIONS['sudo']);
-    if (script === undefined) return options.some((o) => /^(?:-[a-zA-Z]*[is][a-zA-Z]*|--login|--shell)$/.test(o));
+    const { letters, long, script } = readOptions(start, SUDO_RULES, sudo + 1);
+    // It only lists what is allowed.
+    if (letters.has('l') || long.includes('--list')) return false;
+    if (script === undefined) return letters.has('i') || letters.has('s') || long.some((o) => /^--(?:login|shell)$/.test(o));
   }
   const name = base(program[0] ?? '');
   const args = program.slice(1);
-  const own = (kind?: string) => {
-    const { options, script, rest } = ownOptions(args, kind === undefined ? undefined : VALUE_OPTIONS[kind]);
-    return { options, rest, script, bare: script === undefined || TERMINAL_RE.test(script), has: (re: RegExp) => options.some((o) => re.test(o)) };
+  const own = (rules: OptionRules, given: readonly string[] = args) => {
+    const read = readOptions(given, rules);
+    return { ...read, bare: read.script === undefined || TERMINAL_RE.test(read.script), is: (letters: string) => [...letters].some((l) => read.letters.has(l)), says: (re: RegExp) => read.long.some((o) => re.test(o)) };
   };
-  if (/^(?:bash|sh|zsh|dash|ksh|fish|tcsh|csh|ash)$/.test(name) || /^\$(?:SHELL)?$/i.test(program[0] ?? '') && args.length === 0 && /\$SHELL$/.test(start.at(-1) ?? '')) {
-    const { bare, has } = own('shell');
-    return !has(/^(?:-[a-zA-Z]*c|--command(?:=.*)?|--version|--help)$/) && (bare || has(/^-[a-zA-Z]*s$/));
+  if (name === 'fish') { const { bare, is, says } = own(FISH_RULES); return bare && !is('cvh') && !says(/^--(?:command=|command$|version$|help$)/); }
+  if (SHELL_NAME_RE.test(name) || SHELL_VARIABLE_RE.test(program[0] ?? '')) {
+    const { bare, is, says, script, at } = own(name === 'zsh' ? ZSH_RULES : SHELL_RULES);
+    // A single `-` ends the options, like `--`.
+    const reads = script === '-' && at + 1 < args.length ? TERMINAL_RE.test(args[at + 1]) : bare;
+    return !is('c') && !says(/^--(?:command(?:=.*)?|version|help)$/) && (reads || is('s'));
   }
-  if (name === 'cmd') return args.some((a) => /^\/k/i.test(a)) || (args.every((a) => /^\/[a-z]/i.test(a)) && !args.some((a) => /^\/[c?]/i.test(a)));
+  if (name === 'cmd') {
+    // What follows `/c` or `/k` belongs to the command inside, such as `/K` of `xcopy`.
+    const first = args.find((a) => /^\/{1,2}[ck]/i.test(a));
+    return first !== undefined ? /k/i.test(first.slice(0, 3)) : args.every((a) => /^\/[a-z]/i.test(a));
+  }
   if (/^(?:powershell|pwsh)$/.test(name)) {
-    const { bare, has } = own('powershell');
-    return has(/^-noe/i) || (bare && !has(/^-(?:c\w*|f\w*|e|ec|en\w*|v|version|h|help|\?)$/i));
+    let i = 0;
+    while (i < args.length && /^-./.test(args[i])) {
+      // `-Command -` and `-File -` read the input.
+      if (/^-(?:c|com\w*|f\w*)$/i.test(args[i])) return args[i + 1] === '-' || args.slice(0, i).some((o) => /^-noe/i.test(o));
+      // Only Windows PowerShell takes a number behind `-Version`, and then goes on.
+      if (/^-(?:v|-?ve\w*)$/i.test(args[i]) && (name === 'pwsh' || i + 1 >= args.length)) return false;
+      i += POWERSHELL_VALUE_RE.test(args[i]) ? 2 : 1;
+    }
+    const has = (re: RegExp): boolean => args.slice(0, i).some((o) => re.test(o));
+    return has(/^-noe/i) || ((i >= args.length || TERMINAL_RE.test(args[i])) && !has(/^-(?:cwa|e|ec|en\w*|h|-?help|\?)$/i));
   }
   if (/^(?:i?python[\d.]*|py)$/.test(name)) {
-    const { bare, has } = own('python');
-    return has(/^-[a-zA-Z]*i/) || (bare && !has(/^(?:-[a-zA-Z]*[cmVh].*|--.*|-\d?)$/));
+    // The launcher of Windows: `-0` lists the versions, `-3.10` and `-V:3.10` choose one.
+    if (name === 'py' && /^-0p?$/.test(args[0] ?? '')) return false;
+    const { bare, is, says } = own(PYTHON_RULES, name === 'py' ? args.filter((a) => !a.startsWith('-V:')) : args);
+    return is('i') || (bare && !is('cmVh?') && !says(/^--(?:version|help.*|list.*)$/));
   }
   if (name === 'node') {
-    const { bare, has } = own('node');
-    return has(/^(?:-i|--interactive)$/) || (bare && !has(/^(?:-[a-zA-Z]*[epvhc]|--(?:eval|print|version|help|check|test|run|v8-options|completion-bash|build-)[\s\S]*)$/));
+    // `-p` takes a text like `-e`, but only when one follows.
+    const { bare, is, says } = own(NODE_RULES, args.map((a, i) => (/^(?:-pe?|--print)$/.test(a) ? (a !== '-pe' && /^-|^$/.test(args[i + 1] ?? '') ? '--print' : '-e') : a)));
+    return is('i') || says(/^--interactive$/) || (bare && !is('epvhc') && !says(/^--(?:eval|print|version|help|check|test|run|v8-options|completion-bash|build-)/));
   }
-  if (/^(?:perl|ruby)[\d.]*$/.test(name)) { const { bare, has } = own(); return bare && !has(/^(?:-[a-zA-Z\d]*[evVhECc][\s\S]*|--(?:version|help).*)$/); }
-  if (name === 'php') return own().has(/^(?:-a|--interactive)$/);
-  if (name === 'irb') return args.every((a) => a.startsWith('-')) && !args.some((a) => /^(?:-v|--version|-h|--help)$/.test(a));
-  if (name === 'su') return !args.some((a) => /^(?:-[a-zA-Z]*c|--command(?:=.*)?|--version|--help|-h|-V)$/.test(a));
-  if (name === 'script') {
-    const at = args.findIndex((a) => /^(?:-[a-zA-Z]*c|--command)$/.test(a));
-    const { rest } = own();
-    const inner = at >= 0 ? (args[at + 1] ?? '').split(/\s+/) : rest;
-    return !args.some((a) => /^(?:--command=.*|--version|--help|-V)$/.test(a)) && (at < 0 && (rest.length === 0 || rest.every((a) => a.startsWith('-'))) || (inner[0] !== 'script' && opensShell({ program: inner, words: inner })));
+  if (/^perl[\d.]*$/.test(name)) {
+    // `-d:NYTProf` names another debugger, which asks nothing. It is read as `-:`.
+    const { bare, is, says, script } = own(PERL_RULES, args.map((a) => a.replace(/^(-\w{0,20}?)dt?:[\s\S]*$/, '$1:')));
+    if (is('vVhc') || says(/^--(?:version|help)/)) return false;
+    return (is('d') && !is(':') && (is('eE') || script !== undefined)) || (bare && !is('eE'));
+  }
+  if (/^ruby[\d.]*$/.test(name)) { const { bare, is, says } = own(RUBY_RULES); return bare && !is('evhc') && !says(/^--(?:version|help|copyright)/); }
+  if (name === 'php') { const { bare, is, says, script } = own(PHP_RULES); return is('a') || says(/^--interactive$/) || (script !== '-' && bare && !is('rfBRFESilmvhswH?') && !says(/^--(?:version|help|ini|info|modules|r|file|process-|server|syntax-check|strip)/)); }
+  if (name === 'irb') { const { bare, is, says } = own(IRB_RULES); return bare && !is('vh') && !says(/^--(?:version|help)$/); }
+  if (name === 'su' || name === 'script') {
+    const run = readRunner(name, args);
+    if (run === undefined) return false;
+    const shell = run.shell ?? 'sh';
+    if (run.tooMany) return true;
+    if (run.command !== undefined) return textOpensShell(name === 'su' && !SHELLS.has(base(shell)) ? quoted([shell, '-c', run.command]) : run.command, depth);
+    if (run.rest.length === 0) return !/^(?:false|true|nologin)$/.test(base(shell));
+    return textOpensShell(quoted(name === 'su' ? [shell, ...run.rest] : run.rest), depth);
   }
   return false;
 }
@@ -312,7 +446,7 @@ export function riskyCommand(command: string, options: { shell?: 'bash' | 'power
   const commands = listCommands(command, { shell: options.shell });
   const found = (kind: RiskyKind | null): kind is RiskyKind => kind !== null && options.allowed?.includes(kind) !== true;
   // What one command holds is looked for in all others, so a huge number of them is not looked into.
-  if (commands.length > 2_000) return RISKY_KINDS.find((kind) => kind !== 'open-shell' && found(kind)) ?? null;
+  if (commands.length > 2_000) return RISKY_KINDS.find((kind) => (kind !== 'open-shell' || options.canType === true) && found(kind)) ?? null;
   const sources = commands.filter((c) => DOWNLOADERS.has(base(c.program[0] ?? '')) || MODEL_PROGRAMS.has(base(c.program[0] ?? '')) || agentOf(c.program[0]) !== null || base(c.program[0] ?? '') === 'git').slice(0, 20);
   for (const c of commands) {
     const kind = kindOf(c, sources);
