@@ -7,7 +7,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "npx -y -p network-ai@12.0.0 network-ai hook pre-tool-use --mode enforce --deny \"\\brm\\s([^\\n]{0,200}\\s)?-(\\w*r|-recursive)\" --deny \"git push[^\\n]{0,200} (--force|-f)\""
+            "command": "npx -y -p network-ai@12.1.0 network-ai hook pre-tool-use --mode enforce --deny \"\\brm\\s([^\\n]{0,200}\\s)?-(\\w*r|-recursive)\" --deny \"git push[^\\n]{0,200} (--force|-f)\""
           }
         ]
       }
@@ -17,7 +17,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "npx -y -p network-ai@12.0.0 network-ai hook pre-tool-use --mode enforce"
+            "command": "npx -y -p network-ai@12.1.0 network-ai hook pre-tool-use --mode enforce"
           }
         ]
       }
@@ -28,7 +28,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "npx -y -p network-ai@12.0.0 network-ai hook post-tool-use"
+            "command": "npx -y -p network-ai@12.1.0 network-ai hook post-tool-use"
           }
         ]
       }
@@ -39,7 +39,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "npx -y -p network-ai@12.0.0 network-ai hook post-tool-use"
+            "command": "npx -y -p network-ai@12.1.0 network-ai hook post-tool-use"
           }
         ]
       }
