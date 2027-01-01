@@ -263,17 +263,17 @@ function nodeFiles(text: string, files: () => readonly string[]): number {
 function passedTests(output: string, proof: TestProof | undefined, files: () => readonly string[]): number | null {
   // eslint-disable-next-line no-control-regex
   const text = output.replace(/\x1b\[[\d;]{0,20}m/g, '').replace(/\r\n/g, '\n');
-  const count = ({ re, add }: { re: RegExp; add?: true }): number | null => {
+  const count = ({ re, add }: { re: RegExp; add?: true }, subtracts = true): number | null => {
     let all: number | null = null;
     for (const m of text.matchAll(re)) {
-      const one = Math.max(0, (m[1] === undefined ? 1 : Number(m[1])) - Number(m[2] ?? 0));
+      const one = Math.max(0, (m[1] === undefined ? 1 : Number(m[1])) - (subtracts ? Number(m[2] ?? 0) : 0));
       if (Number.isFinite(one)) all = add ? (all ?? 0) + one : Math.max(all ?? 0, one);
     }
     return all;
   };
-  if (proof?.passed) return count({ re: new RegExp(proof.passed.source, proof.passed.flags.replace(/[gy]/g, '') + 'g') });
+  if (proof?.passed) return count({ re: new RegExp(proof.passed.source, proof.passed.flags.replace(/[gy]/g, '') + 'g') }, false);
   const node = count({ re: NODE_SUMMARY_RE });
-  const counts = [...SUMMARIES.map(count), node === null ? null : Math.max(0, node - nodeFiles(text, files))].filter((c): c is number => c !== null);
+  const counts = [...SUMMARIES.map((s) => count(s)), node === null ? null : Math.max(0, node - nodeFiles(text, files))].filter((c): c is number => c !== null);
   return counts.length === 0 ? null : Math.max(...counts);
 }
 

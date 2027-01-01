@@ -256,18 +256,19 @@ const mean = (values: readonly number[]): number => values.reduce((s, v) => s + 
 /**
  * How likely the differences of the pairs are at least this large when both
  * sides are equal: then each could as well have the other sign. All
- * combinations of signs are tried. For many pairs they are counted when all
- * differences have the same size, and otherwise the normal curve is used.
+ * combinations of signs are tried. For more than 18 pairs they are counted when
+ * all differences have the same size, and otherwise drawn at random, always the
+ * same ones. A curve instead would be wrong when a few pairs are much larger.
  */
 function chanceOf(differences: readonly number[]): number {
   if (differences.some((d) => !Number.isFinite(d))) return 1;
   const sizes = differences.filter((d) => d !== 0).map(Math.abs);
   if (sizes.length === 0) return 1;
   const seen = Math.abs(differences.reduce((s, d) => s + d, 0));
-  if (sizes.length > 16 && sizes.every((d) => d === sizes[0])) return sameSize(sizes.length, Math.round((sizes.length + seen / sizes[0]) / 2));
-  if (sizes.length > 16) return twoSided(Math.max(0, seen - sizes.reduce((s, d) => Math.min(s, d))) / Math.sqrt(sizes.reduce((s, d) => s + d * d, 0)));
-  const total = 2 ** sizes.length;
+  if (sizes.length > 18 && sizes.every((d) => d === sizes[0])) return sameSize(sizes.length, Math.round((sizes.length + seen / sizes[0]) / 2));
   const slack = seen * 1e-9;
+  if (sizes.length > 18) return drawn(sizes, seen - slack);
+  const total = 2 ** sizes.length;
   let asLarge = 0;
   for (let signs = 0; signs < total; signs++) {
     let sum = 0;
@@ -275,6 +276,25 @@ function chanceOf(differences: readonly number[]): number {
     if (Math.abs(sum) >= seen - slack) asLarge++;
   }
   return asLarge / total;
+}
+
+/** The same from random signs. What was seen counts as one of the draws, so that the result is never too small. */
+function drawn(sizes: readonly number[], least: number): number {
+  const draws = Math.max(1_000, Math.min(20_000, Math.floor(50_000_000 / sizes.length)));
+  let state = 0x9e3779b9;
+  let asLarge = 1;
+  for (let n = 0; n < draws; n++) {
+    let sum = 0;
+    for (const size of sizes) {
+      // mulberry32
+      state = (state + 0x6d2b79f5) | 0;
+      let t = Math.imul(state ^ (state >>> 15), 1 | state);
+      t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+      sum += (t ^ (t >>> 14)) < 0 ? -size : size;
+    }
+    if (Math.abs(sum) >= least) asLarge++;
+  }
+  return asLarge / (draws + 1);
 }
 
 /** How likely at least `most` of `n` coins show the same side */
@@ -287,13 +307,6 @@ function sameSize(n: number, most: number): number {
     log += Math.log((n - k) / (k + 1));
   }
   return Math.min(1, 2 * sum);
-}
-
-/** Two-sided tail of the normal curve (Abramowitz and Stegun 7.1.26) */
-function twoSided(z: number): number {
-  const x = z / Math.SQRT2;
-  const t = 1 / (1 + 0.3275911 * x);
-  return Math.min(1, Math.max(0, t * (0.254829592 + t * (-0.284496736 + t * (1.421413741 + t * (-1.453152027 + t * 1.061405429)))) * Math.exp(-x * x)));
 }
 
 function pct(n: number): string {

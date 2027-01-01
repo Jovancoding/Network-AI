@@ -105,6 +105,8 @@ async function testPipeline(): Promise<void> {
   assert(!few.approved && /1 passed, need 2/.test(few.reason ?? ''), 'atLeast: fewer tests than usual are no proof', few.reason);
   const own = await evaluate(pipeline({ proof: { passed: /^all done$/m } }), GOOD);
   assert(!own.approved && /no proof/.test(own.reason ?? '') && (await evaluate(pipeline({ proof: { passed: /(\d+) passing/, atLeast: 2 } }), GOOD)).approved, 'your own pattern replaces the known ones');
+  const timed = await evaluate(pipeline({ runner: answers(0, '240 checks passed in 350ms\n'), proof: { passed: /(\d+) checks passed in (\d+)ms/, atLeast: 240 } }), GOOD);
+  assert(timed.approved && timed.evidence.tests?.passed === 240, 'only the first group of your own pattern counts', timed.reason);
 
   const nodeTest: Partial<Sandbox> = { testArgv: [process.execPath, '--test', 'real/add.test.js'], prepareWorkspace: (dir) => {
     fs.cpSync(root, dir, { recursive: true });
@@ -263,6 +265,11 @@ async function testComparison(): Promise<void> {
     n = 0;
     const uneven = await compare(side(() => 1, () => ({ success: true, data: n++ < 14 ? 5 + n / 1_000 : 0 })), side(() => 1, () => ({ success: true, data: n > 14 ? 5 + n / 1_000 : 0 })), { runs: 18, scorer });
     assert(uneven.winner === 'TIE', 'nor are 14 to 4 with almost equal differences enough', `${uneven.winReason} ${uneven.pValue}`);
+    for (const runs of [17, 30]) {
+      n = 0;
+      const few = await compare(side(() => 1, () => ({ success: true, data: n++ < 6 ? 10 : 0 })), side(() => 1, () => ({ success: true, data: n > 6 ? 0.001 : 0 })), { runs, scorer: (o) => (o.data as number) * 10 });
+      assert(few.winner === 'TIE', `${runs} runs: six large differences among tiny ones are not enough (chance 3.1 %)`, `${few.winReason} ${few.pValue}`);
+    }
     n = 0;
     const split = await compare(side(() => 1, () => ({ success: n++ < 14 })), side(() => 1, () => ({ success: n > 14 })), { runs: 18 });
     assert(split.winner === 'TIE', '14 to 4 is not enough for two measures (chance 3.1 %)', `${split.winReason} ${split.pValue}`);

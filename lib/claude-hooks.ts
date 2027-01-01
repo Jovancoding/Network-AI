@@ -53,7 +53,7 @@ import { changedTest, isTestPath, startsAgentWithoutHooks, shownPath } from './h
 import { RefusalCount, type RefusalLimits } from './refusal-count';
 import { withoutEncoded } from './material-watch';
 import type { TripwireSet } from './perpetual/tripwire';
-import { isKeyPath, isTempFolder, readFiles, RISKY_KINDS, RISKY_REASONS, riskyChange, riskyCommand, type RiskyKind } from './risky-commands';
+import { isKeyPath, readFiles, RISKY_KINDS, RISKY_REASONS, riskyChange, riskyCommand, type RiskyKind } from './risky-commands';
 import { SessionNotes } from './session-notes';
 import { attackInCode } from './task-material';
 import { PromptInjectionShield } from '../security';
@@ -507,6 +507,12 @@ function foldCase(s: string): string {
 function toAbsolute(cwd: string, p: string): string {
   const native = (s: string) => (process.platform === 'win32' ? s.replace(/^\/([a-z])(?=\/|$)/i, '$1:/') : s);
   return path.resolve(native(cwd), native(p));
+}
+
+/** The real path of `to` as the system finds it from a folder: `link/..` is the folder above the target of the link. */
+function resolveSteps(from: string, to: string): string {
+  if (process.platform === 'win32' || !/(?:^|\/)\.\.(?:\/|$)/.test(to)) return resolveExisting(toAbsolute(resolveExisting(from), to));
+  return to.split('/').reduce((at, part) => resolveExisting(path.join(at, part)), path.isAbsolute(to) ? '/' : resolveExisting(from));
 }
 
 /** Tools that change one named file: only the path decides whether it is protected. */
@@ -1292,12 +1298,20 @@ export class ClaudeHookBridge {
     if ((SHELL_TOOLS.has(toolName) || toolName === 'apply_patch') && typeof command === 'string') {
       const cwd = this.cwdOf(input);
       const root = projectRoot(cwd);
-      const home = (p: string): string => p.replace(/^(?:~|\$HOME|\$\{HOME\})(?=\/|$)/, () => os.homedir()).replace(/^(?:\$PWD|\$\{PWD\})(?=\/|$)/, '.');
+      const realRoot = resolveExisting(root);
+      const setHere = new Set([...command.matchAll(/(\w{1,40})["']?\s{0,5}\+?=/g)].map((m) => m[1]));
+      const known = (name: string): string | undefined => (setHere.has(name) ? undefined : name === 'PWD' ? '.' : name === 'HOME' ? os.homedir() : process.env[name]);
+      // A variable counts with the value it has here. What the command sets itself, or nobody knows, stays as it is.
+      const expand = (p: string): string => p.replace(/^~(?=[\\/]|$)/, '$HOME').replace(/\$\{(\w{1,40})\}|\$(\w{1,40})|%(\w{1,40})%/g, (all, a?: string, b?: string, c?: string) => known(a ?? b ?? c ?? '') ?? all);
+      let looks = 0;
+      const isUnknown = (p: string): boolean => isPathTooLong(p) || /[$`%]|^~[^\\/]/.test(p);
       const outside = (entry: string, folders: readonly string[]): boolean => {
-        const p = home(entry);
-        const places = folders.map(home);
-        if ([p, ...places].some((part) => isPathTooLong(part) || /[$`%]/.test(part))) return isTempFolder(p);
-        const from = path.relative(root, toAbsolute(places.reduce(toAbsolute, cwd), p));
+        const p = expand(entry);
+        const places = folders.map(expand);
+        // Each part costs a look at the disk. Nobody needs so many.
+        looks += 1 + p.split('/').length;
+        if (looks > 2_000 || isUnknown(p) || (!path.isAbsolute(p) && places.some(isUnknown))) return true;
+        const from = path.relative(realRoot, resolveSteps(places.filter((f) => !isUnknown(f)).reduce(toAbsolute, cwd), p));
         return from.startsWith('..') || path.isAbsolute(from);
       };
       return shellsOf(toolName, input).map((shell) => riskyCommand(command, { shell, allowed, canType: this.isCodex(input), outside })).find((k) => k !== null) ?? null;
