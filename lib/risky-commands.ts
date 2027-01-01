@@ -293,6 +293,18 @@ function runsInput(name: string, args: readonly string[]): boolean {
 /** Whether a program brings text from the internet or from a model. */
 const isSource = (words: readonly string[]): boolean => DOWNLOADERS.has(base(words[0] ?? '')) || MODEL_PROGRAMS.has(base(words[0] ?? '')) || (agentOf(words[0]) !== null && words.some((w) => /^(?:-p|--print|--prompt|exec|e)$/.test(w)));
 
+/** The same for a program that starts others, as in `sh -c 'curl …' | bash`. Looked up only when a word with spaces names such a program. */
+const STARTS_SOURCE_RE = new RegExp(`(?:^|[^\\w-])(?:${[...DOWNLOADERS, ...MODEL_PROGRAMS].map((w) => w.replace(/[^\w-]/g, '\\$&')).join('|')})\\s`, 'i');
+const BRINGS_SOURCE = new WeakMap<readonly string[], boolean>();
+function bringsSource(words: readonly string[]): boolean {
+  let known = BRINGS_SOURCE.get(words);
+  if (known === undefined) {
+    known = isSource(words) || (words.some((w) => STARTS_SOURCE_RE.test(w)) && listCommands(quoted(words)).some((c) => isSource(c.program)));
+    BRINGS_SOURCE.set(words, known);
+  }
+  return known;
+}
+
 /** Programs that read no input */
 const NO_INPUT: ReadonlySet<string> = new Set(['echo', 'printf', 'ls', 'pwd', 'date', 'true']);
 
@@ -300,7 +312,7 @@ const NO_INPUT: ReadonlySet<string> = new Set(['echo', 'printf', 'ls', 'pwd', 'd
 const WRITES_DOWNLOAD = new WeakMap<object, boolean>();
 function writesDownload(made: ReadonlyArray<readonly string[]>): boolean {
   let known = WRITES_DOWNLOAD.get(made);
-  if (known === undefined) WRITES_DOWNLOAD.set(made, known = made.some(isSource));
+  if (known === undefined) WRITES_DOWNLOAD.set(made, known = made.some(bringsSource));
   return known;
 }
 
@@ -316,7 +328,7 @@ function inputOf({ pipedFrom, pipeStdin, stdin }: Pick<ListedCommand, 'pipedFrom
     redirected(pipeStdin?.[i]);
     const name = base(p[0] ?? '');
     const files = name === 'cat' ? filesOfCat(p) : undefined;
-    const source = isSource(name === 'xargs' ? p.slice(1) : p);
+    const source = name === 'xargs' ? isSource(p.slice(1)) : bringsSource(p);
     typed = files ? files.tty || (files.input && typed) : typed && !source && (name === 'cat' || name === 'tee');
     // Other programs, such as `grep`, change a downloaded text, but it still is one.
     downloaded = source || (downloaded && (files ? files.input || files.maybe : !NO_INPUT.has(name)));
