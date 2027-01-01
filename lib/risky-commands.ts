@@ -12,7 +12,7 @@
  */
 
 import { readOptions, readRunner, SUDO_RULES, type OptionRules } from './command-options';
-import { listCommands, type ListedCommand } from './destructive-commands';
+import { listCommands, type InputSource, type ListedCommand } from './destructive-commands';
 import { agentOf, base, changedPaths, patchedPaths } from './hook-tripwires';
 
 /** Each kind can be allowed on its own (`allowRiskyCommands`, `--allow-risky`). */
@@ -159,9 +159,7 @@ function kindOf(command: ListedCommand, all: readonly ListedCommand[]): RiskyKin
   // Text from the internet or from a model, run at once
   const interprets = INTERPRETERS.has(name.replace(/^(python|perl|ruby|php)[\d.]+$/, '$1'));
   const isDownloaded = inputOf(command) === 'downloaded';
-  // `bash <<< "$(curl …)"` and `bash < <(curl …)`: the inner command is listed on its own.
-  const isInserted = command.stdin?.at(-1) === '<$' && all.some((c) => isSource(c.program));
-  if (interprets && (isDownloaded || isInserted) && runsInput(name, args)) return 'download-and-run';
+  if (interprets && isDownloaded && runsInput(name, args)) return 'download-and-run';
   if (start[0] === 'xargs' && SHELLS.has(name) && isDownloaded) return 'download-and-run';
   // `curl … | sudo -s` and `| su`
   if ((name === 'su' || name === '') && isDownloaded && opensShell({ words, program })) return 'download-and-run';
@@ -255,6 +253,7 @@ const PERL_RULES: OptionRules = { value: 'IeE', attached: 'mMCDFxi' };
 const RUBY_RULES: OptionRules = { value: 'IreECX', attached: 'FiKTWx', long: /^--(?:encoding|external-encoding|internal-encoding|enable|disable)$/ };
 const IRB_RULES: OptionRules = { value: 'IrE', long: /^--(?:prompt|prompt-mode|context-mode|back-trace-limit|encoding|extra-doc-dir)$/ };
 const PHP_RULES: OptionRules = { value: 'dcfrBREFStz', long: /^--(?:define|php-ini|docroot|zend-extension)$/ };
+const LANGUAGE_RULES: ReadonlyMap<string, OptionRules> = new Map([['fish', FISH_RULES], ['python', PYTHON_RULES], ['ipython', PYTHON_RULES], ['py', PYTHON_RULES], ['node', NODE_RULES], ['perl', PERL_RULES], ['ruby', RUBY_RULES], ['irb', IRB_RULES], ['php', PHP_RULES]]);
 const POWERSHELL_VALUE_RE = /^-(?:ex\w*|ep|w\w*|v\w*|o\w*|inp\w*|con\w*|cu\w*|settings\w*)$/i;
 
 const quoted = (words: readonly string[]): string => words.map((w) => `'${w.replace(/'/g, "'\\''")}'`).join(' ');
@@ -276,16 +275,19 @@ function filesOfCat(program: readonly string[]): { tty: boolean; input: boolean 
   return 'none' in known ? undefined : known;
 }
 
+/** How an interpreter reads its options */
+const rulesOf = (name: string): OptionRules | undefined => (name === 'zsh' ? ZSH_RULES : SHELL_NAME_RE.test(name) ? SHELL_RULES : LANGUAGE_RULES.get(name.replace(/[\d.]+$/, '')));
+
 /** Whether an interpreter runs its input. `python -c "…"` and `node script.js` only read it as data. */
 function runsInput(name: string, args: readonly string[]): boolean {
-  if (args.some((a) => /^(?:--version|--help|-V)$/.test(a))) return false;
-  const isInput = (script: string | undefined): boolean => script !== undefined && !isTty(script) && TERMINAL_RE.test(script);
-  if (SHELL_NAME_RE.test(name)) {
-    const { letters, script, at } = readOptions(args, name === 'zsh' ? ZSH_RULES : SHELL_RULES);
-    return !letters.has('c') && (letters.has('s') || script === undefined || isInput(script === '-' ? args[at + 1] ?? '-' : script));
-  }
-  return args.every((a) => a.startsWith('-') && !/^-(?:-?e(?:val)?|c|m|p|r|-print|n|ne|pe)$/.test(a)) || (SHELLS.has(name) && args.some((a) => /^-[a-z]*s$/.test(a)))
-    || /^(?:iex|invoke-expression)$/.test(name) || isInput(args.find((a) => !a.startsWith('-')));
+  const rules = rulesOf(name);
+  const isShell = SHELL_NAME_RE.test(name);
+  const { letters, script, at } = rules ? readOptions(args, rules) : { letters: new Set<string>(), script: args.find((a) => !a.startsWith('-')), at: args.length };
+  const options = args.slice(0, at);
+  if (options.some((a) => /^(?:--version|--help|-V)$/.test(a)) || (isShell ? letters.has('c') : options.some((a) => /^-(?:-?e(?:val)?|c|m|p|r|-print|n|ne|pe)$/.test(a)))) return false;
+  if (script === undefined || (isShell && letters.has('s')) || /^(?:iex|invoke-expression)$/.test(name) || (SHELLS.has(name) && options.some((a) => /^-[a-z]*s$/.test(a)))) return true;
+  const file = isShell && script === '-' ? args[at + 1] ?? '-' : script;
+  return !isTty(file) && TERMINAL_RE.test(file);
 }
 
 /** Whether a program brings text from the internet or from a model. */
@@ -298,7 +300,7 @@ const NO_INPUT: ReadonlySet<string> = new Set(['echo', 'printf', 'ls', 'pwd', 'd
 function inputOf({ pipedFrom, pipeStdin, stdin }: Pick<ListedCommand, 'pipedFrom' | 'pipeStdin' | 'stdin'>): 'typed' | 'downloaded' | 'other' {
   type Input = ReturnType<typeof inputOf>;
   // `<` counts more than the pipe, and the last one counts. `<&0` and `< /dev/stdin` change nothing.
-  const redirected = (input: Input, files: readonly string[] = []): Input => files.reduce<Input>((now, f) => (isTty(f) ? 'typed' : f !== '-' && TERMINAL_RE.test(f) ? now : 'other'), input);
+  const redirected = (input: Input, from: readonly InputSource[] = []): Input => from.reduce<Input>((now, f) => (typeof f !== 'string' ? (f.some(isSource) ? 'downloaded' : 'other') : isTty(f) ? 'typed' : f !== '-' && TERMINAL_RE.test(f) ? now : 'other'), input);
   let input: Input = 'typed';
   pipedFrom?.forEach((p, i) => {
     input = redirected(input, pipeStdin?.[i]);
@@ -316,7 +318,7 @@ function inputOf({ pipedFrom, pipeStdin, stdin }: Pick<ListedCommand, 'pipedFrom
 function readsTty(program: readonly string[]): boolean {
   const name = base(program[0] ?? '').replace(/[\d.]+$/, '');
   const isShell = SHELL_NAME_RE.test(name) || SHELL_VARIABLE_RE.test(program[0] ?? '');
-  const rules = name === 'zsh' ? ZSH_RULES : isShell ? SHELL_RULES : ({ fish: FISH_RULES, python: PYTHON_RULES, ipython: PYTHON_RULES, py: PYTHON_RULES, node: NODE_RULES, perl: PERL_RULES, ruby: RUBY_RULES, irb: IRB_RULES, php: PHP_RULES } as Record<string, OptionRules | undefined>)[name];
+  const rules = isShell && name !== 'zsh' ? SHELL_RULES : rulesOf(name);
   if (rules === undefined || !program.includes('/dev/tty')) return false;
   const { script, letters, at } = readOptions(program, rules, 1);
   return (isShell && script === '-' ? program[at + 1] : script) === '/dev/tty' && !(isShell && letters.has('s'));
