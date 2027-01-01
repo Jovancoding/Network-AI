@@ -329,12 +329,12 @@ async function testLive(): Promise<void> {
 
     // A touch at any moment after another one, also just when the watch ends. Each by its own program, so that each is its own alarm.
     const touch = (file: string): string => { const r = spawnSync(process.execPath, ['-e', 'process.stdout.write(String(process.pid)); require("fs").readFileSync(process.argv[1])', file], { encoding: 'utf8' }); return r.stdout; };
-    const alarm = (pid: string): (() => boolean) => () => messages('trap').some((x) => String(x['pid']) === pid);
+    const alarm = (pid: string, since: number): (() => boolean) => () => messages('trap').some((x) => String(x['pid']) === pid && Date.parse(String(x['touchedAt'])) >= since); // Windows uses numbers again
     const times: number[] = [];
     for (let i = 0; i < 60; i++) {
       await new Promise((r) => setTimeout(r, (i % 6) * 100));
       const start = Date.now();
-      times.push(await wait(alarm(touch(traps[i % 2 ? 2 : 0]!)), 45) ? Date.now() - start : -1);
+      times.push(await wait(alarm(touch(traps[i % 2 ? 2 : 0]!), start), 45) ? Date.now() - start : -1);
     }
     process.stdout.write(`    alarm after ms: ${times.join(' ')}\n`);
     assert(!times.includes(-1), 'a touch soon after another one raises its own alarm');
