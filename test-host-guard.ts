@@ -338,6 +338,23 @@ async function testLive(): Promise<void> {
     }
     process.stdout.write(`    alarm after ms: ${times.join(' ')}\n`);
     assert(!times.includes(-1), 'a touch soon after another one raises its own alarm');
+    // Temporary measurement.
+    const lastRun = (): string => read("$s = New-Object -ComObject 'Schedule.Service'; $s.Connect(); $s.GetFolder('\\Network-AI Guard').GetTask('Watch').LastRunTime.ToString('s')");
+    await new Promise((r) => setTimeout(r, 25_000));
+    const runs = new Set<string>();
+    const idleFrom = new Date().toISOString();
+    for (let i = 0; i < 45; i++) { runs.add(lastRun()); await new Promise((r) => setTimeout(r, 1_000)); }
+    process.stdout.write(`    idle from ${idleFrom}: watch started ${runs.size - 1} times: ${[...runs].join(' ')}\n`);
+    process.stdout.write(`    idle events: ${read(`@(Get-WinEvent -FilterHashtable @{ LogName = 'Security'; Id = 4663, 4664; StartTime = [DateTime]::Parse('${idleFrom}') } -ErrorAction SilentlyContinue | ForEach-Object { $x = [xml]$_.ToXml(); ($x.Event.EventData.Data | Where-Object { $_.Name -in 'ObjectName', 'ProcessName' } | ForEach-Object { $_.'#text' }) -join ' < ' }) -join ' ; '`)}\n`);
+    const alone: number[] = [];
+    for (let i = 0; i < 20; i++) {
+      await wait(alarm(touch(traps[0]!), Date.now() - 1_000), 45);
+      await new Promise((r) => setTimeout(r, (i % 6) * 100));
+      const start = Date.now();
+      alone.push(await wait(alarm(touch(traps[2]!), start), 45) ? Date.now() - start : -1);
+      await new Promise((r) => setTimeout(r, 15_000));
+    }
+    process.stdout.write(`    pairs after quiet, ms: ${alone.join(' ')}\n`);
 
     fs.writeFileSync(watched, 'two');
     read("$s = New-Object -ComObject 'Schedule.Service'; $s.Connect(); [void]$s.GetFolder('\\Network-AI Guard').GetTask('Check').Run($null)");
