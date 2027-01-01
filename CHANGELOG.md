@@ -5,19 +5,34 @@ All notable changes to Network-AI will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased]
+## [12.1.0] - 2027-01-01
 
-The checks of 12.0.0 were tried inside Codex 0.180.0 and Gemini CLI 0.74.1. Most worked as described. These did not:
+**If you use the Windows alarm, set it up again after this update.** An alarm about a trap file could come up to five minutes late; now it comes within seconds. This release also makes the checks work fully in Codex and Gemini CLI.
+
+### 🚨 The alarm for your computer (Windows)
+An agent or program that does not go through Network-AI can still read your files. The alarm is for exactly those programs. It places three trap files that nobody should open. When a program touches one, a window shows which program it was and, if Windows still knows, what started it. Every five minutes it also checks whether the main settings or instruction files of Claude Code, Codex, Gemini CLI, Cursor, Copilot, or Windsurf in your user folder changed, and tells you. The **Emergency stop** on the desktop then cuts the internet with one action.
+
+- **Fixed: late alarms.** When a program touched a trap file just after an earlier touch, the alarm could come up to five minutes late. Windows now looks a second time after ten seconds. In our test on Windows, with each touch soon after the one before, 13 of 360 had no alarm within 45 seconds before the fix, and none of 360 after it.
+- **Tried on a real computer.** Setup, alarm, emergency stop, undo, and a restart all worked on a Windows 11 PC.
+- **You already use the alarm? Set it up again.** Update, then run `network-ai alarm off` and `network-ai alarm on`. Until then, the old version keeps running. Windows asks for administrator rights both times, and you get new trap files. Give `--ignore`, `--keep`, and `--watch` again if you used them.
+- **You do not use it yet? Switch it on.** It is off until you do, and we recommend it to everyone who runs AI agents on Windows: `npm install -g network-ai@12.1.0`, then `network-ai alarm on`. `network-ai alarm off` takes it back.
+- **Good to know:** a program that searches your whole user folder also sets off the alarm. The emergency stop never starts by itself.
+- **What it cannot do:** it does not notice a program that never touches a trap file, and a program with administrator rights can switch it off. It works only on Windows. See [docs/host-guard.md](docs/host-guard.md).
 
 ### Fixed
-- `curl ... |` with the `bash` in the next line counts as running text from the internet.
+The checks of 12.0.0 were tried inside Codex 0.180.0 and Gemini CLI 0.74.1. Most worked as described. These did not:
+
 - **Gemini CLI could not use the tools of `network-ai-server`.** The server answered a message that must not be answered, and Gemini CLI then closed the connection. The HTTP servers now answer such a message with status 202 and no text.
 - **Codex: what an agent types into an open shell was not checked**, because Codex does not show it to a hook. In enforce mode, the hook now refuses the usual ways to open a shell, or a program such as `python3` or `node` without a script. `--allow-risky open-shell` allows it. Other programs that take commands, such as `ssh` or `docker exec`, are not noticed.
 - **After a warning about an attack, the agent could not use `tell_person`** to report it. Now it can, in all three programs.
 - **Gemini CLI: a search that names a file with keys**, such as `.env`, was not noticed in enforce mode.
 - Gemini CLI: after a warning, searches, tools of MCP servers whose name says that they only read (`get_...`, `list_...`), and the end of a helper's work were refused as well. They go on now.
 - When an agent touches a decoy, Codex and Gemini CLI showed it which one. Now only you see that.
-- **Windows alarm: a touch of a trap file in the moment after an earlier one could show up to five minutes late.** Now Windows looks again after ten seconds. Run `network-ai alarm off` and then `alarm on` to get this.
+
+Also fixed:
+
+- `curl ... |` with the `bash` in the next line counts as running text from the internet.
+- **Opening a dashboard of the npm package ended its program**, because the package did not contain the pages. This concerns `network-ai-dashboard`, `DashboardServer`, `ControlPlane`, and `WorkTreeDashboard`.
 
 ### Changed
 - `@noble/post-quantum` 0.8.0 → 0.8.1. Keys, signatures, and encrypted messages are compatible in both directions.

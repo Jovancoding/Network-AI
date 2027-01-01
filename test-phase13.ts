@@ -9,7 +9,7 @@
  */
 
 import { join } from 'path';
-import { existsSync, mkdirSync, rmSync, readFileSync, writeFileSync } from 'fs';
+import { existsSync, mkdirSync, readdirSync, rmSync, readFileSync, writeFileSync } from 'fs';
 import { randomBytes } from 'crypto';
 
 // ---------------------------------------------------------------------------
@@ -70,9 +70,33 @@ async function testEsmBuildConfig() {
     const { spawnSync } = await import('child_process');
     const r = spawnSync(process.execPath, ['--input-type=module', '-e', "import { SwarmOrchestrator, LeaseAuthority, AssuranceGate } from 'network-ai'; import { SecureTokenManager } from 'network-ai/security'; import { AdapterRegistry } from 'network-ai/adapters'; if (![SwarmOrchestrator, LeaseAuthority, AssuranceGate, SecureTokenManager, AdapterRegistry].every((x) => typeof x === 'function')) process.exit(2);"], { encoding: 'utf8', env: { ...process.env, NODE_OPTIONS: '' } });
     assert(r.status === 0, 'ESM named imports work for every entry point', (r.stderr || '').slice(0, 300));
+    await testPagesOfTheBuild();
   } else {
     process.stdout.write('  (dist/ not built; ESM import check runs after `npm run build`)\n');
   }
+}
+
+/** The dashboards of the compiled package show their pages, and the package contains them. */
+async function testPagesOfTheBuild() {
+  const { execSync, spawnSync } = await import('child_process');
+  const script = `
+    const { DashboardServer, ControlPlane, WorkTreeDashboard, WorkTree, TopologyTracker } = require('network-ai');
+    (async () => {
+      for (const server of [new DashboardServer(new TopologyTracker(), { port: 0 }), new ControlPlane({ port: 0 }), new WorkTreeDashboard(new WorkTree('root', 'Test'), { port: 0 })]) {
+        await server.start();
+        const answer = await fetch(server.url);
+        if (answer.status !== 200 || !(await answer.text()).includes('</html>')) throw new Error(server.constructor.name + ' answered ' + answer.status);
+        await server.stop();
+      }
+      process.exit(0);
+    })().catch((e) => { console.error(e); process.exit(2); });`;
+  const r = spawnSync(process.execPath, ['-e', script], { encoding: 'utf8', timeout: 60_000, env: { ...process.env, NODE_OPTIONS: '' } });
+  assert(r.status === 0, 'the compiled dashboards show their pages', (r.stderr || '').slice(0, 300));
+
+  const pages = readdirSync('lib').filter((f) => f.endsWith('.html'));
+  const list = execSync('npm pack --dry-run --json --ignore-scripts', { encoding: 'utf8', timeout: 120_000, maxBuffer: 64 * 1024 * 1024, stdio: ['ignore', 'pipe', 'ignore'] });
+  const missing = pages.filter((f) => !list.includes(`"dist/lib/${f}"`));
+  assert(pages.length >= 3 && missing.length === 0, 'the package contains the pages', missing.join(', '));
 }
 
 // ---------------------------------------------------------------------------
