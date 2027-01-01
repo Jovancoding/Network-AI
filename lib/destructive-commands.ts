@@ -398,8 +398,8 @@ export interface ListedCommand {
   sources?: string[];
   /** The programs in front of it in the same pipe, first one first */
   pipedFrom?: string[][];
-  /** What the first of these programs reads with `<`. `<<` stands for a here-document or here-string. */
-  pipeSources?: string[];
+  /** What each of these programs reads with `<`. `<<` stands for a here-document or here-string. */
+  pipeSources?: string[][];
   /** It gets its input in the command line, as a here-document or here-string */
   hasInput?: true;
   /** Commands inside commands went too deep to be followed */
@@ -418,10 +418,13 @@ export function listCommands(text: string, options: Pick<DestructiveCommandOptio
     const inner = (script: string, shell = options.shell): ListedCommand[] => (script === '' ? [] : listCommands(script, { shell }, depth + 1));
     // A pipe can be long: the last 20 programs are enough, and the time stays linear.
     const pipedFrom: string[][] = [];
-    let at = i;
-    for (; commands[at].piped && at > 0 && pipedFrom.length < 20; at--) pipedFrom.unshift(unwrap(commands[at - 1].words));
-    const pipeSources = at < i ? [...(commands[at].sources ?? []), ...(commands[at].input !== '' ? ['<<'] : [])] : [];
-    const listed: ListedCommand[] = [{ words: c.words, program, targets: c.targets, ...(c.sources ? { sources: c.sources } : {}), ...(pipedFrom.length > 0 ? { pipedFrom } : {}), ...(pipeSources.length > 0 ? { pipeSources } : {}), ...(c.input !== '' ? { hasInput: true as const } : {}) }];
+    const pipeSources: string[][] = [];
+    for (let at = i; commands[at].piped && at > 0 && pipedFrom.length < 20; at--) {
+      const before = commands[at - 1];
+      pipedFrom.unshift(unwrap(before.words));
+      pipeSources.unshift([...(before.sources ?? []), ...(before.input !== '' ? ['<<'] : [])]);
+    }
+    const listed: ListedCommand[] = [{ words: c.words, program, targets: c.targets, ...(c.sources ? { sources: c.sources } : {}), ...(pipedFrom.length > 0 ? { pipedFrom, pipeSources } : {}), ...(c.input !== '' ? { hasInput: true as const } : {}) }];
     if (['bash', 'sh', 'zsh', 'dash', 'ksh'].includes(name)) {
       const at = args.findIndex((a) => /^-[a-z]*c$/i.test(a));
       const piped = c.piped ? commands[i - 1] : undefined;
