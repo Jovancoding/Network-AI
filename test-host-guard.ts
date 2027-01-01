@@ -98,6 +98,8 @@ function testScriptText(): void {
   const elevatedVerbs = ['Invoke-Watch', 'Invoke-Check', 'Invoke-Stop', 'Invoke-Resume', 'Invoke-Install', 'Invoke-Uninstall', 'Show-List'];
   for (const f of elevatedVerbs) assert(new RegExp(`function ${f} \\{\\s+Assert-Admin`).test(s), `${f} checks for administrator rights first`);
   assert(['Watch', 'Check', 'Stop'].every((t) => s.includes(`@('${t}', (New-TaskXml '${t}' $Core $windows`)) && s.includes("@('Undo', (New-TaskXml 'Resume' $Core $windows"), 'tasks with the rights of Windows run the private copy');
+  const events = /\$onEvent = .*/.exec(s)?.[0] ?? '';
+  assert((events.match(/<EventTrigger>/g) ?? []).length === 2 && (events.match(/<Delay>/g) ?? []).length === 1, 'each touch starts the watch twice, now and a moment later, because Windows ignores a start while it still runs');
   assert(/@\('Message', \(New-TaskXml 'Show' \$Public \$person/.test(s), 'the window runs with the rights of the user');
 }
 
