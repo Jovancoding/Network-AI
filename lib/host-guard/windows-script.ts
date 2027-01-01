@@ -114,7 +114,9 @@ function Install-Tasks($sid) {
   $windows = '<UserId>S-1-5-18</UserId><RunLevel>HighestAvailable</RunLevel>'
   $person = '<UserId>' + $sid + '</UserId><LogonType>InteractiveToken</LogonType><RunLevel>LeastPrivilege</RunLevel>'
   $query = '<QueryList><Query Id="0" Path="Security"><Select Path="Security">*[System[(EventID=4663 or EventID=4664)]]</Select></Query></QueryList>'
-  $onEvent = '<EventTrigger><Enabled>true</Enabled><Subscription>' + [Security.SecurityElement]::Escape($query) + '</Subscription></EventTrigger>'
+  $subscription = '<Subscription>' + [Security.SecurityElement]::Escape($query) + '</Subscription>'
+  # Twice: Windows ignores a start while the watch still runs, also in the moment after its last look. The later start finds what came then.
+  $onEvent = '<EventTrigger><Enabled>true</Enabled>' + $subscription + '</EventTrigger><EventTrigger><Enabled>true</Enabled>' + $subscription + '<Delay>PT10S</Delay></EventTrigger>'
   $start = [DateTime]::Now.AddMinutes(-1).ToString('s')
   $often = '<TimeTrigger><Repetition><Interval>PT5M</Interval></Repetition><StartBoundary>' + $start + '</StartBoundary><Enabled>true</Enabled></TimeTrigger><BootTrigger><Enabled>true</Enabled></BootTrigger>'
   $onLogon = '<LogonTrigger><Enabled>true</Enabled><UserId>' + $sid + '</UserId></LogonTrigger>'
