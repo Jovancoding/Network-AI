@@ -17,6 +17,7 @@ The checks of 12.0.0 were tried inside Codex 0.180.0 and Gemini CLI 0.74.1. Most
 - **Gemini CLI: a search that names a file with keys**, such as `.env`, was not noticed in enforce mode.
 - Gemini CLI: after a warning, searches, tools of MCP servers whose name says that they only read (`get_...`, `list_...`), and the end of a helper's work were refused as well. They go on now.
 - When an agent touches a decoy, Codex and Gemini CLI showed it which one. Now only you see that.
+- **Windows alarm: a touch of a trap file in the moment after an earlier one could show up to five minutes late.** Now Windows looks again after ten seconds. Run `network-ai alarm off` and then `alarm on` to get this.
 
 ### Changed
 - `@noble/post-quantum` 0.8.0 → 0.8.1. Keys, signatures, and encrypted messages are compatible in both directions.

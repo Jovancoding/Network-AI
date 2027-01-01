@@ -98,6 +98,8 @@ function testScriptText(): void {
   const elevatedVerbs = ['Invoke-Watch', 'Invoke-Check', 'Invoke-Stop', 'Invoke-Resume', 'Invoke-Install', 'Invoke-Uninstall', 'Show-List'];
   for (const f of elevatedVerbs) assert(new RegExp(`function ${f} \\{\\s+Assert-Admin`).test(s), `${f} checks for administrator rights first`);
   assert(['Watch', 'Check', 'Stop'].every((t) => s.includes(`@('${t}', (New-TaskXml '${t}' $Core $windows`)) && s.includes("@('Undo', (New-TaskXml 'Resume' $Core $windows"), 'tasks with the rights of Windows run the private copy');
+  const events = /\$onEvent = .*/.exec(s)?.[0] ?? '';
+  assert((events.match(/<EventTrigger>/g) ?? []).length === 2 && (events.match(/<Delay>/g) ?? []).length === 1, 'each touch starts the watch twice, now and a moment later, because Windows ignores a start while it still runs');
   assert(/@\('Message', \(New-TaskXml 'Show' \$Public \$person/.test(s), 'the window runs with the rights of the user');
 }
 
@@ -289,7 +291,7 @@ async function testLive(): Promise<void> {
   fs.writeFileSync(watched, 'one');
   if (fs.existsSync(folder)) throw new Error('The alarm is already set up here');
   const auditBefore = audit();
-  const netBefore = adapters();
+  let netBefore = adapters();
   process.stdout.write(`    before: ${auditBefore} | ${netBefore}\n`);
   try {
     const said = await setUpAlarm({ watch: [watched] }, '0.0.0-test');
@@ -325,11 +327,24 @@ async function testLive(): Promise<void> {
     fs.renameSync(folder2, `${folder2}-x`); fs.renameSync(`${folder2}-x`, folder2);
     assert(await wait(() => messages('trap').some((x) => x['file'] === traps[2]), 60), 'so does renaming its folder');
 
+    // A touch at any moment after another one, also just when the watch ends. Each by its own program, so that each is its own alarm.
+    const touch = (file: string): string => { const r = spawnSync(process.execPath, ['-e', 'process.stdout.write(String(process.pid)); require("fs").readFileSync(process.argv[1])', file], { encoding: 'utf8' }); return r.stdout; };
+    const alarm = (pid: string, since: number): (() => boolean) => () => messages('trap').some((x) => String(x['pid']) === pid && Date.parse(String(x['touchedAt'])) >= since); // Windows uses numbers again
+    const times: number[] = [];
+    for (let i = 0; i < 60 && times.filter((t) => t < 0).length < 3; i++) {
+      await new Promise((r) => setTimeout(r, (i % 6) * 100));
+      const start = Date.now();
+      times.push(await wait(alarm(touch(traps[i % 2 ? 2 : 0]!), start), 45) ? Date.now() - start : -1);
+    }
+    process.stdout.write(`    alarm after ms: ${times.join(' ')}\n`);
+    assert(!times.includes(-1), 'a touch soon after another one raises its own alarm');
+
     fs.writeFileSync(watched, 'two');
     read("$s = New-Object -ComObject 'Schedule.Service'; $s.Connect(); [void]$s.GetFolder('\\Network-AI Guard').GetTask('Check').Run($null)");
     assert(await wait(() => messages('instructions').some((x) => JSON.stringify(x).includes('AGENTS.md')), 60), 'a changed instruction file gives a message');
 
     // The whole way of the command and the shortcut, with its window.
+    netBefore = adapters(); // again: a new computer can still get an adapter after its start
     await emergencyStop();
     const off = await wait(() => messages('stopped').length > 0, 90);
     const during = adapters();
