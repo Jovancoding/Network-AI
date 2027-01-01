@@ -18,6 +18,9 @@ The checks of 12.0.0 were tried inside Codex 0.180.0 and Gemini CLI 0.74.1. Most
 - Gemini CLI: after a warning, searches, tools of MCP servers whose name says that they only read (`get_...`, `list_...`), and the end of a helper's work were refused as well. They go on now.
 - When an agent touches a decoy, Codex and Gemini CLI showed it which one. Now only you see that.
 
+### Changed
+- `@noble/post-quantum` 0.8.0 → 0.8.1. Keys, signatures, and encrypted messages are compatible in both directions.
+
 ## [12.0.0] - 2026-12-30
 
 Agents get fewer ways around the hook, programs that agents start no longer see your secret keys, and an agent can tell a person that something is wrong. Some defaults are stricter, so read the next part first. That is also why this is a new major version.

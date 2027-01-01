@@ -12,10 +12,10 @@ Network-AI has **two production runtime dependencies**:
 | Package | Version | Purpose | Network access | Writes to disk |
 |---------|---------|---------|---------------|---------------|
 | `commander` | ^13.1.0 | CLI argument parsing | None | None |
-| `@noble/post-quantum` | 0.7.1 (exact) | ML-DSA-65 (NIST FIPS 204) half of the hybrid post-quantum signatures (`lib/pq-crypto.ts`); loaded only when something signs or verifies | None | None |
+| `@noble/post-quantum` | 0.8.1 (exact) | ML-DSA-65 (NIST FIPS 204) half of the hybrid post-quantum signatures (`lib/pq-crypto.ts`); loaded only when something signs or verifies | None | None |
 
 `@noble/post-quantum` is pure JavaScript (MIT, no install scripts, npm provenance) and pulls in
-`@noble/hashes`, `@noble/curves`, and `@noble/ciphers` 2.4.0 from the same author. It is pinned
+`@noble/hashes` 2.5.1 and `@noble/curves` 2.5.2 from the same author. It is pinned
 exactly because it is security-critical; key derivation is guarded by known-answer tests in
 `test-pq-crypto.ts`, cross-checked against an independent FIPS 204 implementation. It is ESM, loaded
 with `require()`, which is why the minimum Node.js version is 20.19.
