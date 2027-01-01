@@ -293,8 +293,8 @@ function runsInput(name: string, args: readonly string[]): boolean {
 /** Whether a program brings text from the internet or from a model. */
 const isSource = (words: readonly string[]): boolean => DOWNLOADERS.has(base(words[0] ?? '')) || MODEL_PROGRAMS.has(base(words[0] ?? '')) || (agentOf(words[0]) !== null && words.some((w) => /^(?:-p|--print|--prompt|exec|e)$/.test(w)));
 
-/** The same for a program that starts others, as in `sh -c 'curl …' | bash`. Looked up only when a word with spaces names such a program. */
-const STARTS_SOURCE_RE = new RegExp(`(?:^|[^\\w-])(?:${[...DOWNLOADERS, ...MODEL_PROGRAMS].map((w) => w.replace(/[^\w-]/g, '\\$&')).join('|')})\\s`, 'i');
+/** The same for a program that starts others, as in `sh -c 'curl …' | bash`. Looked up only when a word names such a program. */
+const STARTS_SOURCE_RE = new RegExp(`(?:^|[^\\w-])(?:${[...DOWNLOADERS, ...MODEL_PROGRAMS].map((w) => w.replace(/[^\w-]/g, '\\$&')).join('|')})(?:\\s|$)`, 'i');
 const BRINGS_SOURCE = new WeakMap<readonly string[], boolean>();
 function bringsSource(words: readonly string[]): boolean {
   let known = BRINGS_SOURCE.get(words);
@@ -308,11 +308,19 @@ function bringsSource(words: readonly string[]): boolean {
 /** Programs that read no input */
 const NO_INPUT: ReadonlySet<string> = new Set(['echo', 'printf', 'ls', 'pwd', 'date', 'true']);
 
-/** Whether `$(…)` or `<(…)` writes text from the internet. Many commands can share one, so it is looked up once. */
-const WRITES_DOWNLOAD = new WeakMap<object, boolean>();
-function writesDownload(made: ReadonlyArray<readonly string[]>): boolean {
-  let known = WRITES_DOWNLOAD.get(made);
-  if (known === undefined) WRITES_DOWNLOAD.set(made, known = made.some(bringsSource));
+/** What `$(…)` or `<(…)` writes: text from the internet, or what it reads itself. Many commands can share one, so it is looked up once. */
+const WRITTEN = new WeakMap<object, { download: boolean; input: boolean; typed: boolean }>();
+function writtenBy(made: ReadonlyArray<readonly string[]>): { download: boolean; input: boolean; typed: boolean } {
+  let known = WRITTEN.get(made);
+  if (known === undefined) {
+    const passes = (words: readonly string[], typed: boolean): boolean => {
+      const name = base(words[0] ?? '');
+      const files = name === 'cat' ? filesOfCat(words) : undefined;
+      return files ? files.input || (!typed && files.maybe) : typed ? name === 'cat' || name === 'tee' : words.length > 0 && !NO_INPUT.has(name);
+    };
+    known = { download: made.some(bringsSource), input: made.some((w) => passes(w, false)), typed: made.some((w) => passes(w, true)) };
+    WRITTEN.set(made, known);
+  }
   return known;
 }
 
@@ -321,8 +329,14 @@ function inputOf({ pipedFrom, pipeStdin, stdin }: Pick<ListedCommand, 'pipedFrom
   let typed = true;
   let downloaded = false;
   const redirected = (from: readonly InputSource[] = []) => from.forEach((f) => {
-    if (typeof f !== 'string' || (f !== MAYBE_TTY && !mayBeStdin(f))) downloaded = typeof f !== 'string' && writesDownload(f);
-    typed = f === MAYBE_TTY || (typeof f === 'string' && isTty(f));
+    if (typeof f !== 'string') {
+      const written = writtenBy(f);
+      downloaded = written.download || (downloaded && written.input);
+      typed = typed && written.typed;
+    } else {
+      if (f !== MAYBE_TTY && !mayBeStdin(f)) downloaded = false;
+      typed = f === MAYBE_TTY || isTty(f);
+    }
   });
   pipedFrom?.forEach((p, i) => {
     redirected(pipeStdin?.[i]);
