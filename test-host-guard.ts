@@ -325,6 +325,20 @@ async function testLive(): Promise<void> {
     fs.renameSync(folder2, `${folder2}-x`); fs.renameSync(`${folder2}-x`, folder2);
     assert(await wait(() => messages('trap').some((x) => x['file'] === traps[2]), 60), 'so does renaming its folder');
 
+    // A touch at any moment after another one, also just when the watch ends. Each by its own program, so that each is its own alarm.
+    const touch = (file: string): string => { const r = spawnSync(process.execPath, ['-e', 'process.stdout.write(String(process.pid)); require("fs").readFileSync(process.argv[1])', file], { encoding: 'utf8' }); return r.stdout; };
+    const alarm = (pid: string): (() => boolean) => () => messages('trap').some((x) => String(x['pid']) === pid);
+    const late: string[] = [];
+    for (let pause = 0; pause <= 2_000; pause += 200) {
+      const first = await wait(alarm(touch(traps[0]!)), 45);
+      await new Promise((r) => setTimeout(r, pause));
+      const start = Date.now();
+      const second = await wait(alarm(touch(traps[2]!)), 45);
+      process.stdout.write(`    touch after ${pause} ms: ${second ? `alarm after ${Date.now() - start} ms` : 'no alarm'}\n`);
+      if (!first || !second) late.push(String(pause));
+    }
+    assert(late.length === 0, 'a touch soon after another one raises its own alarm', late.join(', '));
+
     fs.writeFileSync(watched, 'two');
     read("$s = New-Object -ComObject 'Schedule.Service'; $s.Connect(); [void]$s.GetFolder('\\Network-AI Guard').GetTask('Check').Run($null)");
     assert(await wait(() => messages('instructions').some((x) => JSON.stringify(x).includes('AGENTS.md')), 60), 'a changed instruction file gives a message');
