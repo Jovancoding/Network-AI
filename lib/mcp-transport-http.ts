@@ -32,7 +32,7 @@ import { McpCombinedBridge } from './mcp-transport-sse';
 import { isLoopbackHost } from './http-guards';
 import { isAsiEnforcing } from './asi/config';
 import { PACKAGE_VERSION } from './package-version';
-import { handleWithIdentity, McpIdentityRegistry } from './mcp-identity';
+import { handleWithIdentity, isMcpNotification, McpIdentityRegistry } from './mcp-identity';
 import type { McpAgentCredential, McpAgentIdentity, McpCaller } from './mcp-identity';
 import { bearerToken, createHardenedServer, matchesSecret, parseJsonObject, parseRequestTarget, readRequestBody, RequestBodyTooLargeError, secretDigest } from './server-guards';
 
@@ -345,6 +345,7 @@ export class McpStreamableServer {
     void readRequestBody(req, 4 * 1024 * 1024).then(async (raw) => {
       try {
         const rpc = parseJsonObject(raw.toString('utf8')) as unknown as McpJsonRpcRequest;
+        if (isMcpNotification(rpc)) { res.writeHead(202); res.end(); return; }
 
         if (acceptsSse) {
           // Streamable HTTP: respond with SSE stream so the server can push

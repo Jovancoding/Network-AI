@@ -147,7 +147,8 @@ class CommandReader {
         if (end) docs.push({ end, target: current });
         this.i = Math.max(at - 1, this.i + 1);
       } else if (c === '\n') {
-        endCommand(false);
+        // After `|` the command goes on in the next line.
+        if (inWord || !current.piped || current.words.length > 0 || current.targets.length > 0) endCommand(false);
         for (const doc of docs.splice(0)) this.readDocument(doc);
       } else if (c === '#' && !inWord) {
         const stop = text.indexOf('\n', this.i);
@@ -397,6 +398,8 @@ export interface ListedCommand {
   sources?: string[];
   /** The programs in front of it in the same pipe, first one first */
   pipedFrom?: string[][];
+  /** It gets its input in the command line, as a here-document or here-string */
+  hasInput?: true;
   /** Commands inside commands went too deep to be followed */
   tooDeep?: true;
 }
@@ -414,7 +417,7 @@ export function listCommands(text: string, options: Pick<DestructiveCommandOptio
     // A pipe can be long: the last 20 programs are enough, and the time stays linear.
     const pipedFrom: string[][] = [];
     for (let at = i; commands[at].piped && at > 0 && pipedFrom.length < 20; at--) pipedFrom.unshift(unwrap(commands[at - 1].words));
-    const listed: ListedCommand[] = [{ words: c.words, program, targets: c.targets, ...(c.sources ? { sources: c.sources } : {}), ...(pipedFrom.length > 0 ? { pipedFrom } : {}) }];
+    const listed: ListedCommand[] = [{ words: c.words, program, targets: c.targets, ...(c.sources ? { sources: c.sources } : {}), ...(pipedFrom.length > 0 ? { pipedFrom } : {}), ...(c.input !== '' ? { hasInput: true as const } : {}) }];
     if (['bash', 'sh', 'zsh', 'dash', 'ksh'].includes(name)) {
       const at = args.findIndex((a) => /^-[a-z]*c$/i.test(a));
       const piped = c.piped ? commands[i - 1] : undefined;

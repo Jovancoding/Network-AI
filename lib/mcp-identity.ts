@@ -159,6 +159,15 @@ export function filterMcpToolList(request: McpJsonRpcRequest, response: McpJsonR
   return { ...response, result: { ...result, tools: (result.tools as { name?: unknown }[]).filter((t) => allowed.includes(String(t?.name))) } };
 }
 
+/**
+ * Whether a message only tells the server something, such as
+ * `notifications/initialized`. It must not be answered: Gemini CLI closes the
+ * connection when it gets an answer without an id.
+ */
+export function isMcpNotification(message: McpJsonRpcRequest): boolean {
+  return message?.jsonrpc === '2.0' && (message.id === undefined) && typeof message.method === 'string' && message.method.startsWith('notifications/');
+}
+
 /** Bind a request, pass it to `handle`, and filter the answer. Without an identity the request passes unchanged. */
 export async function handleWithIdentity(
   request: McpJsonRpcRequest,

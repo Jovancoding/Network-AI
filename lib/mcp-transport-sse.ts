@@ -45,7 +45,7 @@ import type { ProofGate } from './asi/proof-gate';
 import type { FormalProof } from './asi/types';
 import { isAsiEnforcing } from './asi/config';
 import { PACKAGE_VERSION } from './package-version';
-import { handleWithIdentity, McpIdentityRegistry } from './mcp-identity';
+import { handleWithIdentity, isMcpNotification, McpIdentityRegistry } from './mcp-identity';
 import type { McpAgentCredential, McpAgentIdentity, McpCaller } from './mcp-identity';
 import { bearerToken, createHardenedServer, matchesSecret, parseJsonObject, parseRequestTarget, readRequestBody, RequestBodyTooLargeError, secretDigest } from './server-guards';
 
@@ -507,6 +507,7 @@ export class McpSseServer {
     void readRequestBody(req, 4 * 1024 * 1024).then(async (raw) => {
       try {
         const rpc = parseJsonObject(raw.toString('utf8')) as unknown as McpJsonRpcRequest;
+        if (isMcpNotification(rpc)) { res.writeHead(202); res.end(); return; }
         const response = await handleWithIdentity(rpc, identity, (r, caller) => this._bridge.handleRPC(r, caller));
         res.writeHead(200, { 'Content-Type': 'application/json' });
         res.end(JSON.stringify(response));
