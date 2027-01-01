@@ -17,6 +17,24 @@ import { readOptions, readRunner, SUDO_RULES } from './command-options';
 /** What an input comes from: a file, `<<` for a text in the command line, or the programs of `$(…)` and `<(…)` that write it. */
 export type InputSource = string | ReadonlyArray<readonly string[]>;
 
+/** After `exec < /dev/tty`, which may sit behind `&&` or `if`: the input is as before, or the terminal. */
+export const MAYBE_TTY = '?/dev/tty';
+
+/** What counts after more redirections: the last source, and maybe {@link MAYBE_TTY}. `<&0` and `< /dev/stdin` change nothing. */
+function redirect(before: readonly InputSource[], more: readonly InputSource[]): readonly InputSource[] {
+  return more.reduce<readonly InputSource[]>((now, source) => {
+    if (source === MAYBE_TTY) return now.includes(source) ? now : [...now, source];
+    return typeof source === 'string' && /^(?:&?0|\/dev\/(?:stdin|fd\/0)|\/proc\/self\/fd\/0)$/.test(source) ? now : [source];
+  }, before);
+}
+
+/** `(…)` or `{ …; }` */
+interface Group {
+  parent?: Group;
+  /** What its commands read if they do not say otherwise */
+  stdin: readonly InputSource[];
+}
+
 /** One simple command: its words without quotes, and whether it reads from a pipe. */
 interface SimpleCommand {
   words: string[];
@@ -27,8 +45,9 @@ interface SimpleCommand {
   targets: string[];
   /** Files that `<` reads */
   sources?: string[];
-  /** What its input is taken from, in this order */
-  stdin?: InputSource[];
+  /** What its input is taken from */
+  stdin?: readonly InputSource[];
+  group?: Group;
 }
 
 /** Commands inside commands (`bash -c "…"`, `$(…)`) are followed this deep. */
@@ -50,13 +69,18 @@ class CommandReader {
   readonly commands: SimpleCommand[] = [];
   private i = 0;
   private noBrackets = false;
-  /** What `exec < file` gives to the commands after it */
-  private execInput: InputSource[] | undefined;
-  /** Commands that got the input of a group so far. Limited, so that the time stays linear. */
-  private inGroups = 0;
+  private readonly groups: Group[] = [];
+  private group: Group | undefined;
+  /** `exec < /dev/tty` came before */
+  private afterExec = false;
 
   constructor(private readonly text: string, private readonly powershell: boolean) {
     this.read(0);
+    // A group comes after the one around it.
+    for (const group of this.groups) group.stdin = redirect(group.parent?.stdin ?? [], group.stdin);
+    for (const command of this.commands) {
+      if (command.group && !command.piped) command.stdin = redirect(command.group.stdin, command.stdin ?? []);
+    }
   }
 
   /** Read up to the end, or inside `$(…)` up to its closing bracket. */
@@ -74,9 +98,9 @@ class CommandReader {
     // Where the commands inside the target of `<` start, as in `bash < <(…)`
     let madeFrom = 0;
     // Open brackets, and the group that was just closed
-    const groups: Array<{ from: number; exec: InputSource[] | undefined }> = [];
-    let closed: { from: number; to: number } | undefined;
-    const execBefore = this.execInput;
+    const open: Array<{ group: Group; afterExec: boolean }> = [];
+    let closed: Group | undefined;
+    const { group: groupBefore, afterExec: execBefore } = this;
     const readChannel = () => {
       channel = /^\d{1,4}$/.test(word) ? word : '0';
       if (channel === word) { word = ''; inWord = false; }
@@ -93,8 +117,8 @@ class CommandReader {
           if (isInput) current.input += word;
           else if (!writes) (current.sources ??= []).push(word);
           if (!writes && channel === '0') {
-            const made = this.commands.slice(madeFrom).slice(-100).map((c) => unwrap(c.words));
-            (current.stdin ??= []).push(made.length > 0 ? made : isInput ? '<<' : word);
+            const made = this.commands.slice(madeFrom).map((c) => unwrap(c.words));
+            current.stdin = redirect(current.stdin ?? [], [made.length > 0 ? made : isInput ? '<<' : word]);
           }
           isInput = false;
         }
@@ -107,14 +131,10 @@ class CommandReader {
       endWord();
       isTarget = false;
       const { words, stdin } = current;
-      if (words.length === 0 && stdin && closed !== undefined) {
-        // `(bash) < file`: the input of every command in the group that is not behind a pipe in it
-        for (let at = Math.max(closed.from, closed.to - 1000); at < closed.to && this.inGroups < 20_000; at++, this.inGroups++) {
-          const inside = this.commands[at];
-          if (at === closed.from || !inside.piped) inside.stdin = [...stdin.slice(-20), ...(inside.stdin ?? []).slice(-20)];
-        }
-      } else if (words.length === 1 && words[0] === 'exec' && stdin && !piped && !current.piped) this.execInput = [...(this.execInput ?? []), ...stdin].slice(-20);
-      else if (this.execInput && words.length > 0 && !current.piped) current.stdin = [...this.execInput, ...(stdin ?? [])];
+      if (words.length === 0 && stdin && closed) closed.stdin = stdin;
+      else if (words.at(-1) === 'exec' && stdin?.includes('/dev/tty')) this.afterExec = true;
+      else if (this.afterExec && !current.piped) current.stdin = redirect([MAYBE_TTY], stdin ?? []);
+      if (this.group) current.group = this.group;
       closed = undefined;
       if (current.words.length > 0 || current.targets.length > 0) this.commands.push(current);
       current = { words: [], piped, input: '', targets: [] };
@@ -185,7 +205,7 @@ class CommandReader {
         while (at < text.length && !/[\s;&|<>()]/.test(text[at])) at++;
         const end = text.slice(from, at).replace(/['"\\]/g, '');
         if (end) docs.push({ end, target: current });
-        if (end && channel === '0') (current.stdin ??= []).push('<<');
+        if (end && channel === '0') current.stdin = ['<<'];
         this.i = Math.max(at - 1, this.i + 1);
       } else if (c === '\n') {
         // After `|` the command goes on in the next line.
@@ -210,12 +230,18 @@ class CommandReader {
         if (c === '(') brackets++;
         if (c === ')') brackets--;
         endCommand(false);
-        if (c === '(' || c === '{') groups.push({ from: this.commands.length, exec: this.execInput });
-        else if (c === ')' || c === '}') {
-          const group = groups.pop();
-          closed = group && { from: group.from, to: this.commands.length };
-          // `exec` in `(…)` counts only there.
-          if (group && c === ')') this.execInput = group.exec;
+        if (c === '(' || c === '{') {
+          this.group = { ...(this.group ? { parent: this.group } : {}), stdin: [] };
+          this.groups.push(this.group);
+          open.push({ group: this.group, afterExec: this.afterExec });
+        } else if (c === ')' || c === '}') {
+          const last = open.pop();
+          if (last) {
+            closed = last.group;
+            this.group = closed.parent;
+            // `exec` in `(…)` counts only there.
+            if (c === ')') this.afterExec = last.afterExec;
+          }
         }
       } else if (/\s/.test(c)) {
         endWord();
@@ -224,7 +250,8 @@ class CommandReader {
       }
     }
     endCommand(false);
-    this.execInput = execBefore;
+    this.group = groupBefore;
+    this.afterExec = execBefore;
   }
 
   /** Text in double quotes. Leaves the position at the closing quote. */
@@ -454,9 +481,9 @@ export interface ListedCommand {
   /** The programs in front of it in the same pipe, first one first. `xargs` stays in front of its program. */
   pipedFrom?: string[][];
   /** What the input is taken from with `<`, in this order. `<<` stands for a text in the command line. */
-  stdin?: InputSource[];
+  stdin?: readonly InputSource[];
   /** The same for each program in `pipedFrom` */
-  pipeStdin?: InputSource[][];
+  pipeStdin?: Array<readonly InputSource[]>;
   /** Commands inside commands went too deep to be followed */
   tooDeep?: true;
 }
@@ -473,7 +500,7 @@ export function listCommands(text: string, options: Pick<DestructiveCommandOptio
     const inner = (script: string, shell = options.shell): ListedCommand[] => (script === '' ? [] : listCommands(script, { shell }, depth + 1));
     // A pipe can be long: the last 20 programs are enough, and the time stays linear.
     const pipedFrom: string[][] = [];
-    const pipeStdin: InputSource[][] = [];
+    const pipeStdin: Array<readonly InputSource[]> = [];
     for (let at = i; commands[at].piped && at > 0 && pipedFrom.length < 20; at--) {
       const before = unwrap(commands[at - 1].words);
       // `xargs echo` passes on what it reads, `echo` does not.
@@ -482,10 +509,10 @@ export function listCommands(text: string, options: Pick<DestructiveCommandOptio
       pipeStdin.unshift(commands[at - 1].stdin ?? []);
     }
     // Commands inside get the input of the outer one, in a pipe the first of them.
-    const own = (c.stdin ?? []).slice(-20);
+    const own = c.stdin ?? [];
     const withInput = (commands: ListedCommand[]): ListedCommand[] => (pipedFrom.length === 0 && own.length === 0 ? commands : commands.map((x) => {
       const [first, ...others] = [...(x.pipeStdin ?? []), x.stdin ?? []];
-      const stdins = [...pipeStdin, own.length === 0 ? first : first.length === 0 ? own : [...own, ...first.slice(-20)], ...others];
+      const stdins = [...pipeStdin, redirect(own, first), ...others];
       const programs = [...pipedFrom, ...(x.pipedFrom ?? [])];
       return { ...x, ...(programs.length > 0 ? { pipedFrom: programs, pipeStdin: stdins.slice(0, -1) } : {}), stdin: stdins.at(-1)! };
     }));

@@ -12,7 +12,7 @@
  */
 
 import { readOptions, readRunner, SUDO_RULES, type OptionRules } from './command-options';
-import { listCommands, type InputSource, type ListedCommand } from './destructive-commands';
+import { listCommands, MAYBE_TTY, type InputSource, type ListedCommand } from './destructive-commands';
 import { agentOf, base, changedPaths, patchedPaths } from './hook-tripwires';
 
 /** Each kind can be allowed on its own (`allowRiskyCommands`, `--allow-risky`). */
@@ -158,7 +158,7 @@ function kindOf(command: ListedCommand, all: readonly ListedCommand[]): RiskyKin
 
   // Text from the internet or from a model, run at once
   const interprets = INTERPRETERS.has(name.replace(/^(python|perl|ruby|php)[\d.]+$/, '$1'));
-  const isDownloaded = inputOf(command) === 'downloaded';
+  const isDownloaded = inputOf(command).downloaded;
   if (interprets && isDownloaded && runsInput(name, args)) return 'download-and-run';
   if (start[0] === 'xargs' && SHELLS.has(name) && isDownloaded) return 'download-and-run';
   // `curl … | sudo -s` and `| su`
@@ -269,7 +269,7 @@ function filesOfCat(program: readonly string[]): { tty: boolean; input: boolean 
   let known = CAT_FILES.get(program);
   if (known === undefined) {
     const files = program.slice(1).filter((a) => a === '-' || !a.startsWith('-'));
-    known = files.length === 0 ? { none: true } : { tty: files.some(isTty), input: files.some((f) => TERMINAL_RE.test(f)) };
+    known = files.length === 0 ? { none: true } : { tty: files.some(isTty), input: files.some((f) => !isTty(f) && TERMINAL_RE.test(f)) };
     CAT_FILES.set(program, known);
   }
   return 'none' in known ? undefined : known;
@@ -296,22 +296,33 @@ const isSource = (words: readonly string[]): boolean => DOWNLOADERS.has(base(wor
 /** Programs that read no input */
 const NO_INPUT: ReadonlySet<string> = new Set(['echo', 'printf', 'ls', 'pwd', 'date', 'true']);
 
-/** What a program reads: what is typed, text from the internet or a model, or something else. It goes through the pipe in front of the program, as in `cat | bash` and `cat a.sh - | bash`, and comes with `<`. */
-function inputOf({ pipedFrom, pipeStdin, stdin }: Pick<ListedCommand, 'pipedFrom' | 'pipeStdin' | 'stdin'>): 'typed' | 'downloaded' | 'other' {
-  type Input = ReturnType<typeof inputOf>;
-  // `<` counts more than the pipe, and the last one counts. `<&0` and `< /dev/stdin` change nothing.
-  const redirected = (input: Input, from: readonly InputSource[] = []): Input => from.reduce<Input>((now, f) => (typeof f !== 'string' ? (f.some(isSource) ? 'downloaded' : 'other') : isTty(f) ? 'typed' : f !== '-' && TERMINAL_RE.test(f) ? now : 'other'), input);
-  let input: Input = 'typed';
+/** Whether `$(…)` or `<(…)` writes text from the internet. Many commands can share one, so it is looked up once. */
+const WRITES_DOWNLOAD = new WeakMap<object, boolean>();
+function writesDownload(made: ReadonlyArray<readonly string[]>): boolean {
+  let known = WRITES_DOWNLOAD.get(made);
+  if (known === undefined) WRITES_DOWNLOAD.set(made, known = made.some(isSource));
+  return known;
+}
+
+/** What a program may read: what is typed, and text from the internet or a model. It goes through the pipe in front of the program, as in `cat | bash` and `cat a.sh - | bash`, and comes with `<`. */
+function inputOf({ pipedFrom, pipeStdin, stdin }: Pick<ListedCommand, 'pipedFrom' | 'pipeStdin' | 'stdin'>): { typed: boolean; downloaded: boolean } {
+  let typed = true;
+  let downloaded = false;
+  const redirected = (from: readonly InputSource[] = []) => from.forEach((f) => {
+    if (f !== MAYBE_TTY) downloaded = typeof f !== 'string' && writesDownload(f);
+    typed = f === MAYBE_TTY || (typeof f === 'string' && isTty(f));
+  });
   pipedFrom?.forEach((p, i) => {
-    input = redirected(input, pipeStdin?.[i]);
+    redirected(pipeStdin?.[i]);
     const name = base(p[0] ?? '');
     const files = name === 'cat' ? filesOfCat(p) : undefined;
-    if (files !== undefined) input = files.tty ? 'typed' : files.input ? input : 'other';
-    else if (isSource(name === 'xargs' ? p.slice(1) : p)) input = 'downloaded';
+    const source = isSource(name === 'xargs' ? p.slice(1) : p);
+    typed = files ? files.tty || (files.input && typed) : typed && !source && (name === 'cat' || name === 'tee');
     // Other programs, such as `grep`, change a downloaded text, but it still is one.
-    else if (NO_INPUT.has(name) || (input === 'typed' && name !== 'cat' && name !== 'tee')) input = 'other';
+    downloaded = source || (downloaded && (files ? files.input : !NO_INPUT.has(name)));
   });
-  return redirected(input, stdin);
+  redirected(stdin);
+  return { typed, downloaded };
 }
 
 /** Whether the script of a program is the terminal. */
@@ -328,7 +339,7 @@ function readsTty(program: readonly string[]): boolean {
 function opensShell(command: Omit<ListedCommand, 'targets' | 'tooDeep'>, depth = 0): boolean {
   const { program, words } = command;
   // `bash /dev/tty` reads the terminal whatever its input is.
-  if (inputOf(command) !== 'typed' && !readsTty(program)) return false;
+  if (!inputOf(command).typed && !readsTty(program)) return false;
   const start = words.filter((w) => !/^\w+\+?=/.test(w));
   // Words in front of the program, such as `if` and `sudo`; without a program, all of them
   const front = start.slice(0, start.length - program.length).map(base);
