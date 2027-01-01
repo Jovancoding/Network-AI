@@ -20,11 +20,15 @@ export type InputSource = string | ReadonlyArray<readonly string[]>;
 /** After `exec < /dev/tty`, which may sit behind `&&` or `if`: the input is as before, or the terminal. */
 export const MAYBE_TTY = '?/dev/tty';
 
-/** What counts after more redirections: the last source, and maybe {@link MAYBE_TTY}. `<&0` and `< /dev/stdin` change nothing. */
+/** Whether a name may stand for `/dev/stdin`, such as `"$input"`, `/dev/std*`, `/proc/$$/fd/0`, or the 3 of `<&3`. */
+export const mayBeStdin = (file: string): boolean => /[$*?[{]|^\d+$|(?:^|\/)(?:dev|proc)\//.test(file) && file !== '/dev/null' && file !== '/dev/tty' && file !== MAYBE_TTY;
+
+/** What counts after more redirections: the last source, the one before it if the last {@link mayBeStdin}, and maybe {@link MAYBE_TTY}. `<&0` and `< /dev/stdin` change nothing. */
 function redirect(before: readonly InputSource[], more: readonly InputSource[]): readonly InputSource[] {
   return more.reduce<readonly InputSource[]>((now, source) => {
     if (source === MAYBE_TTY) return now.includes(source) ? now : [...now, source];
-    return typeof source === 'string' && /^(?:&?0|\/dev\/(?:stdin|fd\/0)|\/proc\/self\/fd\/0)$/.test(source) ? now : [source];
+    if (typeof source === 'string' && /^(?:&?0|\/dev\/(?:stdin|fd\/0)|\/proc\/self\/fd\/0)$/.test(source)) return now;
+    return typeof source === 'string' && mayBeStdin(source) ? [...now.filter((s) => s !== MAYBE_TTY && (typeof s !== 'string' || !mayBeStdin(s))), source] : [source];
   }, before);
 }
 

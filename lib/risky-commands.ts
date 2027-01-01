@@ -12,7 +12,7 @@
  */
 
 import { readOptions, readRunner, SUDO_RULES, type OptionRules } from './command-options';
-import { listCommands, MAYBE_TTY, type InputSource, type ListedCommand } from './destructive-commands';
+import { listCommands, mayBeStdin, MAYBE_TTY, type InputSource, type ListedCommand } from './destructive-commands';
 import { agentOf, base, changedPaths, patchedPaths } from './hook-tripwires';
 
 /** Each kind can be allowed on its own (`allowRiskyCommands`, `--allow-risky`). */
@@ -264,12 +264,12 @@ const textOpensShell = (text: string, depth: number): boolean => depth > 5 || li
 const isTty = (file: string): boolean => file === '/dev/tty';
 
 /** Whether `cat` reads the terminal or its input beside other files, or `undefined` without files. Many commands can share one pipe, so it is looked up once. */
-const CAT_FILES = new WeakMap<readonly string[], { tty: boolean; input: boolean } | { none: true }>();
-function filesOfCat(program: readonly string[]): { tty: boolean; input: boolean } | undefined {
+const CAT_FILES = new WeakMap<readonly string[], { tty: boolean; input: boolean; maybe: boolean } | { none: true }>();
+function filesOfCat(program: readonly string[]): { tty: boolean; input: boolean; maybe: boolean } | undefined {
   let known = CAT_FILES.get(program);
   if (known === undefined) {
     const files = program.slice(1).filter((a) => a === '-' || !a.startsWith('-'));
-    known = files.length === 0 ? { none: true } : { tty: files.some(isTty), input: files.some((f) => !isTty(f) && TERMINAL_RE.test(f)) };
+    known = files.length === 0 ? { none: true } : { tty: files.some(isTty), input: files.some((f) => !isTty(f) && TERMINAL_RE.test(f)), maybe: files.some(mayBeStdin) };
     CAT_FILES.set(program, known);
   }
   return 'none' in known ? undefined : known;
@@ -309,7 +309,7 @@ function inputOf({ pipedFrom, pipeStdin, stdin }: Pick<ListedCommand, 'pipedFrom
   let typed = true;
   let downloaded = false;
   const redirected = (from: readonly InputSource[] = []) => from.forEach((f) => {
-    if (f !== MAYBE_TTY) downloaded = typeof f !== 'string' && writesDownload(f);
+    if (typeof f !== 'string' || (f !== MAYBE_TTY && !mayBeStdin(f))) downloaded = typeof f !== 'string' && writesDownload(f);
     typed = f === MAYBE_TTY || (typeof f === 'string' && isTty(f));
   });
   pipedFrom?.forEach((p, i) => {
@@ -319,7 +319,7 @@ function inputOf({ pipedFrom, pipeStdin, stdin }: Pick<ListedCommand, 'pipedFrom
     const source = isSource(name === 'xargs' ? p.slice(1) : p);
     typed = files ? files.tty || (files.input && typed) : typed && !source && (name === 'cat' || name === 'tee');
     // Other programs, such as `grep`, change a downloaded text, but it still is one.
-    downloaded = source || (downloaded && (files ? files.input : !NO_INPUT.has(name)));
+    downloaded = source || (downloaded && (files ? files.input || files.maybe : !NO_INPUT.has(name)));
   });
   redirected(stdin);
   return { typed, downloaded };
