@@ -57,7 +57,7 @@ import { PersonMcpTools } from '../lib/mcp-tools-person';
 import { EscalationClient } from '../lib/governance/escalation-server';
 import { ProcessLock } from '../lib/governance/process-lock';
 import { PACKAGE_VERSION } from '../lib/package-version';
-import { handleWithIdentity, loadMcpAgents, mcpAgentIdentity } from '../lib/mcp-identity';
+import { handleWithIdentity, isMcpNotification, loadMcpAgents, mcpAgentIdentity } from '../lib/mcp-identity';
 import type { McpAgentCredential, McpAgentIdentity } from '../lib/mcp-identity';
 import { InfluenceFileInUseError, McpInfluence, startInfluenceServer, type InfluenceEvent, type McpInfluenceOptions } from '../lib/mcp-influence';
 import type { LineageEntry } from '../lib/governance/lineage';
@@ -270,6 +270,8 @@ async function runStdio(combined: McpCombinedBridge, identity: McpAgentIdentity 
 
     // Response to a server-initiated request (elicitation)? Consume it.
     if (elicitation.handleMessage(request)) return;
+
+    if (isMcpNotification(request)) return;
 
     const response = await handleWithIdentity(request, identity, (r, caller) => combined.handleRPC(r, caller));
     process.stdout.write(JSON.stringify(response) + '\n');

@@ -5,6 +5,19 @@ All notable changes to Network-AI will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+The checks of 12.0.0 were tried inside Codex 0.180.0 and Gemini CLI 0.74.1. Most worked as described. These did not:
+
+### Fixed
+- `curl ... |` with the `bash` in the next line counts as running text from the internet.
+- **Gemini CLI could not use the tools of `network-ai-server`.** The server answered a message that must not be answered, and Gemini CLI then closed the connection. The HTTP servers now answer such a message with status 202 and no text.
+- **Codex: what an agent types into an open shell was not checked**, because Codex does not show it to a hook. In enforce mode, the hook now refuses the usual ways to open a shell, or a program such as `python3` or `node` without a script. `--allow-risky open-shell` allows it. Other programs that take commands, such as `ssh` or `docker exec`, are not noticed.
+- **After a warning about an attack, the agent could not use `tell_person`** to report it. Now it can, in all three programs.
+- **Gemini CLI: a search that names a file with keys**, such as `.env`, was not noticed in enforce mode.
+- Gemini CLI: after a warning, searches, tools of MCP servers whose name says that they only read (`get_...`, `list_...`), and the end of a helper's work were refused as well. They go on now.
+- When an agent touches a decoy, Codex and Gemini CLI showed it which one. Now only you see that.
+
 ## [12.0.0] - 2026-12-30
 
 Agents get fewer ways around the hook, programs that agents start no longer see your secret keys, and an agent can tell a person that something is wrong. Some defaults are stricter, so read the next part first. That is also why this is a new major version.

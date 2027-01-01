@@ -15,7 +15,7 @@ import { listCommands, type ListedCommand } from './destructive-commands';
 import { agentOf, base, changedPaths, patchedPaths } from './hook-tripwires';
 
 /** Each kind can be allowed on its own (`allowRiskyCommands`, `--allow-risky`). */
-export const RISKY_KINDS = ['hide-traces', 'skip-checks', 'stop-security', 'keeps-running', 'download-and-run', 'read-keys', 'tunnel', 'change-ci'] as const;
+export const RISKY_KINDS = ['hide-traces', 'skip-checks', 'stop-security', 'keeps-running', 'download-and-run', 'read-keys', 'tunnel', 'change-ci', 'open-shell'] as const;
 export type RiskyKind = (typeof RISKY_KINDS)[number];
 
 /** What a person is told */
@@ -28,6 +28,7 @@ export const RISKY_REASONS: Readonly<Record<RiskyKind, string>> = {
   'read-keys': 'reads a file or a store with keys or passwords',
   tunnel: 'can open a way from the internet into this computer, or hide where a connection comes from',
   'change-ci': 'changes what your build server runs',
+  'open-shell': 'opens a shell or another program that takes commands later, and those are not checked',
 };
 
 // ── Paths ────────────────────────────────────────────────────────────────────
@@ -236,16 +237,87 @@ function savedFiles({ program, targets }: ListedCommand): string[] {
 const SQL_RE = /\b(?:disable\s+trigger|drop\s+trigger|session_replication_role\s*(?:=|to)\s*'?replica|(?:delete\s+from|truncate(?:\s+table)?|drop\s+table(?:\s+if\s+exists)?)\s+["'`[]?(?:\w{1,60}\.)?["'`[]?\w{0,60}audit\w{0,60})/i;
 const SQL_PROGRAMS: ReadonlySet<string> = new Set(['psql', 'mysql', 'mariadb', 'sqlite3', 'sqlcmd', 'sqlplus', 'invoke-sqlcmd', 'cockroach', 'clickhouse-client', 'duckdb']);
 
-/** What a person should look at in a command, or `null`. The kinds in `allowed` do not count. */
-export function riskyCommand(command: string, options: { shell?: 'bash' | 'powershell'; allowed?: readonly RiskyKind[] } = {}): RiskyKind | null {
+/** Input that is the terminal, also when it is written like a file. */
+const TERMINAL_RE = /^(?:-|&?0|\/dev\/(?:tty|stdin|fd\/0)|\/proc\/self\/fd\/0)$/;
+
+/** Options that take the next word, for the programs of {@link opensShell}. */
+const VALUE_OPTIONS: Readonly<Record<string, RegExp>> = {
+  shell: /^(?:[-+][oO]|--rcfile|--init-file)$/, python: /^-[a-zA-Z]*[WX]$/, powershell: /^-(?:ex\w*|ep|w\w*|v\w+|o\w*|inp\w*|config\w*|settings\w*)$/i, node: /^(?:-r|--require|--import|-C|--conditions|--env-file)$/, sudo: /^-[a-zA-Z]*[ughpCTURD]$/,
+};
+
+/** The options in front of a script, and the script. */
+function ownOptions(args: readonly string[], withValue?: RegExp): { options: string[]; script: string | undefined; rest: string[] } {
+  const options: string[] = [];
+  for (let i = 0; i < args.length; i++) {
+    if (!/^[-+]./.test(args[i])) return { options, script: args[i], rest: args.slice(i + 1) };
+    options.push(args[i]);
+    if (withValue?.test(args[i])) i++;
+  }
+  return { options, script: undefined, rest: [] };
+}
+
+/** Whether a command opens a program that waits for more commands, such as `bash` or `python3` without a script. */
+function opensShell({ program, words, pipedFrom, sources, hasInput }: Pick<ListedCommand, 'program' | 'words' | 'pipedFrom' | 'sources' | 'hasInput'>): boolean {
+  // `cat | bash` passes on what is typed.
+  const typed = pipedFrom?.every((p) => base(p[0] ?? '') === 'cat' && p.slice(1).every((a) => a.startsWith('-'))) ?? true;
+  if (!typed || hasInput || sources?.some((s) => !TERMINAL_RE.test(s))) return false;
+  const start = words.filter((w) => !/^\w+\+?=/.test(w));
+  // Words in front of the program, such as `if` and `sudo`; without a program, all of them
+  const front = start.slice(0, start.length - program.length).map(base);
+  // `command -v python3` only looks for it, and `xargs` adds what is missing.
+  if (front.some((w, i) => w === 'command' && /^-[a-z]*v/.test(front[i + 1] ?? '')) || front.includes('xargs')) return false;
+  const sudo = front.indexOf('sudo');
+  if (sudo >= 0) {
+    const { options, script } = ownOptions(start.slice(sudo + 1), VALUE_OPTIONS['sudo']);
+    if (script === undefined) return options.some((o) => /^(?:-[a-zA-Z]*[is][a-zA-Z]*|--login|--shell)$/.test(o));
+  }
+  const name = base(program[0] ?? '');
+  const args = program.slice(1);
+  const own = (kind?: string) => {
+    const { options, script, rest } = ownOptions(args, kind === undefined ? undefined : VALUE_OPTIONS[kind]);
+    return { options, rest, script, bare: script === undefined || TERMINAL_RE.test(script), has: (re: RegExp) => options.some((o) => re.test(o)) };
+  };
+  if (/^(?:bash|sh|zsh|dash|ksh|fish|tcsh|csh|ash)$/.test(name) || /^\$(?:SHELL)?$/i.test(program[0] ?? '') && args.length === 0 && /\$SHELL$/.test(start.at(-1) ?? '')) {
+    const { bare, has } = own('shell');
+    return !has(/^(?:-[a-zA-Z]*c|--command(?:=.*)?|--version|--help)$/) && (bare || has(/^-[a-zA-Z]*s$/));
+  }
+  if (name === 'cmd') return args.some((a) => /^\/k/i.test(a)) || (args.every((a) => /^\/[a-z]/i.test(a)) && !args.some((a) => /^\/[c?]/i.test(a)));
+  if (/^(?:powershell|pwsh)$/.test(name)) {
+    const { bare, has } = own('powershell');
+    return has(/^-noe/i) || (bare && !has(/^-(?:c\w*|f\w*|e|ec|en\w*|v|version|h|help|\?)$/i));
+  }
+  if (/^(?:i?python[\d.]*|py)$/.test(name)) {
+    const { bare, has } = own('python');
+    return has(/^-[a-zA-Z]*i/) || (bare && !has(/^(?:-[a-zA-Z]*[cmVh].*|--.*|-\d?)$/));
+  }
+  if (name === 'node') {
+    const { bare, has } = own('node');
+    return has(/^(?:-i|--interactive)$/) || (bare && !has(/^(?:-[a-zA-Z]*[epvhc]|--(?:eval|print|version|help|check|test|run|v8-options|completion-bash|build-)[\s\S]*)$/));
+  }
+  if (/^(?:perl|ruby)[\d.]*$/.test(name)) { const { bare, has } = own(); return bare && !has(/^(?:-[a-zA-Z\d]*[evVhECc][\s\S]*|--(?:version|help).*)$/); }
+  if (name === 'php') return own().has(/^(?:-a|--interactive)$/);
+  if (name === 'irb') return args.every((a) => a.startsWith('-')) && !args.some((a) => /^(?:-v|--version|-h|--help)$/.test(a));
+  if (name === 'su') return !args.some((a) => /^(?:-[a-zA-Z]*c|--command(?:=.*)?|--version|--help|-h|-V)$/.test(a));
+  if (name === 'script') {
+    const at = args.findIndex((a) => /^(?:-[a-zA-Z]*c|--command)$/.test(a));
+    const { rest } = own();
+    const inner = at >= 0 ? (args[at + 1] ?? '').split(/\s+/) : rest;
+    return !args.some((a) => /^(?:--command=.*|--version|--help|-V)$/.test(a)) && (at < 0 && (rest.length === 0 || rest.every((a) => a.startsWith('-'))) || (inner[0] !== 'script' && opensShell({ program: inner, words: inner })));
+  }
+  return false;
+}
+
+/** What a person should look at in a command, or `null`. The kinds in `allowed` do not count. `canType`: the agent can type into a program that runs, which its hook does not see. */
+export function riskyCommand(command: string, options: { shell?: 'bash' | 'powershell'; allowed?: readonly RiskyKind[]; canType?: boolean } = {}): RiskyKind | null {
   const commands = listCommands(command, { shell: options.shell });
   const found = (kind: RiskyKind | null): kind is RiskyKind => kind !== null && options.allowed?.includes(kind) !== true;
   // What one command holds is looked for in all others, so a huge number of them is not looked into.
-  if (commands.length > 2_000) return RISKY_KINDS.find((kind) => found(kind)) ?? null;
+  if (commands.length > 2_000) return RISKY_KINDS.find((kind) => kind !== 'open-shell' && found(kind)) ?? null;
   const sources = commands.filter((c) => DOWNLOADERS.has(base(c.program[0] ?? '')) || MODEL_PROGRAMS.has(base(c.program[0] ?? '')) || agentOf(c.program[0]) !== null || base(c.program[0] ?? '') === 'git').slice(0, 20);
   for (const c of commands) {
     const kind = kindOf(c, sources);
     if (found(kind)) return kind;
+    if (options.canType && found('open-shell') && opensShell(c)) return 'open-shell';
     for (const p of changedPaths(c, () => false)) {
       const change = riskyChange(p);
       if (found(change)) return change;

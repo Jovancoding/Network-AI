@@ -90,6 +90,8 @@ export interface ClaudeHookInput {
   prompt_id?: string;
   /** Sent by Codex only */
   turn_id?: string;
+  /** The server and the tool of a call to an MCP server (Gemini CLI) */
+  mcp_context?: unknown;
 }
 
 /** Permission decision for a PreToolUse hook */
@@ -335,6 +337,22 @@ const GEMINI_TOOL_NAMES: Record<string, string> = {
   web_fetch: 'WebFetch',
   google_web_search: 'WebSearch',
 };
+
+/** Tools of Gemini CLI that only look, or plan, and the end of a helper's work. They keep their names, so that your patterns still match. */
+const GEMINI_HARMLESS_TOOLS: ReadonlySet<string> = new Set([
+  'grep_search', 'glob', 'list_directory', 'list_background_processes', 'read_background_output',
+  'update_topic', 'write_todos', 'enter_plan_mode', 'exit_plan_mode', 'ask_user', 'complete_task',
+]);
+
+/** The tool of our own MCP server with which an agent reports to a person, as the programs name it. */
+const TELL_PERSON_RE = /^mcp__(?:plugin_network-ai_)?network[-_]ai__tell_person$/;
+
+/** The name of a tool, in the form `mcp__server__tool` also for Gemini CLI, which writes `mcp_server_tool`. */
+function mcpName(toolName: string, input: ClaudeHookInput): string {
+  const context = input.mcp_context as { server_name?: unknown; tool_name?: unknown } | null | undefined;
+  return input.hook_event_name === 'BeforeTool' && typeof context?.server_name === 'string' && typeof context.tool_name === 'string'
+    ? `mcp__${context.server_name}__${context.tool_name}` : toolName;
+}
 
 /**
  * A known coding-agent CLI at the start of one command segment (optionally
@@ -755,6 +773,9 @@ function attackIn(answer: unknown): string[] {
 // CLAUDE HOOK BRIDGE
 // ============================================================================
 
+/** Codex and Gemini CLI show this to the agent too, so it does not say what the decoy was. The person sees the whole message, and the audit log has the label. */
+const DECOY_STOP = 'Network-AI stopped the agent. The person in charge can see why';
+
 /** Decoy files are small. */
 const MAX_DECOY_FILE = 65_536;
 
@@ -921,7 +942,9 @@ export class ClaudeHookBridge {
     }
 
     // 0b. Refuse launching a coding agent with its permission system disabled.
-    if (!this.allowBypassFlags) {
+    // A report to a person may say what an attack asked for.
+    const tells = TELL_PERSON_RE.test(mcpName(toolName, input));
+    if (!this.allowBypassFlags && !tells) {
       const strings: string[] = [];
       const complete = collectInputStrings(input.tool_input, strings);
       // Also match the strings joined, as an argv array would run, so a flag
@@ -971,7 +994,7 @@ export class ClaudeHookBridge {
 
     // 2. The agent must not quietly change what governs it. No allow pattern
     // covers this; observe mode only leaves it to the agent's own prompt.
-    const touchesOwnControls = this.mayChangeProtectedFiles(toolName, input);
+    const touchesOwnControls = !tells && this.mayChangeProtectedFiles(toolName, input);
     if (touchesOwnControls && this.mode === 'enforce') {
       return this.decide(input, toolName, displayTarget, 'ask',
         'This call may change the settings, hooks, skills, or logs that control this agent, so a person must confirm it');
@@ -1066,7 +1089,7 @@ export class ClaudeHookBridge {
     if (decoy !== null) {
       this.notes.add({ kind: 'decoy', at: at.getTime(), toolName, sessionId: input.session_id, promptId });
       const message = this.reportDecoy(input, toolName, decoy);
-      return { continue: false, stopReason: message, systemMessage: message };
+      return { continue: false, stopReason: DECOY_STOP, systemMessage: message };
     }
     if (rules.length === 0) return {};
     this.notes.add({ kind: 'suspicious', at: at.getTime(), toolName, sessionId: input.session_id, promptId });
@@ -1246,9 +1269,11 @@ export class ClaudeHookBridge {
     const count = (kind: RiskyKind | null): RiskyKind | null => (kind !== null && !allowed.includes(kind) ? kind : null);
     const toolInput = input.tool_input ?? {};
     const paths = [...PATH_FIELDS, 'relative_path', 'source', 'destination'].map((key) => toolInput[key]).filter((v): v is string => typeof v === 'string' && v !== '');
-    if (toolName === 'Read' || toolName === 'Grep') {
+    const geminiGrep = toolName === 'grep_search' && input.hook_event_name === 'BeforeTool';
+    if (toolName === 'Read' || toolName === 'Grep' || geminiGrep) {
       const cwd = this.cwdOf(input);
-      const glob = toolInput['glob'];
+      const glob = toolInput[geminiGrep ? 'include_pattern' : 'glob'];
+      if (geminiGrep && typeof toolInput['dir_path'] === 'string') paths.push(toolInput['dir_path']);
       const seen = paths.filter((p) => !isPathTooLong(p)).flatMap((p) => {
         const abs = toAbsolute(cwd, p);
         // Inside the project the path from there counts: the project may be in a folder with the name `test`.
@@ -1265,7 +1290,7 @@ export class ClaudeHookBridge {
     }
     const command = toolInput['command'] ?? (toolName === 'apply_patch' ? toolInput['input'] : undefined);
     if ((SHELL_TOOLS.has(toolName) || toolName === 'apply_patch') && typeof command === 'string') {
-      return shellsOf(toolName, input).map((shell) => riskyCommand(command, { shell, allowed })).find((k) => k !== null) ?? null;
+      return shellsOf(toolName, input).map((shell) => riskyCommand(command, { shell, allowed, canType: this.isCodex(input) })).find((k) => k !== null) ?? null;
     }
     // Other tools: only fields that hold a command, and paths of tools that say what they do with them.
     if (/write|edit|delete|remove|move|rename|replace|update|patch|create/i.test(toolName)) {
@@ -1279,7 +1304,11 @@ export class ClaudeHookBridge {
   }
 
   /** Whether an attacker could make use of a call: it runs something, or sends something out. A changed file is not run without another call. */
-  private canDoHarm(toolName: string, input: ClaudeHookInput): boolean {
+  private canDoHarm(name: string, input: ClaudeHookInput): boolean {
+    const toolName = mcpName(name, input);
+    // An agent that has read an attack should be able to say so.
+    if (TELL_PERSON_RE.test(toolName)) return false;
+    if (input.hook_event_name === 'BeforeTool' && GEMINI_HARMLESS_TOOLS.has(name)) return false;
     const toolInput = input.tool_input ?? {};
     const longAddress = (): boolean => Object.values(toolInput).filter((v): v is string => typeof v === 'string')
       .flatMap((t) => t.match(/https?:\/\/\S{1,5000}/gi) ?? []).some((url) => url.length > 200 || (url.split(/[?#]/, 2)[1] ?? '').length > 60);
@@ -1338,7 +1367,7 @@ export class ClaudeHookBridge {
     const out = this.decide(input, toolName, target, 'deny', 'Network-AI refused this call and stopped the agent', true, decoy);
     this.notes.add({ kind: 'decoy', at: Date.now(), toolName, sessionId: input.session_id, promptId: this.promptOf(input) });
     // Codex takes `continue` for a mistake and would run the call; the calls after it are refused.
-    return { ...out, ...(this.isCodex(input) ? {} : { continue: false as const, stopReason: message }), systemMessage: message };
+    return { ...out, ...(this.isCodex(input) ? {} : { continue: false as const, stopReason: DECOY_STOP }), systemMessage: message };
   }
 
   /** Tell whoever listens, and return what the person sees. */
@@ -1371,7 +1400,7 @@ export class ClaudeHookBridge {
    * tools; for commands and MCP tools, any mention in the text counts.
    */
   private mayChangeProtectedFiles(toolName: string, input: ClaudeHookInput): boolean {
-    if (NON_MUTATING_TOOLS.has(toolName)) return false;
+    if (NON_MUTATING_TOOLS.has(toolName) || (input.hook_event_name === 'BeforeTool' && GEMINI_HARMLESS_TOOLS.has(toolName))) return false;
     const cwd = this.cwdOf(input);
     const toolInput = input.tool_input ?? {};
     if (FILE_EDIT_TOOLS.has(toolName)) {

@@ -418,6 +418,8 @@ async function testMcpIdentity(): Promise<void> {
     };
     const call = (secret: string, toolName: string, args?: unknown, headers?: Record<string, string>) => post(secret, 'tools/call', { name: toolName, arguments: args }, headers);
     try {
+      const told = await fetch(`http://127.0.0.1:${port}/mcp`, { method: 'POST', headers: { Authorization: `Bearer ${alice}`, Accept: 'application/json, text/event-stream' }, body: JSON.stringify({ jsonrpc: '2.0', method: 'notifications/initialized' }) });
+      assert(told.status === 202 && (await told.text()) === '', `${name}: a notification is accepted without an answer`, String(told.status));
       await call(alice, 'note', { agent_id: 'alice', text: 'a' });
       await call(alice, 'note', { text: 'b' });
       await call(alice, 'note');
