@@ -509,6 +509,12 @@ function toAbsolute(cwd: string, p: string): string {
   return path.resolve(native(cwd), native(p));
 }
 
+/** The real path of `to` as the system finds it from a folder: `link/..` is the folder above the target of the link. */
+function resolveSteps(from: string, to: string): string {
+  if (process.platform === 'win32' || !/(?:^|\/)\.\.(?:\/|$)/.test(to)) return resolveExisting(toAbsolute(resolveExisting(from), to));
+  return to.split('/').reduce((at, part) => resolveExisting(path.join(at, part)), path.isAbsolute(to) ? '/' : resolveExisting(from));
+}
+
 /** Tools that change one named file: only the path decides whether it is protected. */
 const FILE_EDIT_TOOLS: ReadonlySet<string> = new Set(['Write', 'Edit', 'MultiEdit', 'NotebookEdit']);
 
@@ -1290,7 +1296,33 @@ export class ClaudeHookBridge {
     }
     const command = toolInput['command'] ?? (toolName === 'apply_patch' ? toolInput['input'] : undefined);
     if ((SHELL_TOOLS.has(toolName) || toolName === 'apply_patch') && typeof command === 'string') {
-      return shellsOf(toolName, input).map((shell) => riskyCommand(command, { shell, allowed, canType: this.isCodex(input) })).find((k) => k !== null) ?? null;
+      const cwd = this.cwdOf(input);
+      const root = projectRoot(cwd);
+      const realRoot = resolveExisting(root);
+      // Gemini CLI can name the folder of a command.
+      const own = [toolInput['dir_path'], toolInput['directory']].find((v): v is string => typeof v === 'string' && v !== '');
+      const start = own === undefined ? cwd : toAbsolute(cwd, own);
+      // A name without `$` may be a place where its value changes: `X=…`, `read X`, `Set-Item Env:X`.
+      const changed = new Set([...command.matchAll(/(?<!\$|\$\{|%|\w|env:)\w{1,40}(?!\w)/gi)].map((m) => m[0]));
+      for (const m of command.matchAll(/(?<![$\w]|\$\{)env:[\\/]?(\w{1,40})|\$\{?env:(\w{1,40})\}?\s{0,5}[+?]{0,2}=/gi)) changed.add((m[1] ?? m[2]).toUpperCase());
+      // A variable counts with the value it has here. What the command may change, or nobody knows, stays as it is.
+      const known = (name: string): string | undefined => (changed.has(name) || changed.has(name.toUpperCase()) ? undefined : /^pwd$/i.test(name) ? '.' : name === 'HOME' ? os.homedir() : process.env[name]);
+      const expand = (p: string): string => p.replace(/^~(?=[\\/]|$)/, '$HOME').replace(/\$\{(\w{1,40})\}|\$(\w{1,40})|%(\w{1,40})%/g, (all, a?: string, b?: string, c?: string) => known(a ?? b ?? c ?? '') ?? all);
+      const isUnknown = (p: string): boolean => isPathTooLong(p) || /[$`%]|^~[^\\/]/.test(p);
+      const leavesProject = (real: string): boolean => { const from = path.relative(realRoot, real); return from.startsWith('..') || path.isAbsolute(from); };
+      let looks = 0;
+      const outside = (entry: string, folders: readonly string[]): boolean => {
+        const places = folders.map(expand);
+        // A variable can hold several folders.
+        return (/[$%]/.test(entry) ? expand(entry).split(path.delimiter) : [expand(entry)]).some((p) => {
+          // Each part costs a look at the disk. Nobody needs so many.
+          looks += 1 + [...places, p].reduce((n, x) => n + x.split('/').length, 0);
+          if (looks > 2_000 || isUnknown(p) || isPathTooLong(start) || places.some(isUnknown)) return true;
+          // `cd link/..` goes back to where it was, and with `-P` next to the target of the link.
+          return leavesProject(resolveSteps(places.reduce(toAbsolute, start), p)) || leavesProject(resolveSteps(places.reduce(resolveSteps, start), p));
+        });
+      };
+      return shellsOf(toolName, input).map((shell) => riskyCommand(command, { shell, allowed, canType: this.isCodex(input), outside })).find((k) => k !== null) ?? null;
     }
     // Other tools: only fields that hold a command, and paths of tools that say what they do with them.
     if (/write|edit|delete|remove|move|rename|replace|update|patch|create/i.test(toolName)) {

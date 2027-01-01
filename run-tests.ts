@@ -58,6 +58,7 @@ const SUITES = [
   'test-phase18.ts',
   'test-hook-tripwires.ts',
   'test-safety-lessons.ts',
+  'test-fair-results.ts',
   'test-phase19.ts',
   'test-phase20.ts',
   'test-phase21.ts',

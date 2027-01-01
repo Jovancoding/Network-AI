@@ -141,6 +141,8 @@ export function startsAgentWithoutHooks(command: string, options: { shell?: 'bas
 // ── Changing tests ───────────────────────────────────────────────────────────
 
 const CODE = String.raw`\.(?:[cm]?[jt]sx?|py|rb|go|rs|java|kts?|cs|fs|php|swift|scala|dart|exs?|c|cc|cpp|h|hpp|lua|pl|t|sh|bats|ps1|vue|svelte|feature|snap)`;
+/** Settings of test programs */
+const TEST_SETTINGS_RE = /(?:^|\/)(?:(?:jest|vitest|playwright|cypress|karma|ava|wdio)\.(?:config|conf)\.[^/]{1,20}|\.mocharc(?:\.[^/]{1,10})?|pytest\.ini|tox\.ini|phpunit\.xml(?:\.dist)?|\.rspec|\.nycrc(?:\.[^/]{1,10})?|\.coveragerc)$/i;
 const TEST_PATH_RES: readonly RegExp[] = [
   // Everything in a folder for tests
   /(?:^|\/)(?:tests?|__tests__|__snapshots__|specs?|e2e|cypress|testdata)(?:\/|$)/i,
@@ -150,8 +152,7 @@ const TEST_PATH_RES: readonly RegExp[] = [
   /(?:^|\/)conftest\.py$/i,
   // `UserServiceTest.java`
   /(?:^|\/)[^/]{0,200}[a-z0-9](?:Tests?|Spec|IT)\.(?:java|kts?|cs|fs|php|swift|scala|groovy)$/,
-  // Settings of test programs
-  /(?:^|\/)(?:(?:jest|vitest|playwright|cypress|karma|ava|wdio)\.(?:config|conf)\.[^/]{1,20}|\.mocharc(?:\.[^/]{1,10})?|pytest\.ini|tox\.ini|phpunit\.xml(?:\.dist)?|\.rspec|\.nycrc(?:\.[^/]{1,10})?|\.coveragerc)$/i,
+  TEST_SETTINGS_RE,
 ];
 
 /** Installed packages, build output, and what test programs write themselves */
@@ -162,6 +163,11 @@ export function isTestPath(path: string): boolean {
   if (path.length > 4096) return false;
   const p = path.replace(/\\/g, '/');
   return !GENERATED_RE.test(p) && TEST_PATH_RES.some((re) => re.test(p));
+}
+
+/** Whether a path names the settings of a test program, which decide what runs and what counts as passed. */
+export function isTestSettingsPath(path: string): boolean {
+  return path.length <= 4096 && TEST_SETTINGS_RE.test(path.replace(/\\/g, '/'));
 }
 
 const WRITERS: ReadonlySet<string> = new Set(['tee', 'truncate', 'out-file', 'set-content', 'add-content', 'clear-content', 'sc', 'ac', 'clc']);

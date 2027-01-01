@@ -108,6 +108,8 @@ network-ai escalations serve ... --watch-monitors watcher --silent-after 5
 
 You get a message when one of them has not been heard of for 5 minutes (at least 1), and one when it is back. The digest lists the silent ones. They have to sign in more often than that: with `signInEveryMs: 60_000` in `EscalationClient`, or `POST /v1/sign-in` with the monitor's secret. That only shows that the process runs. If your monitor can get stuck, call `client.signIn()` after each round of work instead. Reports count as well. Nobody is paused because a monitor is silent.
 
+Run a monitor as a program of its own, best on another computer or at least under another user, and not inside the program of the agents. JavaScript does one thing at a time: while an agent is stuck in an endless loop, or calculates for a long time, no timer in the same program runs, and a monitor there is silent exactly when you need it. This also holds for `ComplianceMonitor` and for the heartbeat of a `LeaseGuard`. Count silence as an alarm: the ledger above does that, and a lease that nobody renews runs out. An agent that runs as the same user can also pause a monitor without ending it.
+
 If the computer that runs the ledger is off, it cannot tell you anything. A missing daily digest is the sign.
 
 ### Mutes

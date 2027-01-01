@@ -92,7 +92,7 @@ class CommandReader {
   /** Commands that were copied from groups in front of a pipe. Limited, so that the time stays linear. */
   private copied = 0;
 
-  constructor(private readonly text: string, private readonly powershell: boolean) {
+  constructor(private readonly text: string, private readonly powershell: boolean, private readonly marksOutput = false) {
     this.read(0);
     // A group comes after the one around it.
     for (const group of this.groups) {
@@ -208,8 +208,10 @@ class CommandReader {
         const stop = text.slice(this.i, this.i + 200).indexOf('}');
         // Programs are often started as `${SHELL}`.
         const isShell = /^\$\{SHELL(?::?-[^{}]*)?\}/.test(text.slice(this.i, this.i + 200));
+        // A plain name stays, so that other checks can look it up.
+        const plain = /^\$\{(?:env:)?\w{1,40}\}/i.exec(text.slice(this.i, this.i + 50))?.[0];
         if (stop > 0) this.i += stop;
-        add(isShell ? '$SHELL' : c);
+        add(isShell ? '$SHELL' : plain ?? c);
       } else if (c === '{' && next === '}') {
         add('{}');
         this.i++;
@@ -304,7 +306,7 @@ class CommandReader {
         // "C:\folder\" ends with a backslash and does not escape the quote.
         if (text[this.i + 1] !== '"' || !isPath) this.i++;
       } else if (text[this.i] === '$' && text[this.i + 1] === '(' && text[this.i + 2] !== '(' && nesting < MAX_DEPTH) {
-        out += text.slice(from, this.i);
+        out += text.slice(from, this.i) + (this.marksOutput ? '$' : '');
         this.i += 2;
         this.read(nesting + 1);
         from = this.i + 1;
@@ -342,6 +344,8 @@ const WRAPPERS: Record<string, readonly string[]> = {
 
 /** Program name without folder and extension, in lower case. */
 function programName(word: string): string {
+  // `"${SHELL}"`, also with a default such as `${SHELL:-/bin/bash}`
+  if (/^\$\{SHELL(?::?-[^{}]{0,200})?\}$/.test(word)) return '$shell';
   return word.slice(Math.max(word.lastIndexOf('/'), word.lastIndexOf('\\')) + 1).toLowerCase().replace(/\.(?:exe|cmd|bat)$/, '');
 }
 
@@ -435,7 +439,7 @@ function isDestructive(command: SimpleCommand, previous: SimpleCommand | undefin
   if (lower.some((a) => a === '--help' || a === '-whatif' || a === '/?')) return false;
 
   switch (name) {
-    case 'bash': case 'sh': case 'zsh': case 'dash': case 'ksh': {
+    case 'bash': case 'sh': case 'zsh': case 'dash': case 'ksh': case '$shell': case '$bash': {
       const at = args.findIndex((a) => /^-[a-z]*c$/i.test(a));
       return (at >= 0 && at + 1 < all.length && findDestructive(all[at + 1], depth + 1, options))
         || [command.input, command.piped && previous ? previous.input : ''].some((input) => input !== '' && findDestructive(input, depth + 1, options));
@@ -527,15 +531,15 @@ export interface ListedCommand {
 }
 
 /** Every command in a command line, also those inside `$(…)`, `bash -c "…"`, `eval`, `find -exec`, and scripts given as here-documents. */
-export function listCommands(text: string, options: Pick<DestructiveCommandOptions, 'shell'> = {}, depth = 0): ListedCommand[] {
+export function listCommands(text: string, options: Pick<DestructiveCommandOptions, 'shell'> & { /** Put `$` in place of `$(…)` in quotes, as it is done without quotes */ marksOutput?: boolean } = {}, depth = 0): ListedCommand[] {
   if (depth > MAX_DEPTH) return [{ words: [], program: [], targets: [], tooDeep: true }];
-  const { commands } = new CommandReader(text, options.shell === 'powershell');
+  const { commands } = new CommandReader(text, options.shell === 'powershell', options.marksOutput);
   return commands.flatMap((c, i): ListedCommand[] => {
     const program = unwrap(c.words);
     const name = programName(program[0] ?? '');
     const args = program.slice(1);
     const lower = args.map((a) => a.toLowerCase());
-    const inner = (script: string, shell = options.shell): ListedCommand[] => (script === '' ? [] : listCommands(script, { shell }, depth + 1));
+    const inner = (script: string, shell = options.shell): ListedCommand[] => (script === '' ? [] : listCommands(script, { ...options, shell }, depth + 1));
     // A pipe can be long: the last 20 programs are enough, and the time stays linear.
     const pipedFrom: string[][] = [];
     const pipeStdin: Array<readonly InputSource[]> = [];

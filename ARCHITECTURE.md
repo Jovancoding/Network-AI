@@ -313,7 +313,7 @@ python scripts/context_manager.py update --section milestones --complete "Ship v
 | `MCPToolConsumer` | `lib/mcp-tool-consumer.ts` | Consume remote MCP servers (stdio + HTTP transport) |
 | `ApprovalInbox` | `lib/approval-inbox.ts` | Web approval queue with REST API + SSE streaming |
 | `AgentVCR` | `lib/agent-vcr.ts` | Record/replay agent calls with cassette files |
-| `ComparisonRunner` | `lib/comparison-runner.ts` | Side-by-side adapter comparison with scoring |
+| `ComparisonRunner` | `lib/comparison-runner.ts` | Side-by-side adapter comparison with scoring; the sides take turns, and a winner needs at least 7 `runs` and a difference that chance does not explain |
 | `CoverageReporter` | `lib/coverage-reporter.ts` | V8 coverage collection + threshold enforcement |
 | `JobQueue` / `FileJobStore` | `lib/job-queue.ts` | Persistent priority FIFO with crash recovery |
 | `SwarmTransportServer` | `lib/swarm-transport.ts` | JSON-RPC 2.0 over HTTP with HMAC auth, or per-agent signed, encrypted requests and responses via `AgentChannel` (automatic prekey exchange) |
@@ -344,7 +344,7 @@ python scripts/context_manager.py update --section milestones --complete "Ship v
 | `OTelBridge` | `lib/otel-bridge.ts` | OpenTelemetry export |
 | `Quadtree` | `lib/quadtree.ts` | Spatial indexing |
 | `SemanticMemory` | `lib/semantic-search.ts` | BYOE vector store |
-| `SpeculativeExecutor` | `lib/speculative-executor.ts` | Speculative execution |
+| `SpeculativeExecutor` | `lib/speculative-executor.ts` | Several agents try the same task; a `judge` picks the winner, or else their own confidence |
 | `TimelineScrubber` | `lib/timeline-scrubber.ts` | Time-travel debugging |
 | `Topology` | `lib/topology.ts` | Agent network topology |
 

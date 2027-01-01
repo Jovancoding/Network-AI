@@ -382,7 +382,8 @@ async function testPipeline(): Promise<void> {
       const task = fs.existsSync(path.join(n.workspace, 'agents', 'task.ts')) ? fs.readFileSync(path.join(n.workspace, 'agents', 'task.ts'), 'utf8') : '';
       testRuns.push(n.workspace);
       const exitCode = task.includes('FAILTEST') ? 1 : 0;
-      return { exitCode, stdout: '', stderr: '', timedOut: false, truncated: false, durationMs: 1, receipt: makeSandboxReceipt('fake', n, { startedAt: 0, endedAt: 1, exitCode, timedOut: false, stdout: '', stderr: '' }) };
+      const stdout = exitCode === 0 ? '# pass 3\n' : '';
+      return { exitCode, stdout, stderr: '', timedOut: false, truncated: false, durationMs: 1, receipt: makeSandboxReceipt('fake', n, { startedAt: 0, endedAt: 1, exitCode, timedOut: false, stdout, stderr: '' }) };
     },
   };
   const families = ['claude', 'gpt', 'gemini', 'llama'];

@@ -317,6 +317,8 @@ const monitor = new ComplianceMonitor(fsm, {
 monitor.start(1_000); // poll every second
 ```
 
+It runs inside your program, so it cannot look while an agent keeps that program busy. For agents that you do not trust, also run a monitor as a program of its own and let its silence count as an alarm: see [Monitors that stop](docs/governance.md#monitors-that-stop).
+
 ---
 
 ### Phase 6 — Observability and MCP (Day 21+)
@@ -444,6 +446,22 @@ Adopt it in this order; each step is useful on its own:
 5. **Sentries.** Give each sentry its own secret (`NETWORK_AI_LEASE_SENTRY_SECRET_<ID>`), set `stopWhen.sentryQuorum` in the policy, and run `network-ai perpetual sentry --id <id> --audit-log ...` on a host the agents cannot reach.
 
 6. **Self-improvement, self-healing, budget.** Run `ImprovementPipeline` outside the agent process for patches; wire `SelfHealer.health()` and `BudgetBalancer.spend()` into the `LeaseGuard` heartbeat so a failing canary or an exhausted budget stops renewal.
+
+   An exit code alone does not prove that tests ran: code that ends the process early also gives 0. So a patch in `autoPaths` is only approved without a person when the output shows passed tests. The pipeline knows the summaries of common test programs (`go test` needs `-v`); for others, give a pattern. Set `atLeast` near the real number of your tests, and add tests that the agent never sees:
+
+   ```typescript
+   sandbox: {
+     runner, testArgv: ['npm', 'test'],
+     proof: { atLeast: 240 },                       // or { passed: /(\d+) checks passed/, atLeast: 240 }
+     hiddenTests: {                                 // kept outside the project, run after the patch is in place
+       files: [{ path: 'hidden/orders.test.js', content: readFileSync('/srv/hidden/orders.test.js', 'utf8') }],
+       testArgv: ['node', '--test', 'hidden/orders.test.js'],
+       proof: { atLeast: 12 },
+     },
+   }
+   ```
+
+   The agent only hears whether the hidden tests passed; `onEvent` gets the details, so do not show those to the agent. The code of the patch runs in the same program as the tests, so a clever patch could still read them or print a false summary. Keep the consensus, and look at a patch yourself now and then.
 
 ```typescript
 import { LeaseGuard, HttpLeaseTransport, GuardedPaths, AgentRuntime, readPublicKey } from 'network-ai';

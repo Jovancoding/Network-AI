@@ -5,6 +5,27 @@ All notable changes to Network-AI will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Before you update (stricter checks)
+- **`ImprovementPipeline` needs proof that the tests ran** before it approves a patch in `autoPaths` without a person. Until now it only looked at the exit code, which is also 0 when a patch ends the process early. It reads the summaries of Node, Jest, Vitest, Mocha, pytest, unittest, Go (with `-v`), Cargo, RSpec, PHPUnit, .NET, and Maven. If your test program prints something else, set `sandbox.proof`, for example `{ passed: /(\d+) checks passed/ }`; otherwise a person is asked.
+- **A person also sees patches with one more early exit** (`process.exit`, `os._exit`), a new or changed file of the usual ones that programs load by themselves (`conftest.py`, `.npmrc`, `jest.config.js`), or any change of a `package.json` beyond its name, version, and description. A patch that names a folder is refused. The approval of an operator for a guarded file no longer covers other files in the same patch: they need the same proof and consensus as without it.
+- **In enforce mode, the hook asks before more changes:** code that other programs load by themselves (`sitecustomize.py`, a new `conftest.py`, `.envrc`, `.vscode/tasks.json`, `LD_PRELOAD`, `NODE_OPTIONS` that loads a file, `PYTHONPATH` that leads out of the project, also through a link, or whose place is not known), pausing a program (`kill -STOP`), and changing the clock (`date -s`). `--allow-risky loads-itself` allows the first. Codex and Gemini CLI cannot ask, so there the call is refused.
+- **`ComparisonRunner` names a winner only when chance does not explain the difference.** That takes at least 7 `runs`; the default is still 1 and now gives `TIE`, with the reason. The two sides take turns instead of running at the same time, so a comparison takes longer.
+- **`SpeculativeExecutor` keeps to `concurrency`.** Until now all candidates started at once. Values below 1 are refused, and a confidence above 100 counts as 100.
+
+### Added
+- `sandbox.hiddenTests` of `ImprovementPipeline`: tests that the agent never sees, run after the patch is in place. They catch code that only fits the visible tests. See the [integration guide](INTEGRATION_GUIDE.md).
+- `judge` of `SpeculativeExecutor`: your own check picks the winner instead of what the agents say about themselves. `decidedBy` tells which of the two it was.
+- `pValue` in the result of `ComparisonRunner`.
+- Advice on [monitors that stop](docs/governance.md#monitors-that-stop): run them as a program of their own.
+
+### Fixed
+- `ImprovementPipeline`: a sandbox that does not start is reported as "could not be run", not as failed tests, and an error of it no longer ends `evaluate` with an exception.
+- `ImprovementPipeline`: checking a patch to a file behind a link inside the project could change that file in the project itself.
+- `SpeculativeExecutor` left timers behind that kept a program open.
+- `--block-destructive` and the questions about risky commands also look into `$SHELL -c "..."` and `"${SHELL}" -c "..."`.
+
 ## [12.1.0] - 2027-01-01
 
 **If you use the Windows alarm, set it up again after this update.** An alarm about a trap file could come up to five minutes late; now it comes within seconds. This release also makes the checks work fully in Codex and Gemini CLI.
