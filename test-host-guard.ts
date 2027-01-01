@@ -291,7 +291,7 @@ async function testLive(): Promise<void> {
   fs.writeFileSync(watched, 'one');
   if (fs.existsSync(folder)) throw new Error('The alarm is already set up here');
   const auditBefore = audit();
-  const netBefore = adapters();
+  let netBefore = adapters();
   process.stdout.write(`    before: ${auditBefore} | ${netBefore}\n`);
   try {
     const said = await setUpAlarm({ watch: [watched] }, '0.0.0-test');
@@ -330,22 +330,21 @@ async function testLive(): Promise<void> {
     // A touch at any moment after another one, also just when the watch ends. Each by its own program, so that each is its own alarm.
     const touch = (file: string): string => { const r = spawnSync(process.execPath, ['-e', 'process.stdout.write(String(process.pid)); require("fs").readFileSync(process.argv[1])', file], { encoding: 'utf8' }); return r.stdout; };
     const alarm = (pid: string): (() => boolean) => () => messages('trap').some((x) => String(x['pid']) === pid);
-    const late: string[] = [];
-    for (let pause = 0; pause <= 2_000; pause += 200) {
-      const first = await wait(alarm(touch(traps[0]!)), 45);
-      await new Promise((r) => setTimeout(r, pause));
+    const times: number[] = [];
+    for (let i = 0; i < 60; i++) {
+      await new Promise((r) => setTimeout(r, (i % 6) * 100));
       const start = Date.now();
-      const second = await wait(alarm(touch(traps[2]!)), 45);
-      process.stdout.write(`    touch after ${pause} ms: ${second ? `alarm after ${Date.now() - start} ms` : 'no alarm'}\n`);
-      if (!first || !second) late.push(String(pause));
+      times.push(await wait(alarm(touch(traps[i % 2 ? 2 : 0]!)), 45) ? Date.now() - start : -1);
     }
-    assert(late.length === 0, 'a touch soon after another one raises its own alarm', late.join(', '));
+    process.stdout.write(`    alarm after ms: ${times.join(' ')}\n`);
+    assert(!times.includes(-1), 'a touch soon after another one raises its own alarm');
 
     fs.writeFileSync(watched, 'two');
     read("$s = New-Object -ComObject 'Schedule.Service'; $s.Connect(); [void]$s.GetFolder('\\Network-AI Guard').GetTask('Check').Run($null)");
     assert(await wait(() => messages('instructions').some((x) => JSON.stringify(x).includes('AGENTS.md')), 60), 'a changed instruction file gives a message');
 
     // The whole way of the command and the shortcut, with its window.
+    netBefore = adapters(); // again: a new computer can still get an adapter after its start
     await emergencyStop();
     const off = await wait(() => messages('stopped').length > 0, 90);
     const during = adapters();
