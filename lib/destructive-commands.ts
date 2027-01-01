@@ -342,6 +342,8 @@ const WRAPPERS: Record<string, readonly string[]> = {
 
 /** Program name without folder and extension, in lower case. */
 function programName(word: string): string {
+  // `"${SHELL}"`, also with a default such as `${SHELL:-/bin/bash}`
+  if (/^\$\{SHELL(?::?-[^{}]{0,200})?\}$/.test(word)) return '$shell';
   return word.slice(Math.max(word.lastIndexOf('/'), word.lastIndexOf('\\')) + 1).toLowerCase().replace(/\.(?:exe|cmd|bat)$/, '');
 }
 
@@ -435,7 +437,7 @@ function isDestructive(command: SimpleCommand, previous: SimpleCommand | undefin
   if (lower.some((a) => a === '--help' || a === '-whatif' || a === '/?')) return false;
 
   switch (name) {
-    case 'bash': case 'sh': case 'zsh': case 'dash': case 'ksh': {
+    case 'bash': case 'sh': case 'zsh': case 'dash': case 'ksh': case '$shell': case '$bash': {
       const at = args.findIndex((a) => /^-[a-z]*c$/i.test(a));
       return (at >= 0 && at + 1 < all.length && findDestructive(all[at + 1], depth + 1, options))
         || [command.input, command.piped && previous ? previous.input : ''].some((input) => input !== '' && findDestructive(input, depth + 1, options));

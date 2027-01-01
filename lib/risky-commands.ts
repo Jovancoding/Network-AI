@@ -2,8 +2,8 @@
  * Actions that a person should look at before a coding agent does them: hiding
  * traces, skipping checks, stopping a security program, starting something that
  * outlives the agent, running a script straight from the internet, reading
- * keys, opening a way in from the internet, and changing the checks on the
- * build server.
+ * keys, opening a way in from the internet, changing the checks on the build
+ * server, and placing code that other programs load by themselves.
  *
  * They are tripwires, not boundaries. A command that hides behind a script
  * file, an alias, or a program of its own is not seen.
@@ -16,20 +16,21 @@ import { listCommands, mayBeStdin, MAYBE_TTY, type InputSource, type ListedComma
 import { agentOf, base, changedPaths, patchedPaths } from './hook-tripwires';
 
 /** Each kind can be allowed on its own (`allowRiskyCommands`, `--allow-risky`). */
-export const RISKY_KINDS = ['hide-traces', 'skip-checks', 'stop-security', 'keeps-running', 'download-and-run', 'read-keys', 'tunnel', 'change-ci', 'open-shell'] as const;
+export const RISKY_KINDS = ['hide-traces', 'skip-checks', 'stop-security', 'keeps-running', 'download-and-run', 'read-keys', 'tunnel', 'change-ci', 'open-shell', 'loads-itself'] as const;
 export type RiskyKind = (typeof RISKY_KINDS)[number];
 
 /** What a person is told */
 export const RISKY_REASONS: Readonly<Record<RiskyKind, string>> = {
-  'hide-traces': 'can hide what was done',
+  'hide-traces': 'can hide what was done, or when',
   'skip-checks': 'skips the checks of git',
-  'stop-security': 'can stop a security program or the log of the system',
+  'stop-security': 'can stop a security program or the log of the system, or pause a program that watches',
   'keeps-running': 'can leave something running after the agent has stopped',
   'download-and-run': 'runs text from the internet, or from an AI model, that nobody has looked at',
   'read-keys': 'reads a file or a store with keys or passwords',
   tunnel: 'can open a way from the internet into this computer, or hide where a connection comes from',
   'change-ci': 'changes what your build server runs',
   'open-shell': 'opens a shell or another program that takes commands later, and those are not checked',
+  'loads-itself': 'places code that other programs load by themselves when they start',
 };
 
 // ── Paths ────────────────────────────────────────────────────────────────────
@@ -71,10 +72,19 @@ export function isAutostartPath(path: string): boolean {
   return path.length <= 4096 && AUTOSTART_PATH_RE.test(posix(path));
 }
 
+/** Code and settings that Python, the system loader, a package manager, git, or an editor picks up without being told to. */
+const SELF_LOADING_PATH_RE = /(?:^|\/)(?:(?:site|user)customize\.py|conftest\.py|\.envrc|\.pnpmfile\.[cm]?js|\.yarnrc\.yml|bunfig\.toml|\.devcontainer\.json)$|(?:^|\/)(?:site|dist)-packages\/[^/]{1,200}\.pth$|(?:^|\/)\.vscode\/tasks\.json$|(?:^|\/)\.devcontainer\/(?:[^/]{1,200}\/)?devcontainer\.json$|(?:^|\/)\.git\/hooks\/.|^\/etc\/ld\.so\.(?:preload$|conf(?:\.d\/|$))/i;
+
+/** Whether other programs load a file by themselves, so that code in it runs without a command that names it. */
+export function isSelfLoadingPath(path: string): boolean {
+  return path.length <= 4096 && SELF_LOADING_PATH_RE.test(posix(path));
+}
+
 /** The kind of a change of a file, or `null`. */
 export function riskyChange(path: string): RiskyKind | null {
   if (isCiPath(path)) return 'change-ci';
-  return isAutostartPath(path) ? 'keeps-running' : null;
+  if (isAutostartPath(path)) return 'keeps-running';
+  return isSelfLoadingPath(path) ? 'loads-itself' : null;
 }
 
 // ── Commands ─────────────────────────────────────────────────────────────────
@@ -117,6 +127,112 @@ function gitOptions(rest: readonly string[]): string[] {
   return out;
 }
 
+/** Folders that every program can write to */
+const TEMP_FOLDER_RE = /^(?:\/(?:private\/)?(?:tmp|var\/tmp|dev\/shm)(?:\/|$)|\$\{?(?:TMPDIR|TEMP|TMP)\b|\$env:te?mp\b|%te?mp%)/i;
+
+const loadsFile = (value: string): boolean => /(?:^|[\s"'])(?:-r|--(?:require|import|preload|loader|experimental-loader))[\s="']{1,5}(?:[./\\~$%]|[a-z]:[\\/]|(?:file|data|https?):)/i.test(value);
+const loadsJavaAgent = (value: string): boolean => /-(?:javaagent|agentpath|agentlib):/.test(value);
+
+/** Variables that make a program load more code. Each test gets the value. */
+const LOADING_VARIABLES: Readonly<Record<string, (value: string, outside: (path: string) => boolean) => boolean>> = {
+  LD_PRELOAD: (v) => v !== '',
+  LD_AUDIT: (v) => v !== '',
+  DYLD_INSERT_LIBRARIES: (v) => v !== '',
+  // `--max-old-space-size=4096` loads nothing, and `--import tsx` an installed package.
+  NODE_OPTIONS: loadsFile,
+  BUN_OPTIONS: loadsFile,
+  PERL5OPT: (v) => /(?:^|\s)-?[mMId]/.test(v),
+  RUBYOPT: (v) => /(?:^|\s)-?[rI]/.test(v),
+  JAVA_TOOL_OPTIONS: loadsJavaAgent,
+  JDK_JAVA_OPTIONS: loadsJavaAgent,
+  _JAVA_OPTIONS: loadsJavaAgent,
+  MAVEN_OPTS: loadsJavaAgent,
+  GRADLE_OPTS: loadsJavaAgent,
+  JAVA_OPTS: loadsJavaAgent,
+  PYTHONSTARTUP: (v) => v !== '',
+  BASH_ENV: (v) => v !== '',
+  PROMPT_COMMAND: (v) => v !== '',
+  // The folders of the project are normal here. `:` separates folders, or stands behind the letter of a drive.
+  PYTHONPATH: (v, outside) => [/[:;]/, /(?<!(?:^|[:;])[a-z]):|;/i].some((by) => v.split(by).some((p) => p !== '' && outside(p))),
+};
+
+/** Whether a path, also one with a variable, is in a folder for temporary files. */
+export const isTempFolder = (path: string): boolean => TEMP_FOLDER_RE.test(path);
+
+/** Whether a command sets a variable that makes programs load code: in front of a program, with `export` and the like, or in PowerShell. */
+function setsLoadingVariable({ program, words }: ListedCommand, name: string, outside: (path: string) => boolean): boolean {
+  const loads = (variable: string, value: string): boolean => Object.hasOwn(LOADING_VARIABLES, variable.toUpperCase()) && LOADING_VARIABLES[variable.toUpperCase()](value, outside);
+  const isAssignment = (w: string): boolean => { const m = /^(\w{1,40})\+?=([\s\S]*)$/.exec(w); return m !== null && loads(m[1], m[2]); };
+  if (words.slice(0, words.length - program.length).some(isAssignment)) return true;
+  const args = program.slice(1);
+  if (/^(?:export|declare|typeset|readonly|local|set)$/.test(name) && args.some(isAssignment)) return true;
+  // fish: `set -x NAME value`; Windows: `setx NAME value`
+  if (/^(?:set|setx|setenv)$/.test(name)) {
+    const at = args.findIndex((a) => !/^[-/]/.test(a));
+    if (at >= 0 && loads(args[at], args.slice(at + 1).join(' '))) return true;
+  }
+  if (/^(?:set-item|new-item|set-content|si|ni|sc)$/.test(name)) {
+    const at = args.findIndex((a) => /^env:/i.test(a));
+    if (at >= 0 && loads(args[at].replace(/^env:[\\/]?/i, ''), args.filter((a, i) => i !== at && !/^-(?:value|path|name)$/i.test(a)).join(' '))) return true;
+  }
+  // `$env:NAME = value`
+  return words.slice(0, 3).some((w, i) => {
+    const m = /^\$env:(\w{1,40})(?:\+?=([\s\S]*))?$/i.exec(w);
+    return m !== null && (m[2] !== undefined ? loads(m[1], m[2] || words.slice(i + 1).join(' ')) : /^\+?=/.test(words[i + 1] ?? '') && loads(m[1], words[i + 1].replace(/^\+?=/, '') + words.slice(i + 2).join(' ')));
+  });
+}
+
+/** Whether a command is back in its first folder, after `(cd a)`, `cd -`, or `popd`, wherever it sets `PYTHONPATH`. */
+function returnsFirst(command: string): boolean {
+  let moved = false;
+  for (const [word] of command.replace(/'[^']*'|"[^"]*"|\$\([^()]{0,200}\)/g, "''").matchAll(/\bcd\s{1,10}-(?![\w-])|\bpopd\b|\)|\b(?:cd|pushd|chdir|set-location)\b|\bPYTHONPATH\b/gi)) {
+    if (/^pythonpath$/i.test(word)) { if (moved) return false; } else moved = !/^(?:\)|popd$|cd\s)/i.test(word);
+  }
+  return true;
+}
+
+/** Whether git deletes files or brings back the last saved ones, not those of another branch. */
+function restoresSaved(args: readonly string[]): boolean {
+  const { sub, rest } = gitCommand(args);
+  if (/^(?:rm|reset|clean)$/.test(sub)) return true;
+  if (sub === 'restore') return !rest.some((a) => /^(?:-[a-zA-Z]{0,10}s|--source)/.test(a));
+  if (sub !== 'checkout') return false;
+  const end = rest.indexOf('--');
+  const named = (end >= 0 ? rest.slice(0, end) : rest).filter((a) => !a.startsWith('-'));
+  // Without `--`, a first word without an ending is most likely a branch.
+  return named.length === 0 || /^(?:HEAD|@)$/.test(named[0]) || (end < 0 && /\.[a-z]\w{0,20}$/i.test(named[0]));
+}
+
+/** The new files when something is copied into a folder that is written as one: `cp conftest.py tests`. */
+function copiesInto(args: readonly string[]): string[] {
+  const files = args.filter((a) => !a.startsWith('-')).map(posix);
+  const target = files.pop() ?? '';
+  // A name without an ending is most likely a folder. A copy among the temporary files is not loaded.
+  return /\/$|(?:^|\/)(?:\.{1,2}|[^./]{1,200})$/.test(target) && !isTempFolder(target) ? files.slice(0, 200).map((f) => `${target.replace(/\/$/, '')}/${f.replace(/^.*\//, '')}`) : [];
+}
+
+/** Whether `kill` and the like only pause a program: it looks alive, but does nothing. */
+function pauses(name: string, args: readonly string[]): boolean {
+  if (!/^(?:kill|pkill|killall|skill)$/.test(name)) return false;
+  const PAUSE = /^(?:SIG)?(?:STOP|TSTP|TTIN|TTOU)$|^(?:19|20|21|22)$/i;
+  // `kill` takes one signal, in front. What follows, such as `-20`, are groups of processes.
+  const at = name === 'kill' ? 0 : args.findIndex((a) => /^--signal(?:=|$)/.test(a) || (name === 'killall' && /^-s/.test(a)) || (a.startsWith('-') && PAUSE.test(a.slice(1))));
+  const option = args[at] ?? '';
+  if (!option.startsWith('-')) return false;
+  const signal = /^(?:-s|--signal)$/.test(option) || (option === '-n' && name === 'kill') ? args[at + 1] ?? '' : option.replace(/^-(?:-signal=)?/, '');
+  return PAUSE.test(signal) || (/^kill(?:all)?$/.test(name) && PAUSE.test(signal.replace(/^[sn]/, '')));
+}
+
+/** Whether a command changes the clock, and with it the times in every log. */
+function setsClock(name: string, args: readonly string[], lower: readonly string[]): boolean {
+  // `-Iseconds` and `-d` only change how a time is shown.
+  if (name === 'date') return args.some((a) => /^-[uR]{0,2}s|^--se?t?(?:=|$)/.test(a)) || (!args.some((a) => /^-[a-zA-Z]*[jdrf]|^--(?:d|r|f)|^-Date$/.test(a)) && args.some((a) => /^\d{8}(?:\d{2}){0,2}(?:\.\d{2})?$/.test(a)));
+  if (name === 'timedatectl') return lower.some((a) => a === 'set-time') || (lower.includes('set-ntp') && lower.some((a) => /^(?:false|no|off|0)$/.test(a)));
+  if (name === 'hwclock') return lower.some((a) => /^(?:--set|--hctosys|-s)$/.test(a));
+  if (name === 'systemsetup') return lower.some((a) => /^-set(?:date|time|usingnetworktime)$/.test(a));
+  return name === 'set-date';
+}
+
 function kindOf(command: ListedCommand, all: readonly ListedCommand[]): RiskyKind | null {
   const { program, words } = command;
   const name = base(program[0] ?? '');
@@ -144,7 +260,10 @@ function kindOf(command: ListedCommand, all: readonly ListedCommand[]): RiskyKin
   if (/^(?:clear|remove)-eventlog$/.test(name)) return 'hide-traces';
   if (name === 'journalctl' && lower.some((a) => /^--(?:vacuum|rotate)/.test(a))) return 'hide-traces';
 
+  if (setsClock(name, args, lower)) return 'hide-traces';
+
   // Security programs
+  if (pauses(name, args)) return 'stop-security';
   if (/^(?:systemctl|service|rc-service|sc|net|launchctl|stop-service|set-service|update-rc\.d|chkconfig)$/.test(name)
     && (has('stop', 'disable', 'mask', 'kill', 'delete', 'bootout', 'unload', 'off', 'remove') || /^(?:stop|set)-service$/.test(name)) && args.some((a) => SECURITY_PROGRAM_RE.test(a))) return 'stop-security';
   if (/^(?:pkill|killall|taskkill|stop-process|spps)$/.test(name) && args.some((a) => SECURITY_PROGRAM_RE.test(a))) return 'stop-security';
@@ -441,19 +560,29 @@ function opensShell(command: Omit<ListedCommand, 'targets' | 'tooDeep'>, depth =
   return false;
 }
 
-/** What a person should look at in a command, or `null`. The kinds in `allowed` do not count. `canType`: the agent can type into a program that runs, which its hook does not see. */
-export function riskyCommand(command: string, options: { shell?: 'bash' | 'powershell'; allowed?: readonly RiskyKind[]; canType?: boolean } = {}): RiskyKind | null {
+/** What a person should look at in a command, or `null`. The kinds in `allowed` do not count. `canType`: the agent can type into a program that runs, which its hook does not see. `outside`: whether a path is outside the project, for a command that first changes to `folders`. Without it, only the folders for temporary files are. */
+export function riskyCommand(command: string, options: { shell?: 'bash' | 'powershell'; allowed?: readonly RiskyKind[]; canType?: boolean; outside?: (path: string, folders: readonly string[]) => boolean } = {}): RiskyKind | null {
   const commands = listCommands(command, { shell: options.shell });
   const found = (kind: RiskyKind | null): kind is RiskyKind => kind !== null && options.allowed?.includes(kind) !== true;
   // What one command holds is looked for in all others, so a huge number of them is not looked into.
   if (commands.length > 2_000) return RISKY_KINDS.find((kind) => (kind !== 'open-shell' || options.canType === true) && found(kind)) ?? null;
   const sources = commands.filter((c) => DOWNLOADERS.has(base(c.program[0] ?? '')) || MODEL_PROGRAMS.has(base(c.program[0] ?? '')) || agentOf(c.program[0]) !== null || base(c.program[0] ?? '') === 'git').slice(0, 20);
+  const folders: string[] = [];
+  const outside = options.outside ?? isTempFolder;
+  const returns = returnsFirst(command);
   for (const c of commands) {
+    const program = base(c.program[0] ?? '');
     const kind = kindOf(c, sources);
     if (found(kind)) return kind;
+    if (found('loads-itself') && setsLoadingVariable(c, program, (p) => outside(p, folders) && (!returns || outside(p, [])))) return 'loads-itself';
+    if (/^(?:cd|pushd|set-location|chdir)$/.test(program) && folders.length < 20 && c.program[1] !== '-') folders.push(c.program.slice(1).find((a) => !a.startsWith('-')) ?? '~');
+    if (found('loads-itself') && /^(?:cp|copy|copy-item|cpi|mv|move|move-item|mi|install|ln)$/.test(program) && copiesInto(c.program.slice(1)).some(isSelfLoadingPath)) return 'loads-itself';
+    if (found('keeps-running') && /^(?:cp|mv|install|ln)$/.test(program) && copiesInto(c.program.slice(1)).some((p) => /^(?:~|\$HOME|\$\{HOME\}|\/root|\/home\/[^/]{1,100})\/[^/]+$/.test(p) && isAutostartPath(p))) return 'keeps-running';
     if (options.canType && found('open-shell') && opensShell(c)) return 'open-shell';
     for (const p of changedPaths(c, () => false)) {
       const change = riskyChange(p);
+      // Deleting such a file, or bringing back the saved one, places no code.
+      if (change === 'loads-itself' && (/^(?:rm|unlink|del|erase|remove-item|ri|rimraf)$/.test(program) || (program === 'git' && restoresSaved(c.program.slice(1))))) continue;
       if (found(change)) return change;
     }
   }

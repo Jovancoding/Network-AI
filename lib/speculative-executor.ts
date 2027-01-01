@@ -1,10 +1,10 @@
 /**
  * SpeculativeExecutor — Dispatch the same task to multiple agents in parallel,
- * then pick the best result via confidence scoring.
+ * then pick the best result.
  *
- * Uses FanOutFanIn for parallel dispatch and ConfidenceFilter for quality-based
- * winner selection. Optimistic concurrency: spend the extra budget up-front
- * and discard inferior results.
+ * Without a `judge`, the winner is the agent that is surest of itself, and an
+ * agent that always says 100 always wins. Give a `judge` that checks the
+ * results, such as a test run or another model, whenever the choice matters.
  *
  * @module SpeculativeExecutor
  */
@@ -28,15 +28,18 @@ export interface SpeculativeResult {
   label?: string;
   success: boolean;
   data: unknown;
+  /** What the agent says about itself (0-100) */
   confidence: number;
+  /** What the judge says (0-100), or `null` when it failed. Only with a `judge`. */
+  score?: number | null;
   durationMs: number;
 }
 
 /** Final outcome of speculative execution */
 export interface SpeculativeOutcome {
-  /** The winning result (highest confidence above threshold) */
+  /** The winning result (highest score of the judge, or else highest confidence, above the threshold) */
   winner: SpeculativeResult | null;
-  /** All candidate results, sorted by confidence descending */
+  /** All candidate results, best first */
   candidates: SpeculativeResult[];
   /** Whether a winner was selected */
   hasWinner: boolean;
@@ -44,16 +47,24 @@ export interface SpeculativeOutcome {
   totalMs: number;
   /** How many candidates succeeded */
   successCount: number;
+  /** What decided: a judge, or only what the agents say about themselves */
+  decidedBy?: 'judge' | 'self-reported';
 }
 
 /** Configuration for speculative execution */
 export interface SpeculativeOptions {
-  /** Minimum confidence to be considered a valid winner (0-100, default 50) */
+  /** Minimum confidence, or score of the judge, of a winner (0-100, default 50) */
   minConfidence?: number;
   /** Global timeout for all candidates (ms, default 30000) */
   timeoutMs?: number;
-  /** Maximum concurrent candidates (default: all) */
+  /** How many candidates run at the same time (default: all). One that timed out no longer counts, although its call may still go on. */
   concurrency?: number;
+  /**
+   * Scores a successful result from 0 to 100. It decides instead of the
+   * confidence that the agents report. A result whose judge fails or takes
+   * longer than `timeoutMs` cannot win.
+   */
+  judge?: (result: SpeculativeResult, payload: Record<string, unknown>) => number | Promise<number>;
 }
 
 /** Executor function: (agentId, payload) → { success, data, confidence } */
@@ -83,6 +94,7 @@ export type SpeculativeExecutorFn = (
  * const outcome = await executor.race(
  *   { instruction: 'Summarize this document', context: { doc: '...' } },
  *   [{ agentId: 'gpt4' }, { agentId: 'claude' }, { agentId: 'gemini' }],
+ *   { judge: async (result) => (await passesMyTests(result.data)) ? 100 : 0 },
  * );
  * if (outcome.hasWinner) {
  *   console.log(`Winner: ${outcome.winner!.agentId} (${outcome.winner!.confidence})`);
@@ -98,7 +110,7 @@ export class SpeculativeExecutor {
 
   /**
    * Race the same payload across multiple candidate agents.
-   * Returns the highest-confidence successful result.
+   * Returns the best successful result: by the `judge`, or else by confidence.
    */
   async race(
     payload: Record<string, unknown>,
@@ -107,47 +119,31 @@ export class SpeculativeExecutor {
   ): Promise<SpeculativeOutcome> {
     const minConfidence = options.minConfidence ?? 50;
     const globalTimeout = options.timeoutMs ?? 30_000;
-    const concurrency = options.concurrency ?? candidates.length;
+    const concurrency = options.concurrency ?? Infinity;
+    if (concurrency !== Infinity && !(Number.isInteger(concurrency) && concurrency >= 1)) throw new RangeError('SpeculativeExecutor: concurrency must be a whole number of at least 1');
+    const { judge } = options;
     const startMs = Date.now();
 
-    // Build per-candidate promises with individual timeouts
-    const tasks = candidates.map(c => ({
-      candidate: c,
-      promise: this.executeWithTimeout(
-        c.agentId,
-        payload,
-        c.timeoutMs ?? globalTimeout,
-      ),
-    }));
-
-    // Execute with concurrency limit
-    const results: SpeculativeResult[] = [];
-    for (let i = 0; i < tasks.length; i += concurrency) {
-      const batch = tasks.slice(i, i + concurrency);
-      const settled = await Promise.allSettled(
-        batch.map(async t => {
-          const res = await t.promise;
-          return {
-            agentId: t.candidate.agentId,
-            label: t.candidate.label,
-            ...res,
-          };
-        }),
-      );
-
-      for (const s of settled) {
-        if (s.status === 'fulfilled') {
-          results.push(s.value);
-        }
-        // Rejections are silently dropped — speculative by design
+    // A candidate starts only when there is a place for it.
+    const results = new Array<SpeculativeResult>(candidates.length);
+    let next = 0;
+    const work = async (): Promise<void> => {
+      while (next < candidates.length) {
+        const at = next++;
+        const { agentId, label, timeoutMs } = candidates[at];
+        const result: SpeculativeResult = { ...await this.executeWithTimeout(agentId, payload, timeoutMs ?? globalTimeout), agentId, label };
+        if (judge && result.success) result.score = await this.scoreOf(judge, result, payload, globalTimeout);
+        results[at] = result;
       }
-    }
+    };
+    await Promise.all(Array.from({ length: Math.min(concurrency, candidates.length) }, work));
 
-    // Sort by confidence descending
-    results.sort((a, b) => b.confidence - a.confidence);
+    // Sort by what decides. Equal ones stay in the order of the candidates.
+    const rank = (r: SpeculativeResult): number => (judge ? r.score ?? -1 : r.confidence);
+    results.sort((a, b) => rank(b) - rank(a));
 
-    // Pick winner: highest confidence that is successful and above threshold
-    const winner = results.find(r => r.success && r.confidence >= minConfidence) ?? null;
+    // Pick winner: the best that is successful and above threshold
+    const winner = results.find(r => r.success && rank(r) >= 0 && rank(r) >= minConfidence) ?? null;
 
     return {
       winner,
@@ -155,6 +151,7 @@ export class SpeculativeExecutor {
       hasWinner: winner !== null,
       totalMs: Date.now() - startMs,
       successCount: results.filter(r => r.success).length,
+      decidedBy: judge ? 'judge' : 'self-reported',
     };
   }
 
@@ -169,16 +166,34 @@ export class SpeculativeExecutor {
   ): Promise<{ success: boolean; data: unknown; confidence: number; durationMs: number }> {
     const start = Date.now();
 
-    const resultPromise = this.executeFn(agentId, payload);
-    const timeoutPromise = new Promise<never>((_, reject) =>
-      setTimeout(() => reject(new Error(`Speculative timeout for ${agentId}`)), timeoutMs),
-    );
-
     try {
-      const result = await Promise.race([resultPromise, timeoutPromise]);
-      return { ...result, durationMs: Date.now() - start };
+      const result = await withTimeout(() => this.executeFn(agentId, payload), timeoutMs, `Speculative timeout for ${agentId}`);
+      return { ...result, success: result.success === true, confidence: percent(result.confidence) ?? 0, durationMs: Date.now() - start };
     } catch {
       return { success: false, data: null, confidence: 0, durationMs: Date.now() - start };
     }
+  }
+
+  private async scoreOf(judge: NonNullable<SpeculativeOptions['judge']>, result: SpeculativeResult, payload: Record<string, unknown>, timeoutMs: number): Promise<number | null> {
+    try {
+      return percent(await withTimeout(async () => judge({ ...result }, payload), timeoutMs, `Judge timeout for ${result.agentId}`));
+    } catch {
+      return null;
+    }
+  }
+}
+
+/** A number from 0 to 100, or `null` for something else. */
+const percent = (value: unknown): number | null => (typeof value === 'number' && !Number.isNaN(value) ? Math.min(100, Math.max(0, value)) : null);
+
+/** Run something for a limited time, and leave no timer behind. */
+async function withTimeout<T>(run: () => Promise<T>, ms: number, message: string): Promise<T> {
+  // A timer cannot wait longer: it would end at once.
+  if (ms > 2 ** 31 - 1) return run();
+  let timer: NodeJS.Timeout | undefined;
+  try {
+    return await Promise.race([run(), new Promise<never>((_, reject) => { timer = setTimeout(() => reject(new Error(message)), ms); })]);
+  } finally {
+    clearTimeout(timer);
   }
 }

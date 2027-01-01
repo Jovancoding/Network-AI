@@ -73,6 +73,7 @@
     "test:unanswered-alerts": "ts-node test-unanswered-alerts.ts",
     "test:hook-tripwires": "ts-node test-hook-tripwires.ts",
     "test:safety-lessons": "ts-node test-safety-lessons.ts",
+    "test:fair-results": "ts-node test-fair-results.ts",
     "test:influence": "ts-node test-influence.ts",
     "test:mcp-influence": "ts-node test-mcp-influence.ts",
     "test:legacy-shield": "ts-node test-legacy-shield.ts",

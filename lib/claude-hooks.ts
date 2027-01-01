@@ -53,7 +53,7 @@ import { changedTest, isTestPath, startsAgentWithoutHooks, shownPath } from './h
 import { RefusalCount, type RefusalLimits } from './refusal-count';
 import { withoutEncoded } from './material-watch';
 import type { TripwireSet } from './perpetual/tripwire';
-import { isKeyPath, readFiles, RISKY_KINDS, RISKY_REASONS, riskyChange, riskyCommand, type RiskyKind } from './risky-commands';
+import { isKeyPath, isTempFolder, readFiles, RISKY_KINDS, RISKY_REASONS, riskyChange, riskyCommand, type RiskyKind } from './risky-commands';
 import { SessionNotes } from './session-notes';
 import { attackInCode } from './task-material';
 import { PromptInjectionShield } from '../security';
@@ -1290,7 +1290,17 @@ export class ClaudeHookBridge {
     }
     const command = toolInput['command'] ?? (toolName === 'apply_patch' ? toolInput['input'] : undefined);
     if ((SHELL_TOOLS.has(toolName) || toolName === 'apply_patch') && typeof command === 'string') {
-      return shellsOf(toolName, input).map((shell) => riskyCommand(command, { shell, allowed, canType: this.isCodex(input) })).find((k) => k !== null) ?? null;
+      const cwd = this.cwdOf(input);
+      const root = projectRoot(cwd);
+      const home = (p: string): string => p.replace(/^(?:~|\$HOME|\$\{HOME\})(?=\/|$)/, () => os.homedir()).replace(/^(?:\$PWD|\$\{PWD\})(?=\/|$)/, '.');
+      const outside = (entry: string, folders: readonly string[]): boolean => {
+        const p = home(entry);
+        const places = folders.map(home);
+        if ([p, ...places].some((part) => isPathTooLong(part) || /[$`%]/.test(part))) return isTempFolder(p);
+        const from = path.relative(root, toAbsolute(places.reduce(toAbsolute, cwd), p));
+        return from.startsWith('..') || path.isAbsolute(from);
+      };
+      return shellsOf(toolName, input).map((shell) => riskyCommand(command, { shell, allowed, canType: this.isCodex(input), outside })).find((k) => k !== null) ?? null;
     }
     // Other tools: only fields that hold a command, and paths of tools that say what they do with them.
     if (/write|edit|delete|remove|move|rename|replace|update|patch|create/i.test(toolName)) {

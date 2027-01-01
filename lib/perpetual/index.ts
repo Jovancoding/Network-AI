@@ -130,7 +130,7 @@ export type { SentryObservation, SentryFinding, SentryDetector, SentryControl, S
 export { ImprovementPipeline } from './improvement-pipeline';
 export type {
   PatchFile, ImprovementProposal, ImprovementTier, StaticFinding, StaticRule, ImprovementEvidence, ImprovementDecision,
-  ImprovementReceipt, SignedImprovementReceipt, PipelineGuard, ImprovementPipelineOptions,
+  ImprovementReceipt, SignedImprovementReceipt, PipelineGuard, ImprovementPipelineOptions, TestProof,
 } from './improvement-pipeline';
 export { StateSnapshotter, SelfHealer } from './self-healing';
 export type { SnapshotBoard, SnapshotManifestEntry, CanaryTask, CanaryReport, SelfHealerOptions } from './self-healing';
