@@ -12,7 +12,7 @@
  */
 
 import { readOptions, readRunner, SUDO_RULES, type OptionRules } from './command-options';
-import { listCommands, mayBeStdin, MAYBE_TTY, type InputSource, type ListedCommand } from './destructive-commands';
+import { listCommands, mayBeStdin, MAYBE_TTY, type InputSource, type ListedCommand, type Producer } from './destructive-commands';
 import { agentOf, base, changedPaths, patchedPaths } from './hook-tripwires';
 
 /** Each kind can be allowed on its own (`allowRiskyCommands`, `--allow-risky`). */
@@ -308,47 +308,48 @@ function bringsSource(words: readonly string[]): boolean {
 /** Programs that read no input */
 const NO_INPUT: ReadonlySet<string> = new Set(['echo', 'printf', 'ls', 'pwd', 'date', 'true']);
 
-/** What `$(…)` or `<(…)` writes: text from the internet, or what it reads itself. Many commands can share one, so it is looked up once. */
-const WRITTEN = new WeakMap<object, { download: boolean; input: boolean; typed: boolean }>();
-function writtenBy(made: ReadonlyArray<readonly string[]>): { download: boolean; input: boolean; typed: boolean } {
-  let known = WRITTEN.get(made);
-  if (known === undefined) {
-    const passes = (words: readonly string[], typed: boolean): boolean => {
-      const name = base(words[0] ?? '');
-      const files = name === 'cat' ? filesOfCat(words) : undefined;
-      return files ? files.input || (!typed && files.maybe) : typed ? name === 'cat' || name === 'tee' : words.length > 0 && !NO_INPUT.has(name);
-    };
-    known = { download: made.some(bringsSource), input: made.some((w) => passes(w, false)), typed: made.some((w) => passes(w, true)) };
-    WRITTEN.set(made, known);
-  }
-  return known;
+/** What a program may read or write: what is typed, and text from the internet or a model */
+interface Stream { typed: boolean; downloaded: boolean }
+
+/** What a program writes when it reads this */
+function passedOn(program: readonly string[], { typed, downloaded }: Stream): Stream {
+  const name = base(program[0] ?? '');
+  const files = name === 'cat' ? filesOfCat(program) : undefined;
+  const source = name === 'xargs' ? isSource(program.slice(1)) : bringsSource(program);
+  return {
+    typed: files ? files.tty || (files.input && typed) : typed && !source && (name === 'cat' || name === 'tee'),
+    // Other programs, such as `grep`, change a downloaded text, but it still is one.
+    downloaded: source || (downloaded && (files ? files.input || files.maybe : !NO_INPUT.has(name))),
+  };
 }
 
-/** What a program may read: what is typed, and text from the internet or a model. It goes through the pipe in front of the program, as in `cat | bash` and `cat a.sh - | bash`, and comes with `<`. */
-function inputOf({ pipedFrom, pipeStdin, stdin }: Pick<ListedCommand, 'pipedFrom' | 'pipeStdin' | 'stdin'>): { typed: boolean; downloaded: boolean } {
-  let typed = true;
-  let downloaded = false;
-  const redirected = (from: readonly InputSource[] = []) => from.forEach((f) => {
-    if (typeof f !== 'string') {
-      const written = writtenBy(f);
-      downloaded = written.download || (downloaded && written.input);
-      typed = typed && written.typed;
-    } else {
-      if (f !== MAYBE_TTY && !mayBeStdin(f)) downloaded = false;
-      typed = f === MAYBE_TTY || isTty(f);
-    }
-  });
-  pipedFrom?.forEach((p, i) => {
-    redirected(pipeStdin?.[i]);
-    const name = base(p[0] ?? '');
-    const files = name === 'cat' ? filesOfCat(p) : undefined;
-    const source = name === 'xargs' ? isSource(p.slice(1)) : bringsSource(p);
-    typed = files ? files.tty || (files.input && typed) : typed && !source && (name === 'cat' || name === 'tee');
-    // Other programs, such as `grep`, change a downloaded text, but it still is one.
-    downloaded = source || (downloaded && (files ? files.input || files.maybe : !NO_INPUT.has(name)));
-  });
-  redirected(stdin);
-  return { typed, downloaded };
+/** What is left after `<` */
+function redirected(stream: Stream, from: readonly InputSource[] = []): Stream {
+  return from.reduce<Stream>((now, f) => (typeof f !== 'string' ? writtenBy(f, now)
+    : { typed: f === MAYBE_TTY || isTty(f), downloaded: now.downloaded && (f === MAYBE_TTY || mayBeStdin(f)) }), stream);
+}
+
+/** What `$(…)` or `<(…)` writes. Many commands can share one, so each of the four cases is looked up once. */
+const WRITTEN = new WeakMap<readonly Producer[], Stream[]>();
+function writtenBy(made: readonly Producer[], inherited: Stream): Stream {
+  const known = WRITTEN.get(made) ?? [];
+  WRITTEN.set(made, known);
+  return known[(inherited.typed ? 1 : 0) + (inherited.downloaded ? 2 : 0)] ??= (() => {
+    const all: Stream = { typed: false, downloaded: false };
+    let before = inherited;
+    made.forEach((p, i) => {
+      before = passedOn(p.program ?? [], redirected(p.piped && i > 0 ? before : inherited, p.stdin));
+      if (made[i + 1]?.piped) return;
+      all.typed ||= before.typed;
+      all.downloaded ||= before.downloaded;
+    });
+    return all;
+  })();
+}
+
+/** What a command may read. It goes through the pipe in front of the program, as in `cat | bash` and `cat a.sh - | bash`, and comes with `<`. */
+function inputOf({ pipedFrom, pipeStdin, stdin }: Pick<ListedCommand, 'pipedFrom' | 'pipeStdin' | 'stdin'>): Stream {
+  return redirected((pipedFrom ?? []).reduce<Stream>((now, p, i) => passedOn(p, redirected(now, pipeStdin?.[i])), { typed: true, downloaded: false }), stdin);
 }
 
 /** Whether the script of a program is the terminal. */

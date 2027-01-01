@@ -14,8 +14,16 @@
 
 import { readOptions, readRunner, SUDO_RULES } from './command-options';
 
-/** What an input comes from: a file, `<<` for a text in the command line, or the programs of `$(…)` and `<(…)` that write it. */
-export type InputSource = string | ReadonlyArray<readonly string[]>;
+/** What an input comes from: a file, `<<` for a text in the command line, or the commands of `$(…)` and `<(…)` that write it. */
+export type InputSource = string | readonly Producer[];
+
+/** A command whose output another one reads */
+export interface Producer {
+  /** The program and its arguments, without `sudo` and similar */
+  program?: string[];
+  piped: boolean;
+  stdin?: readonly InputSource[];
+}
 
 /** After `exec < /dev/tty`, which may sit behind `&&` or `if`: the input is as before, or the terminal. */
 export const MAYBE_TTY = '?/dev/tty';
@@ -44,7 +52,7 @@ interface Group {
 }
 
 /** One simple command: its words without quotes, and whether it reads from a pipe. */
-interface SimpleCommand {
+interface SimpleCommand extends Producer {
   words: string[];
   piped: boolean;
   /** Text of a here-document given to it */
@@ -132,7 +140,7 @@ class CommandReader {
           if (isInput) current.input += word;
           else if (!writes) (current.sources ??= []).push(word);
           if (!writes && channel === '0') {
-            const made = this.commands.slice(madeFrom).map((c) => unwrap(c.words));
+            const made = this.producers(madeFrom);
             // `<(cat)` reads what the shell reads, not the files named before it.
             current.stdin = made.length > 0 ? [made] : redirect(current.stdin ?? [], [isInput ? '<<' : word]);
           }
@@ -152,7 +160,7 @@ class CommandReader {
       else if (this.afterExec && !current.piped) current.stdin = redirect([MAYBE_TTY], stdin ?? []);
       if (this.group) current.group = this.group;
       // `(curl …; echo) | bash`
-      const made = piped && words.length === 0 && closed && this.copied < 50_000 ? this.commands.slice(closedFrom).map((x) => unwrap(x.words)) : undefined;
+      const made = piped && words.length === 0 && closed && this.copied < 50_000 ? this.producers(closedFrom) : undefined;
       if (made) this.copied += made.length;
       closed = undefined;
       if (current.words.length > 0 || current.targets.length > 0) this.commands.push(current);
@@ -275,6 +283,13 @@ class CommandReader {
     endCommand(false);
     this.group = groupBefore;
     this.afterExec = execBefore;
+  }
+
+  /** The commands from a place on. What they read is known once all is read. */
+  private producers(from: number): Producer[] {
+    const made = this.commands.slice(from);
+    for (const command of made) command.program ??= unwrap(command.words);
+    return made;
   }
 
   /** Text in double quotes. Leaves the position at the closing quote. */
@@ -541,7 +556,7 @@ export function listCommands(text: string, options: Pick<DestructiveCommandOptio
       return { ...x, ...(programs.length > 0 ? { pipedFrom: programs, pipeStdin: stdins.slice(0, -1) } : {}), stdin: stdins.at(-1)! };
     }));
     const listed: ListedCommand[] = [{ words: c.words, program, targets: c.targets, ...(c.sources ? { sources: c.sources } : {}), ...(pipedFrom.length > 0 ? { pipedFrom, pipeStdin } : {}), ...(c.stdin ? { stdin: c.stdin } : {}) }];
-    if (['bash', 'sh', 'zsh', 'dash', 'ksh'].includes(name)) {
+    if (['bash', 'sh', 'zsh', 'dash', 'ksh', '$shell', '$bash'].includes(name)) {
       const at = args.findIndex((a) => /^-[a-z]*c$/i.test(a));
       const piped = c.piped ? commands[i - 1] : undefined;
       // `echo "…" | sh`
