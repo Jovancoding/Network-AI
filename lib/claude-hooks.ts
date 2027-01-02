@@ -515,6 +515,14 @@ function resolveSteps(from: string, to: string): string {
   return to.split('/').reduce((at, part) => resolveExisting(path.join(at, part)), path.isAbsolute(to) ? '/' : resolveExisting(from));
 }
 
+/** What `git rev-parse --show-toplevel` prints in a folder, if it is in a repository */
+function gitRoot(from: string): string | undefined {
+  for (let at = resolveExisting(from); ; at = path.dirname(at)) {
+    if (fs.existsSync(path.join(at, '.git'))) return at;
+    if (path.dirname(at) === at) return undefined;
+  }
+}
+
 /** Tools that change one named file: only the path decides whether it is protected. */
 const FILE_EDIT_TOOLS: ReadonlySet<string> = new Set(['Write', 'Edit', 'MultiEdit', 'NotebookEdit']);
 
@@ -1306,7 +1314,10 @@ export class ClaudeHookBridge {
       const changed = new Set([...command.matchAll(/(?<!\$|\$\{|%|\w|env:)\w{1,40}(?!\w)/gi)].map((m) => m[0]));
       for (const m of command.matchAll(/(?<![$\w]|\$\{)env:[\\/]?(\w{1,40})|\$\{?env:(\w{1,40})\}?\s{0,5}[+?]{0,2}=/gi)) changed.add((m[1] ?? m[2]).toUpperCase());
       // A variable counts with the value it has here. What the command may change, or nobody knows, stays as it is.
-      const known = (name: string): string | undefined => (changed.has(name) || changed.has(name.toUpperCase()) ? undefined : /^pwd$/i.test(name) ? '.' : name === 'HOME' ? os.homedir() : process.env[name]);
+      let anyCase = false;
+      // On Windows, `process.env.pwd` is `PWD`, but for Git Bash they are two.
+      const variables = new Set(Object.keys(process.env));
+      const known = (name: string): string | undefined => (changed.has(name) || changed.has(name.toUpperCase()) ? undefined : name === 'PWD' || (anyCase && /^pwd$/i.test(name)) ? '.' : name === '__GIT_ROOT' ? gitRoot(start) : name === 'HOME' ? os.homedir() : variables.has(name) || anyCase ? process.env[name] : undefined);
       const expand = (p: string): string => p.replace(/^~(?=[\\/]|$)/, '$HOME').replace(/\$\{(\w{1,40})\}|\$(\w{1,40})|%(\w{1,40})%/g, (all, a?: string, b?: string, c?: string) => known(a ?? b ?? c ?? '') ?? all);
       const isUnknown = (p: string): boolean => isPathTooLong(p) || /[$`%]|^~[^\\/]/.test(p);
       const leavesProject = (real: string): boolean => { const from = path.relative(realRoot, real); return from.startsWith('..') || path.isAbsolute(from); };
@@ -1322,7 +1333,10 @@ export class ClaudeHookBridge {
           return leavesProject(resolveSteps(places.reduce(toAbsolute, start), p)) || leavesProject(resolveSteps(places.reduce(resolveSteps, start), p));
         });
       };
-      return shellsOf(toolName, input).map((shell) => riskyCommand(command, { shell, allowed, canType: this.isCodex(input), outside })).find((k) => k !== null) ?? null;
+      return shellsOf(toolName, input).map((shell) => {
+        anyCase = shell === 'powershell';
+        return riskyCommand(command, { shell, allowed, canType: this.isCodex(input), outside });
+      }).find((k) => k !== null) ?? null;
     }
     // Other tools: only fields that hold a command, and paths of tools that say what they do with them.
     if (/write|edit|delete|remove|move|rename|replace|update|patch|create/i.test(toolName)) {

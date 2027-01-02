@@ -560,7 +560,7 @@ export function listCommands(text: string, options: Pick<DestructiveCommandOptio
       return { ...x, ...(programs.length > 0 ? { pipedFrom: programs, pipeStdin: stdins.slice(0, -1) } : {}), stdin: stdins.at(-1)! };
     }));
     const listed: ListedCommand[] = [{ words: c.words, program, targets: c.targets, ...(c.sources ? { sources: c.sources } : {}), ...(pipedFrom.length > 0 ? { pipedFrom, pipeStdin } : {}), ...(c.stdin ? { stdin: c.stdin } : {}) }];
-    if (['bash', 'sh', 'zsh', 'dash', 'ksh', '$shell', '$bash'].includes(name)) {
+    if (['bash', 'sh', 'zsh', 'dash', 'ash', 'ksh', 'fish', '$shell', '$bash'].includes(name)) {
       const at = args.findIndex((a) => /^-[a-z]*c$/i.test(a));
       const piped = c.piped ? commands[i - 1] : undefined;
       // `echo "…" | sh`

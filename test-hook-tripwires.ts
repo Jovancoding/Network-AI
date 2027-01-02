@@ -101,7 +101,7 @@ async function testTests(): Promise<void> {
   assert(await decision(hook, { ...at('apply_patch', { command: patch }), turn_id: 'a' }) === 'deny' && /--allow-test-changes/.test(entries.at(-1)?.reason ?? ''), 'a patch of Codex is refused, and the reason names the setting');
   assert(await decision(hook, { ...at('apply_patch', { command: patch.replace('*** Update', '  *** Update') }), turn_id: 'a' }) === 'deny', 'also with spaces in front');
   const python = async (command: string, dir_path: string) => (await hook.handleBeforeTool({ ...at('run_shell_command', { command, dir_path }), hook_event_name: 'BeforeTool' })).decision;
-  assert(await python('PYTHONPATH=. pytest', '../other') === 'deny' && await python('PYTHONPATH=.. pytest', 'pkg') !== 'deny', 'also for the folder that Python loads from');
+  assert(await python('PYTHONPATH="$(git rev-parse --show-toplevel)" pytest', '../other') === 'deny' && await python('PYTHONPATH=. pytest', '../other') === 'deny' && await python('PYTHONPATH=.. pytest', 'pkg') !== 'deny', 'also for the folder that Python loads from');
   assert((await hook.handleBeforeTool({ ...at('run_shell_command', { command: 'rm b.ts', dir_path: 'pkg/test' }), hook_event_name: 'BeforeTool' })).decision === 'deny', 'the folder field of Gemini CLI counts');
   if (process.platform !== 'win32') {
     const link = path.join(TMP, 'link');
