@@ -5,7 +5,9 @@ All notable changes to Network-AI will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased]
+## [13.0.0] - 2027-01-02
+
+**Some checks are stricter, so read the first part before you update.** A patch of an agent needs proof that its tests ran, a comparison names a winner only when it is more than luck, and the hook asks before code that other programs load by themselves.
 
 ### Before you update (stricter checks)
 - **`ImprovementPipeline` needs proof that the tests ran** before it approves a patch in `autoPaths` without a person. Until now it only looked at the exit code, which is also 0 when a patch ends the process early. It reads the summaries of Node, Jest, Vitest, Mocha, pytest, unittest, Go (with `-v`), Cargo, RSpec, PHPUnit, .NET, and Maven. If your test program prints something else, set `sandbox.proof`, for example `{ passed: /(\d+) checks passed/ }`; otherwise a person is asked.
@@ -24,7 +26,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `ImprovementPipeline`: a sandbox that does not start is reported as "could not be run", not as failed tests, and an error of it no longer ends `evaluate` with an exception.
 - `ImprovementPipeline`: checking a patch to a file behind a link inside the project could change that file in the project itself.
 - `SpeculativeExecutor` left timers behind that kept a program open.
-- `--block-destructive` and the questions about risky commands also look into `$SHELL -c "..."` and `"${SHELL}" -c "..."`.
+- `--block-destructive` and the questions about risky commands also look into `$SHELL -c "..."` and `"${SHELL}" -c "..."`. The questions also look into `ash -c "..."` and `fish -c "..."`.
 
 ## [12.1.0] - 2027-01-01
 
