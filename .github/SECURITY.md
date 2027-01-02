@@ -4,7 +4,8 @@
 
 | Version | Supported |
 |---------|-----------|
-| 12.1.x  | ✅ Yes — full support (current) |
+| 13.0.x  | ✅ Yes — full support (current) |
+| 12.1.x  | ✅ Security fixes only |
 | 12.0.x  | ✅ Security fixes only |
 | 11.0.x  | ✅ Security fixes only |
 | 10.0.x  | ✅ Security fixes only |
